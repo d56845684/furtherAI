@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from 'react'
-import { Alert, Badge as MBadge, Button, Code, Group, Paper, Pill, SegmentedControl, Stack, Table, Tabs, Text, TextInput, Title } from '@mantine/core'
+import { Alert, Badge as MBadge, Button, Code, Group, Modal, Paper, Pill, SegmentedControl, Stack, Table, Tabs, Text, TextInput, Title } from '@mantine/core'
 import { Compass, FileText, ScrollText, Shield, Users, type LucideIcon } from 'lucide-react'
 import { api, ApiError, type AuditChange, type AuditEvent, type Concept, type DocumentACL, type Page, type Permission, type Role, type Subject } from './api'
 import { Badge, dialog } from './ui'
@@ -101,8 +101,6 @@ export default function Admin() {
 type Guard = (f: () => Promise<void>) => Promise<void>
 type Ctx = { guard: Guard; opts: Options; refreshOptions: () => Promise<void> }
 
-const Split = ({ children }: { children: React.ReactNode }) => <div className="split">{children}</div>
-
 function Roles({ guard, opts, refreshOptions }: Ctx) {
   const [roles, setRoles] = useState<Role[]>([])
   const [sel, setSel] = useState<Role | null>(null)
@@ -181,8 +179,15 @@ function Roles({ guard, opts, refreshOptions }: Ctx) {
       await refreshOptions()
     })
   const holders = sel ? opts.subjects.filter((s) => s.roles.includes(sel.id)) : []
+  // the detail card closes while a form dialog runs, then reopens on the refreshed row
+  const closeThen = async (f: () => Promise<void>) => {
+    const keep = sel
+    setSel(null)
+    await f()
+    if (keep) setSel((cur) => cur ?? roles.find((r) => r.id === keep.id) ?? null)
+  }
   return (
-    <Split>
+    <>
       <Paper p="md">
         <Group mb="sm">
           <Text fw={600}>角色</Text>
@@ -197,7 +202,7 @@ function Roles({ guard, opts, refreshOptions }: Ctx) {
             <Table.Tr>
               <Table.Th>id</Table.Th>
               <Table.Th>說明</Table.Th>
-              <Table.Th>成員</Table.Th>
+              <Table.Th w={70}>成員</Table.Th>
               <Table.Th>更新</Table.Th>
             </Table.Tr>
           </Table.Thead>
@@ -220,11 +225,10 @@ function Roles({ guard, opts, refreshOptions }: Ctx) {
           </Table.Tbody>
         </Table>
       </Paper>
-      {sel ? (
-        <Paper p="md">
+      <Modal opened={!!sel} onClose={() => setSel(null)} title={sel?.id} size="md">
+        {sel && (
           <Stack gap="sm">
             <div>
-              <Text fw={600}>{sel.id}</Text>
               {sel.description && (
                 <Text size="sm" c="dimmed">
                   {sel.description}
@@ -266,23 +270,17 @@ function Roles({ guard, opts, refreshOptions }: Ctx) {
               </Group>
             </div>
             <Group justify="space-between" pt="xs">
-              <Button variant="subtle" color="red" size="xs" onClick={remove}>
+              <Button variant="subtle" color="red" size="xs" onClick={() => void closeThen(remove)}>
                 刪除角色
               </Button>
-              <Button size="xs" onClick={editPerms}>
+              <Button size="xs" onClick={() => void closeThen(editPerms)}>
                 編輯授權
               </Button>
             </Group>
           </Stack>
-        </Paper>
-      ) : (
-        <Paper p="xl">
-          <Text size="sm" c="dimmed" ta="center">
-            選一個角色檢視授權與持有者
-          </Text>
-        </Paper>
-      )}
-    </Split>
+        )}
+      </Modal>
+    </>
   )
 }
 
@@ -371,7 +369,9 @@ function Subjects({ guard, opts, refreshOptions }: Ctx) {
             <Table.Th>使用者</Table.Th>
             <Table.Th>部門</Table.Th>
             <Table.Th>角色</Table.Th>
-            <Table.Th>狀態</Table.Th>
+            <Table.Th w={90} style={{ whiteSpace: 'nowrap' }}>
+              狀態
+            </Table.Th>
             <Table.Th></Table.Th>
           </Table.Tr>
         </Table.Thead>
@@ -456,7 +456,7 @@ function Documents({ guard, opts }: Ctx) {
       <Table highlightOnHover verticalSpacing="sm">
         <Table.Thead>
           <Table.Tr>
-            <Table.Th>文件</Table.Th>
+            <Table.Th w={70}>文件</Table.Th>
             <Table.Th>部門</Table.Th>
             <Table.Th>使用者</Table.Th>
             <Table.Th>更新</Table.Th>
@@ -625,8 +625,14 @@ function Concepts({ guard }: { guard: Guard }) {
       await dialog.confirm('匯入完成', `已匯入 ${r.imported} 個概念。`, { confirmText: '好' })
     })
   const depth = (c: Concept) => c.path.split('.').length - 1
+  const closeThen = async (f: () => Promise<void>) => {
+    const keep = sel
+    setSel(null)
+    await f()
+    if (keep) setSel((cur) => cur ?? items.find((c) => c.id === keep.id) ?? null)
+  }
   return (
-    <Split>
+    <>
       <Paper p="md">
         <Group mb="sm" gap="xs">
           <Text fw={600}>概念樹</Text>
@@ -653,8 +659,10 @@ function Concepts({ guard }: { guard: Guard }) {
             <Table.Tr>
               <Table.Th>概念</Table.Th>
               <Table.Th>同義詞</Table.Th>
-              <Table.Th>狀態</Table.Th>
-              <Table.Th>文件</Table.Th>
+              <Table.Th w={90} style={{ whiteSpace: 'nowrap' }}>
+                狀態
+              </Table.Th>
+              <Table.Th w={70}>文件</Table.Th>
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
@@ -688,13 +696,10 @@ function Concepts({ guard }: { guard: Guard }) {
           </Table.Tbody>
         </Table>
       </Paper>
-      {sel ? (
-        <Paper p="md">
+      <Modal opened={!!sel} onClose={() => setSel(null)} title={sel?.label} size="md">
+        {sel && (
           <Stack gap="sm">
-            <div>
-              <Text fw={600}>{sel.label}</Text>
-              <Mono>{sel.path}</Mono>
-            </div>
+            <Mono>{sel.path}</Mono>
             <Table withRowBorders={false} verticalSpacing={2} fz="sm">
               <Table.Tbody>
                 <Table.Tr>
@@ -735,29 +740,23 @@ function Concepts({ guard }: { guard: Guard }) {
             </Table>
             {sel.kind === 'metric' && <Code block>{String(sel.mapping?.sql ?? '')}</Code>}
             <Group gap="xs" pt="xs" wrap="wrap">
-              <Button variant="subtle" color="red" size="xs" onClick={() => remove(sel)} mr="auto">
+              <Button variant="subtle" color="red" size="xs" onClick={() => void closeThen(() => remove(sel))} mr="auto">
                 刪除
               </Button>
-              <Button variant="default" size="xs" onClick={() => create(sel)}>
+              <Button variant="default" size="xs" onClick={() => void closeThen(() => create(sel))}>
                 ＋ 子概念
               </Button>
-              <Button variant="default" size="xs" onClick={() => edit(sel)}>
+              <Button variant="default" size="xs" onClick={() => void closeThen(() => edit(sel))}>
                 編輯
               </Button>
-              <Button variant={sel.status === 'certified' ? 'default' : 'filled'} size="xs" onClick={() => certify(sel)}>
+              <Button variant={sel.status === 'certified' ? 'default' : 'filled'} size="xs" onClick={() => void closeThen(() => certify(sel))}>
                 {sel.status === 'certified' ? '取消認證' : '認證'}
               </Button>
             </Group>
           </Stack>
-        </Paper>
-      ) : (
-        <Paper p="xl">
-          <Text size="sm" c="dimmed" ta="center">
-            選一個概念檢視、認證或新增子概念
-          </Text>
-        </Paper>
-      )}
-    </Split>
+        )}
+      </Modal>
+    </>
   )
 }
 
