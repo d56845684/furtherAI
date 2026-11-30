@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
-import { BookOpen, Bot, FileText, LogOut, MessageSquare, Pencil, Plus, Receipt, Settings, Trash2, X } from 'lucide-react'
+import { ActionIcon, Alert, AppShell, Avatar, Button, Burger, Center, Group, NavLink, ScrollArea, Stack, Text, TextInput, Title, Tooltip } from '@mantine/core'
+import { useDisclosure } from '@mantine/hooks'
+import { BookOpen, Bot, FileText, LogOut, MessageSquare, Pencil, Plus, Receipt, Settings, Trash2 } from 'lucide-react'
 import { api, ApiError, type Agent, type ChatSummary, type Me } from './api'
 import Admin from './Admin'
 import Chat from './Chat'
@@ -8,24 +10,19 @@ import { DialogHost, dialog } from './ui'
 
 type Auth = { state: 'loading' } | { state: 'anonymous' } | { state: 'ok'; me: Me }
 
-// ChatGPT-like shell: grey sidebar (nav, new chat per agent, chat list, user
-// row), white main column. Icons are lucide; no emoji.
-export const agentIcon: Record<string, typeof Bot> = {
-  ops_assistant: Receipt,
-  doc_assistant: FileText,
-}
-const AgentIcon = ({ id, size = 18 }: { id: string; size?: number }) => {
-  const I = agentIcon[id] ?? Bot
-  return <I size={size} />
-}
+// Shell: Mantine AppShell with a navbar (nav, new chat per agent, chat list,
+// user row). The chat itself is assistant-ui (Chat.tsx).
+export const agentIcon: Record<string, typeof Bot> = { ops_assistant: Receipt, doc_assistant: FileText }
 
 export default function App() {
   const [auth, setAuth] = useState<Auth>({ state: 'loading' })
   const [agents, setAgents] = useState<Agent[]>([])
   const [chats, setChats] = useState<ChatSummary[]>([])
-  const [current, setCurrent] = useState<string | null>(null)
-  const [view, setView] = useState<'chat' | 'admin' | 'docs'>('chat')
-  const [sidebar, setSidebar] = useState(false) // mobile drawer
+  // dev: ?view=docs|admin&chat=<id> opens a page directly (screenshots, mock mode)
+  const q = import.meta.env.DEV ? new URLSearchParams(window.location.search) : null
+  const [current, setCurrent] = useState<string | null>(q?.get('chat') ?? null)
+  const [view, setView] = useState<'chat' | 'admin' | 'docs'>((q?.get('view') as 'admin' | 'docs' | null) ?? 'chat')
+  const [opened, { toggle, close }] = useDisclosure(false) // mobile navbar
   const [editing, setEditing] = useState<{ id: string; title: string } | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -38,7 +35,6 @@ export default function App() {
         else setError(String(e))
       })
   }, [])
-
   useEffect(() => {
     if (auth.state !== 'ok') return
     api
@@ -54,11 +50,10 @@ export default function App() {
       .then((r) => setChats(r.chats))
       .catch(() => {})
   const fail = (e: unknown) => setError(e instanceof ApiError ? `${e.problem.reason_code}: ${e.problem.detail ?? ''}` : String(e))
-
   const open = (id: string) => {
     setCurrent(id)
     setView('chat')
-    setSidebar(false)
+    close()
   }
   const newChat = async (agentId: string) => {
     try {
@@ -75,7 +70,7 @@ export default function App() {
     const before = chats.find((c) => c.chat_id === editing.id)?.title
     setEditing(null)
     if (!title || title === before) return
-    setChats((prev) => prev.map((c) => (c.chat_id === editing.id ? { ...c, title } : c))) // optimistic
+    setChats((prev) => prev.map((c) => (c.chat_id === editing.id ? { ...c, title } : c)))
     try {
       await api.renameChat(editing.id, title)
     } catch (e) {
@@ -98,136 +93,170 @@ export default function App() {
     window.location.reload()
   }
 
-  if (auth.state === 'loading') return <div className="center">載入中…</div>
+  if (auth.state === 'loading')
+    return (
+      <Center h="100vh">
+        <Text c="dimmed">載入中…</Text>
+      </Center>
+    )
   if (auth.state === 'anonymous')
     return (
-      <div className="center">
-        <h1>Agent Platform</h1>
-        <p>請使用公司帳號登入。</p>
-        <a className="btn primary" href={api.loginUrl()}>
-          登入
-        </a>
-        {error && <p className="error">{error}</p>}
-      </div>
+      <Center h="100vh">
+        <Stack align="center" gap="sm">
+          <Bot size={36} />
+          <Title order={2}>Agent Platform</Title>
+          <Text c="dimmed">請使用公司帳號登入。</Text>
+          <Button component="a" href={api.loginUrl()} size="md">
+            登入
+          </Button>
+          {error && <Alert color="red">{error}</Alert>}
+        </Stack>
+      </Center>
     )
 
   const me = auth.me
   const name = me.username || me.sub
   const nav = (v: 'docs' | 'admin') => () => {
     setView(view === v ? 'chat' : v)
-    setSidebar(false)
+    close()
   }
   return (
-    <div className={'layout' + (sidebar ? ' sidebar-open' : '')}>
+    <AppShell navbar={{ width: 260, breakpoint: 'sm', collapsed: { mobile: !opened } }} padding={0}>
       <DialogHost />
-      {sidebar && <div className="scrim" onClick={() => setSidebar(false)} />}
-      <aside>
-        <header>
-          <span className="brand">
-            <Bot size={20} />
-            Agent Platform
-          </span>
-          <button className="btn icon menu" onClick={() => setSidebar(false)} aria-label="關閉">
-            <X size={18} />
-          </button>
-        </header>
-        <section>
-          <button className={'nav' + (view === 'docs' ? ' active' : '')} onClick={nav('docs')}>
-            <BookOpen size={18} />
-            我的文件
-          </button>
-          <button className={'nav' + (view === 'admin' ? ' active' : '')} onClick={nav('admin')}>
-            <Settings size={18} />
-            管理後台
-          </button>
-        </section>
-        <section>
-          <h3>新對話</h3>
-          {agents.map((a) => (
-            <button key={a.id} className="agent" onClick={() => newChat(a.id)} title={a.description + '\n' + a.tools.join(', ')}>
-              <AgentIcon id={a.id} />
-              <span>{a.description}</span>
-              <Plus size={16} />
-            </button>
-          ))}
-        </section>
-        <section className="chats">
-          <h3>對話</h3>
-          {chats.length === 0 && <div className="empty-list">尚無對話</div>}
+      <AppShell.Navbar className="navbar">
+        <AppShell.Section p="sm">
+          <Group justify="space-between">
+            <Group gap={8}>
+              <Bot size={20} />
+              <Text fw={600}>Agent Platform</Text>
+            </Group>
+            <Burger opened={opened} onClick={toggle} hiddenFrom="sm" size="sm" />
+          </Group>
+        </AppShell.Section>
+        <AppShell.Section px="sm">
+          <NavLink label="我的文件" leftSection={<BookOpen size={18} />} active={view === 'docs'} onClick={nav('docs')} />
+          <NavLink label="管理後台" leftSection={<Settings size={18} />} active={view === 'admin'} onClick={nav('admin')} />
+        </AppShell.Section>
+        <AppShell.Section px="sm" pt="sm">
+          <Text size="xs" c="dimmed" px="sm" pb={4}>
+            新對話
+          </Text>
+          {agents.map((a) => {
+            const I = agentIcon[a.id] ?? Bot
+            return (
+              <NavLink
+                key={a.id}
+                label={a.description}
+                leftSection={<I size={18} />}
+                rightSection={<Plus size={16} />}
+                onClick={() => newChat(a.id)}
+                title={a.tools.join(', ')}
+              />
+            )
+          })}
+        </AppShell.Section>
+        <AppShell.Section grow component={ScrollArea} px="sm" pt="sm">
+          <Text size="xs" c="dimmed" px="sm" pb={4}>
+            對話
+          </Text>
+          {chats.length === 0 && (
+            <Text size="sm" c="dimmed" px="sm">
+              尚無對話
+            </Text>
+          )}
           {chats.map((c) => (
-            <div key={c.chat_id} className={'chat' + (c.chat_id === current && view === 'chat' ? ' active' : '')} onClick={() => open(c.chat_id)} role="button">
-              <MessageSquare size={16} />
-              {editing?.id === c.chat_id ? (
-                <input
-                  autoFocus
-                  value={editing.title}
-                  onChange={(e) => setEditing({ id: c.chat_id, title: e.target.value })}
-                  onBlur={rename}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') rename()
-                    if (e.key === 'Escape') setEditing(null)
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                />
-              ) : (
-                <span>{c.title || '未命名'}</span>
-              )}
-              <div className="actions" onClick={(e) => e.stopPropagation()}>
-                <button title="重新命名" onClick={() => setEditing({ id: c.chat_id, title: c.title })}>
-                  <Pencil size={14} />
-                </button>
-                <button title="刪除" onClick={() => remove(c)}>
-                  <Trash2 size={14} />
-                </button>
-              </div>
-            </div>
+            <NavLink
+              key={c.chat_id}
+              className="chat-link"
+              active={c.chat_id === current && view === 'chat'}
+              onClick={() => open(c.chat_id)}
+              leftSection={<MessageSquare size={16} />}
+              label={
+                editing?.id === c.chat_id ? (
+                  <TextInput
+                    size="xs"
+                    autoFocus
+                    value={editing.title}
+                    onChange={(e) => setEditing({ id: c.chat_id, title: e.currentTarget.value })}
+                    onBlur={rename}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') rename()
+                      if (e.key === 'Escape') setEditing(null)
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                  />
+                ) : (
+                  c.title || '未命名'
+                )
+              }
+              rightSection={
+                <Group gap={0} className="chat-actions" onClick={(e) => e.stopPropagation()}>
+                  <ActionIcon variant="subtle" color="gray" size="sm" title="重新命名" onClick={() => setEditing({ id: c.chat_id, title: c.title })}>
+                    <Pencil size={13} />
+                  </ActionIcon>
+                  <ActionIcon variant="subtle" color="gray" size="sm" title="刪除" onClick={() => remove(c)}>
+                    <Trash2 size={13} />
+                  </ActionIcon>
+                </Group>
+              }
+            />
           ))}
-        </section>
-        <footer>
-          <div className="workspace" title={`${me.sub} · ${me.provider}`}>
-            <span className="avatar">{name.slice(0, 1)}</span>
-            <span className="name">
-              {name}
-              <small>{me.tenant}</small>
-            </span>
-            <button className="btn icon" onClick={logout} title="登出" aria-label="登出">
-              <LogOut size={16} />
-            </button>
-          </div>
-        </footer>
-      </aside>
-      <main>
+        </AppShell.Section>
+        <AppShell.Section p="sm" className="user-row">
+          <Group gap="sm" wrap="nowrap">
+            <Avatar radius="xl" size={32} color="dark">
+              {name.slice(0, 1).toUpperCase()}
+            </Avatar>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <Text size="sm" fw={500} truncate title={`${me.sub} · ${me.provider}`}>
+                {name}
+              </Text>
+              <Text size="xs" c="dimmed">
+                {me.tenant}
+              </Text>
+            </div>
+            <Tooltip label="登出">
+              <ActionIcon variant="subtle" color="gray" onClick={logout} aria-label="登出">
+                <LogOut size={16} />
+              </ActionIcon>
+            </Tooltip>
+          </Group>
+        </AppShell.Section>
+      </AppShell.Navbar>
+      <AppShell.Main className="main">
         {error && (
-          <div className="error banner">
-            <span>{error}</span>
-            <button className="x" onClick={() => setError(null)}>
-              <X size={16} />
-            </button>
-          </div>
+          <Alert color="red" m="md" withCloseButton onClose={() => setError(null)}>
+            {error}
+          </Alert>
         )}
         {view === 'admin' ? (
           <Admin />
         ) : view === 'docs' ? (
           <Docs />
         ) : current ? (
-          <Chat key={current} chatId={current} onTurnDone={refreshChats} onMenu={() => setSidebar(true)} />
+          <Chat key={current} chatId={current} onTurnDone={refreshChats} onMenu={toggle} />
         ) : (
-          <div className="center">
-            <h2>有什麼可以幫忙的？</h2>
-            <p>選一個助理開始對話</p>
-            <div className="chips">
-              {agents.map((a) => (
-                <button key={a.id} className="chip" onClick={() => newChat(a.id)}>
-                  <AgentIcon id={a.id} size={16} /> {a.description}
-                </button>
-              ))}
-            </div>
-            <button className="btn small menu" onClick={() => setSidebar(true)}>
-              對話列表
-            </button>
-          </div>
+          <Center h="100vh">
+            <Stack align="center" gap="sm">
+              <Title order={2}>有什麼可以幫忙的？</Title>
+              <Text c="dimmed">選一個助理開始對話</Text>
+              <Group justify="center" gap="xs">
+                {agents.map((a) => {
+                  const I = agentIcon[a.id] ?? Bot
+                  return (
+                    <Button key={a.id} variant="default" leftSection={<I size={16} />} onClick={() => newChat(a.id)}>
+                      {a.description}
+                    </Button>
+                  )
+                })}
+              </Group>
+              <Button variant="subtle" size="xs" hiddenFrom="sm" onClick={toggle}>
+                對話列表
+              </Button>
+            </Stack>
+          </Center>
         )}
-      </main>
-    </div>
+      </AppShell.Main>
+    </AppShell>
   )
 }

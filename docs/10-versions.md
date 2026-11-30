@@ -52,7 +52,9 @@
 |---|---|
 | `react` / `react-dom` | **19.3.1** |
 | `react-router` | **8.5.3** |
-| `lucide-react` | 0.552.0（線條圖示，ChatGPT 式 UI 取代 emoji；tree-shakable） |
+| `@mantine/core` / `@mantine/hooks` | 9.8.3（網站本體：AppShell、Table、TreeSelect、Modal…） |
+| `@assistant-ui/react` | 0.15.38（對話：ExternalStoreRuntime + 無樣式 primitives） |
+| `lucide-react` | 0.552.0（線條圖示；tree-shakable） |
 | `vite` | **8.3.8** |
 | `@vitejs/plugin-react` | 6.3.0 |
 | `typescript` | **7.0.2** |

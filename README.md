@@ -133,6 +133,8 @@ Session：bff 存進 Valkey 的 token 以 AES-256-GCM 加密，key 為 cookie �
 cd web && npm install && npm run dev     # http://localhost:5173，/v1 與 /auth 代理到 bff:20080
 ```
 
+不開 compose 也能看 UI：`VITE_MOCK=1 npm run dev` 用 `src/mock.ts` 的假資料（含 SSE 串流、確認卡），網址加 `?view=docs|admin`、`?chat=c1`、`?say=問題`、`?scheme=dark` 可直接開到特定畫面（只在 dev build 生效）。
+
 登入後 Keycloak 會導回 bff（20080）；要留在 5173 就用 `http://localhost:20080/auth/login?next=http://localhost:5173/`（已在 `ALLOWED_NEXT_ORIGINS` 白名單）。正式環境由 bff 直接提供 `web/dist`（Dockerfile 的 web stage，`WEB_DIR=/web`）。
 
 ## 開發

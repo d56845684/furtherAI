@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Check, ChevronDown, X } from 'lucide-react'
+import { useEffect, useState, type ReactNode } from 'react'
+import { Badge as MBadge, Button, Checkbox, Group, Modal, Pill, ScrollArea, Stack, Text, TextInput, Textarea } from '@mantine/core'
 
-// Shared UI kit: one in-app <dialog> replaces window.confirm/prompt (which
-// render as un-styleable native sheets). dialog.form() is the primitive;
-// confirm()/prompt() are shortcuts. Mount <DialogHost/> once at the root.
+// Shared UI kit on top of Mantine. dialog.form() is the one way to ask the
+// user for input (admin writes always go through it with withReason, so the
+// audit reason cannot be skipped); confirm()/prompt() are shortcuts. Mount
+// <DialogHost/> once at the root.
 
 export type Field = {
   name: string
@@ -33,7 +34,6 @@ type FormSpec = {
   fields: Field[]
   confirmText?: string
   danger?: boolean
-  // withReason appends the mandatory audit reason field (admin writes)
   withReason?: boolean
 }
 
@@ -62,11 +62,12 @@ export const dialog = {
   },
 }
 
+const fieldsOf = (p: FormSpec): Field[] => (p.withReason ? [...p.fields, reasonField] : p.fields)
+
 export function DialogHost() {
   const [p, setP] = useState<Pending | null>(null)
   const [values, setValues] = useState<Record<string, string>>({})
   const [touched, setTouched] = useState(false)
-  const ref = useRef<HTMLDialogElement>(null)
 
   useEffect(() => {
     setPendingRef = (next) => {
@@ -79,15 +80,8 @@ export function DialogHost() {
       setPendingRef = null
     }
   }, [])
-  useEffect(() => {
-    const el = ref.current
-    if (!el) return
-    if (p && !el.open) el.showModal()
-    if (!p && el.open) el.close()
-  }, [p])
 
-  if (!p) return <dialog ref={ref} className="dlg" />
-  const fields = fieldsOf(p)
+  const fields = p ? fieldsOf(p) : []
   const invalid = (f: Field) => {
     const v = (values[f.name] ?? '').trim()
     if (f.required && !v) return '必填'
@@ -97,6 +91,7 @@ export function DialogHost() {
   const problems = fields.map(invalid)
   const ok = problems.every((x) => x === null)
   const finish = (v: Record<string, string> | null) => {
+    if (!p) return
     const resolve = p.resolve
     setP(null)
     resolve(v)
@@ -107,77 +102,86 @@ export function DialogHost() {
     finish(Object.fromEntries(fields.map((f) => [f.name, (values[f.name] ?? '').trim()])))
   }
   return (
-    <dialog
-      ref={ref}
-      className="dlg"
-      onCancel={(e) => {
-        e.preventDefault()
-        finish(null)
-      }}
-      onClick={(e) => {
-        if (e.target === ref.current) finish(null) // backdrop
-      }}
-    >
-      <form
-        method="dialog"
-        className="dlg-card"
-        onSubmit={(e) => {
-          e.preventDefault()
-          submit()
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit()
-        }}
-      >
-        <h2>{p.title}</h2>
-        <button type="button" className="btn icon dlg-close" onClick={() => finish(null)} aria-label="關閉">
-          <X size={18} />
-        </button>
-        {p.body && <div className="dlg-body">{p.body}</div>}
-        {fields.map((f, i) => (
-          <label key={f.name} className="field">
-            <span>
-              {f.label}
-              {f.required && <em> *</em>}
-            </span>
-            {f.options ? (
-              <Choices field={f} value={values[f.name] ?? ''} onChange={(v) => setValues({ ...values, [f.name]: v })} />
-            ) : f.multiline ? (
-              <textarea
-                className="input"
-                rows={3}
-                autoFocus={f.autoFocus ?? i === 0}
-                placeholder={f.placeholder}
-                value={values[f.name] ?? ''}
-                onChange={(e) => setValues({ ...values, [f.name]: e.target.value })}
-              />
-            ) : (
-              <input
-                className="input"
-                autoFocus={f.autoFocus ?? i === 0}
-                placeholder={f.placeholder}
-                value={values[f.name] ?? ''}
-                onChange={(e) => setValues({ ...values, [f.name]: e.target.value })}
-              />
+    <Modal opened={!!p} onClose={() => finish(null)} title={p?.title} size="md">
+      {p && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            submit()
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit()
+          }}
+        >
+          <Stack gap="sm">
+            {p.body && (
+              <Text size="sm" c="dimmed" component="div">
+                {p.body}
+              </Text>
             )}
-            {touched && problems[i] ? <small className="bad">{problems[i]}</small> : f.hint ? <small>{f.hint}</small> : null}
-          </label>
-        ))}
-        <div className="dlg-actions">
-          <button type="button" className="btn" onClick={() => finish(null)}>
-            取消
-          </button>
-          <button type="submit" className={'btn ' + (p.danger ? 'danger' : 'primary')} disabled={touched && !ok}>
-            {p.confirmText ?? (p.danger ? '刪除' : '確定')}
-          </button>
-        </div>
-      </form>
-    </dialog>
+            {fields.map((f, i) => {
+              const err = touched ? problems[i] : null
+              const set = (v: string) => setValues({ ...values, [f.name]: v })
+              if (f.options)
+                return (
+                  <Stack key={f.name} gap={4}>
+                    <Text size="sm" fw={500}>
+                      {f.label}
+                      {f.required && (
+                        <Text span c="red">
+                          {' '}
+                          *
+                        </Text>
+                      )}
+                    </Text>
+                    <Choices field={f} value={values[f.name] ?? ''} onChange={set} />
+                    {err ? (
+                      <Text size="xs" c="red">
+                        {err}
+                      </Text>
+                    ) : (
+                      f.hint && (
+                        <Text size="xs" c="dimmed">
+                          {f.hint}
+                        </Text>
+                      )
+                    )}
+                  </Stack>
+                )
+              const common = {
+                key: f.name,
+                label: f.label,
+                required: f.required,
+                placeholder: f.placeholder,
+                description: err ? undefined : f.hint,
+                error: err,
+                value: values[f.name] ?? '',
+                autoFocus: f.autoFocus ?? i === 0,
+                'data-autofocus': (f.autoFocus ?? i === 0) ? true : undefined,
+              }
+              return f.multiline ? (
+                <Textarea {...common} autosize minRows={2} onChange={(e) => set(e.currentTarget.value)} />
+              ) : (
+                <TextInput {...common} onChange={(e) => set(e.currentTarget.value)} />
+              )
+            })}
+            <Group justify="flex-end" mt="xs">
+              <Button variant="default" onClick={() => finish(null)}>
+                取消
+              </Button>
+              <Button type="submit" color={p.danger ? 'red' : undefined} disabled={touched && !ok}>
+                {p.confirmText ?? (p.danger ? '刪除' : '確定')}
+              </Button>
+            </Group>
+          </Stack>
+        </form>
+      )}
+    </Modal>
   )
 }
 
 // Checkbox list; selected values not in options (from allowOther or stale
-// data) are shown as removable chips so nothing silently disappears.
+// data) are shown as removable pills so nothing silently disappears.
 function Choices({ field, value, onChange }: { field: Field; value: string; onChange: (v: string) => void }) {
   const [other, setOther] = useState('')
   const selected = split(value)
@@ -190,31 +194,52 @@ function Choices({ field, value, onChange }: { field: Field; value: string; onCh
     setOther('')
   }
   return (
-    <div className="choices">
-      {(field.options ?? []).length === 0 && <small className="muted">（沒有可選項目）</small>}
-      {(field.options ?? []).map((o) => (
-        <label key={o.value} className={'choice' + (selected.includes(o.value) ? ' on' : '')}>
-          <input type="checkbox" checked={selected.includes(o.value)} onChange={(e) => toggle(o.value, e.target.checked)} />
-          <span>{o.label ?? o.value}</span>
-          {o.hint && <small>{o.hint}</small>}
-        </label>
-      ))}
-      {extra.length > 0 && (
-        <div className="chips left">
-          {extra.map((v) => (
-            <button key={v} type="button" className="chip on" title="移除" onClick={() => toggle(v, false)}>
-              {v} ×
-            </button>
+    <Stack gap="xs">
+      <ScrollArea.Autosize mah={260} type="auto" className="choices">
+        <Stack gap={2}>
+          {(field.options ?? []).length === 0 && (
+            <Text size="sm" c="dimmed">
+              （沒有可選項目）
+            </Text>
+          )}
+          {(field.options ?? []).map((o) => (
+            <Checkbox
+              key={o.value}
+              className={'choice' + (selected.includes(o.value) ? ' on' : '')}
+              checked={selected.includes(o.value)}
+              onChange={(e) => toggle(o.value, e.currentTarget.checked)}
+              label={
+                <Group justify="space-between" gap="xs" wrap="nowrap">
+                  <span>{o.label ?? o.value}</span>
+                  {o.hint && (
+                    <Text size="xs" c="dimmed" span>
+                      {o.hint}
+                    </Text>
+                  )}
+                </Group>
+              }
+              styles={{ labelWrapper: { flex: 1 } }}
+            />
           ))}
-        </div>
+        </Stack>
+      </ScrollArea.Autosize>
+      {extra.length > 0 && (
+        <Pill.Group>
+          {extra.map((v) => (
+            <Pill key={v} withRemoveButton onRemove={() => toggle(v, false)}>
+              {v}
+            </Pill>
+          ))}
+        </Pill.Group>
       )}
       {field.allowOther && (
-        <div className="row">
-          <input
-            className="input grow"
+        <Group gap="xs">
+          <TextInput
+            style={{ flex: 1 }}
+            size="sm"
             placeholder="其他（逗號分隔）"
             value={other}
-            onChange={(e) => setOther(e.target.value)}
+            onChange={(e) => setOther(e.currentTarget.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault()
@@ -222,86 +247,17 @@ function Choices({ field, value, onChange }: { field: Field; value: string; onCh
               }
             }}
           />
-          <button type="button" className="btn small" onClick={addOther} disabled={!other.trim()}>
+          <Button size="sm" variant="default" onClick={addOther} disabled={!other.trim()}>
             加入
-          </button>
-        </div>
+          </Button>
+        </Group>
       )}
-    </div>
+    </Stack>
   )
-}
-
-function fieldsOf(p: FormSpec): Field[] {
-  return p.withReason ? [...p.fields, reasonField] : p.fields
 }
 
 // Status badge used by tool rows, admin tables and audit outcomes.
-export function Badge({ tone, children }: { tone: 'ok' | 'bad' | 'warn' | 'muted' | 'info'; children: ReactNode }) {
-  return <span className={'badge ' + tone}>{children}</span>
-}
-
-// Dropdown: a styled replacement for <select>. Options may carry a depth for
-// tree-shaped lists and a hint shown on the right. Closes on outside click / Esc.
-export type DropdownOption = { value: string; label: string; depth?: number; hint?: string }
-export function Dropdown({
-  value,
-  options,
-  onChange,
-  placeholder = '選擇',
-  title,
-}: {
-  value: string
-  options: DropdownOption[]
-  onChange: (v: string) => void
-  placeholder?: string
-  title?: string
-}) {
-  const [open, setOpen] = useState(false)
-  const ref = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (!open) return
-    const onDoc = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false)
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
-    document.addEventListener('mousedown', onDoc)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', onDoc)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [open])
-  const current = options.find((o) => o.value === value)
-  return (
-    <div className={'dropdown' + (open ? ' open' : '')} ref={ref}>
-      <button type="button" className="btn dropdown-btn" onClick={() => setOpen(!open)} title={title} aria-haspopup="listbox" aria-expanded={open}>
-        <span className="grow">{current?.label ?? placeholder}</span>
-        <ChevronDown size={14} />
-      </button>
-      {open && (
-        <div className="menu" role="listbox">
-          {options.map((o) => (
-            <button
-              key={o.value}
-              type="button"
-              role="option"
-              aria-selected={o.value === value}
-              className={'item' + (o.value === value ? ' on' : '')}
-              style={{ paddingLeft: 12 + (o.depth ?? 0) * 16 }}
-              onClick={() => {
-                onChange(o.value)
-                setOpen(false)
-              }}
-            >
-              <span className="grow">{o.label}</span>
-              {o.hint && <small>{o.hint}</small>}
-              {o.value === value && <Check size={14} />}
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-  )
+const tones = { ok: 'teal', bad: 'red', warn: 'orange', muted: 'gray', info: 'blue' } as const
+export function Badge({ tone, children }: { tone: keyof typeof tones; children: ReactNode }) {
+  return <MBadge color={tones[tone]}>{children}</MBadge>
 }
