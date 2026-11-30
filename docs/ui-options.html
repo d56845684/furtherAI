@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UI 元件庫比較</title>
+<style>
+  :root { --bg:#f6f6f4; --fg:#1b1b1a; --muted:#6b6b66; --line:#e2e2de; --card:#fff; --accent:#1f6feb; }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.6 ui-sans-serif,-apple-system,"Segoe UI","Noto Sans TC",sans-serif; padding:28px max(16px,4vw) 60px }
+  h1 { font-size:26px; letter-spacing:-.02em; margin:0 0 6px }
+  .lead { color:var(--muted); max-width:70ch; margin:0 0 24px }
+  .opt { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px 20px; margin:0 0 22px }
+  .opt header { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:baseline; margin-bottom:10px }
+  .opt h2 { font-size:18px; margin:0 }
+  .tag { font-size:12px; padding:2px 9px; border-radius:999px; background:#eef2f7; color:#334 }
+  .tag.ok { background:#e6f4ea; color:#1e7a3c } .tag.no { background:#fdecec; color:#b42318 } .tag.so { background:#fff4e0; color:#9a5b00 }
+  .opt p { margin:0 0 12px; color:var(--muted); max-width:90ch }
+  iframe { width:100%; height:470px; border:1px solid var(--line); border-radius:10px; background:#fff }
+  .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(560px,1fr)); gap:12px }
+  .grid4 iframe { height:460px }
+  table.cmp { border-collapse:collapse; width:100%; font-size:13px; margin:0 0 28px; background:var(--card); border:1px solid var(--line); border-radius:12px; overflow:hidden }
+  .cmp th,.cmp td { text-align:left; padding:8px 12px; border-bottom:1px solid var(--line); vertical-align:top }
+  .cmp th { background:#fafaf8; font-weight:600 }
+  code { background:#eeeeea; padding:1px 5px; border-radius:4px; font-size:12px }
+</style>
+</head>
+<body>
+<h1>UI 元件庫比較</h1>
+<p class="lead">同一個畫面（側欄、對話、文件表格、主題下拉、對話框）用六套現成元件庫各畫一次，全部從 CDN 載入，不是截圖。每段上方寫明導入成本。目前的 ChatGPT 式自製 CSS 排在最前面當基準。</p>
+
+<table class="cmp">
+<thead><tr><th>選項</th><th>長相</th><th>導入我們這個 React + Vite 專案要做什麼</th><th>下拉／對話框</th><th>適合</th></tr></thead>
+<tbody>
+<tr><td><b>A 現況</b>（自製 token CSS + lucide）</td><td>ChatGPT 式中性灰</td><td>不用動</td><td>自己寫的 Dropdown／&lt;dialog&gt;</td><td>想維持現在風格</td></tr>
+<tr><td><b>B Ant Design 5</b></td><td>企業後台、資訊密度高</td><td><code>npm i antd</code>；對話頁與管理後台改用 antd 元件（Table、Select、Modal、Form 很強），約 2–3 天</td><td>內建、品質最好</td><td>管理後台為主的產品、台灣企業最熟悉的長相</td></tr>
+<tr><td><b>C Shoelace</b>（Web Components）</td><td>乾淨、略帶 macOS 感</td><td><code>npm i @shoelace-style/shoelace</code>；元件是 custom element，React 直接用，CSS 變數換色，約 1–2 天</td><td>內建 sl-select／sl-dialog，動畫好</td><td>不想綁 React 元件庫、想保留自製版型只換控制項</td></tr>
+<tr><td><b>D daisyUI 5</b>（Tailwind 外掛）</td><td>35 套內建主題可切換（下面示範 4 套）</td><td>導入 Tailwind + daisyUI，類名重寫全部 JSX，約 3–4 天</td><td>CSS-only，下拉用 details，彈窗用 &lt;dialog&gt;</td><td>想要「一鍵換主題」、品牌色常改</td></tr>
+<tr><td><b>E Bootstrap 5</b></td><td>經典、大家都認得</td><td><code>npm i bootstrap</code>，類名改寫，約 2 天</td><td>需要 JS bundle 才有下拉／modal</td><td>保守、傳統內部系統</td></tr>
+<tr><td><b>F Bulma 1</b></td><td>圓潤、明亮</td><td>純 CSS，類名改寫，約 2 天</td><td>沒有 JS，下拉與 modal 要自己寫</td><td>想要比 Bootstrap 輕、長相友善</td></tr>
+<tr><td><b>G Pico 2</b>（classless）</td><td>極簡文件風</td><td>幾乎零改寫，但版型自由度低</td><td>原生控制項加樣式</td><td>內部工具、不在乎品牌</td></tr>
+<tr><td colspan="5" style="color:#6b6b66">沒畫出來但值得知道：<b>Radix Themes</b>（React，風格最接近 ChatGPT／Linear，無 Tailwind）、<b>Mantine</b>（React，元件最齊、hooks 多）、<b>MUI</b>（Material 風，Google 味重）、<b>shadcn/ui</b>（把元件原始碼複製進專案，需 Tailwind；ChatGPT 本身就是這一路）。這四套無法用純 HTML 示範，要看的話我可以用其中一套把「我的文件」頁重畫一份。</td></tr>
+</tbody>
+</table>
+
+<section class="opt">
+  <header><h2>A. 現況：自製 CSS（ChatGPT 式）</h2><span class="tag ok">零成本</span></header>
+  <p>目前 <code>web/src/styles.css</code> 的 token 系統，下拉是剛換上的應用內選單（不是瀏覽器原生）。</p>
+  <iframe id="f-current"></iframe>
+</section>
+
+<section class="opt">
+  <header><h2>B. Ant Design 5</h2><span class="tag so">中等成本</span><span class="tag">React 元件庫</span></header>
+  <p>企業後台的標準答案：表格、表單、選單、Modal 都是成熟元件；對話頁要自己排，但控制項品質最好。下面是真的 antd 元件（UMD）。</p>
+  <iframe id="f-antd"></iframe>
+</section>
+
+<section class="opt">
+  <header><h2>C. Shoelace 2</h2><span class="tag ok">低成本</span><span class="tag">Web Components</span></header>
+  <p>只換控制項（按鈕、下拉、對話框、標籤），版型與色票維持我們自己的；用 CSS 變數就能貼近 ChatGPT 的灰。</p>
+  <iframe id="f-shoelace"></iframe>
+</section>
+
+<section class="opt">
+  <header><h2>D. daisyUI 5（四套主題）</h2><span class="tag no">成本較高</span><span class="tag">Tailwind</span></header>
+  <p>同一份 HTML，只改 <code>data-theme</code>：corporate／business／nord／cupcake。還有 31 套可選，也能自訂。</p>
+  <div class="grid4">
+    <iframe id="f-daisy-corporate"></iframe>
+    <iframe id="f-daisy-business"></iframe>
+    <iframe id="f-daisy-nord"></iframe>
+    <iframe id="f-daisy-cupcake"></iframe>
+  </div>
+</section>
+
+<section class="opt">
+  <header><h2>E. Bootstrap 5.3</h2><span class="tag so">中等成本</span></header>
+  <p>最通用的長相；深色模式內建（<code>data-bs-theme</code>）。</p>
+  <iframe id="f-bootstrap"></iframe>
+</section>
+
+<section class="opt">
+  <header><h2>F. Bulma 1.0</h2><span class="tag so">中等成本</span><span class="tag">純 CSS</span></header>
+  <p>圓潤友善，沒有 JS，互動元件要自己接。</p>
+  <iframe id="f-bulma"></iframe>
+</section>
+
+<section class="opt">
+  <header><h2>G. Pico 2</h2><span class="tag ok">極低成本</span><span class="tag">classless</span></header>
+  <p>幾乎不用類名，原生元素直接好看；但版型與密度較難控制，較像文件站。</p>
+  <iframe id="f-pico"></iframe>
+</section>
+
+<script>
+// ---- shared mock content; each framework wraps it in its own classes ----
+const DOCS = [
+  ['出差辦法：04出差與返鄉補助之高鐵路段.pdf','出差與外調','規章辦法與公告','11/30 14:02'],
+  ['B‧申　請：01.結婚.pdf','職委會福利互助','規章辦法與公告','11/30 14:03'],
+  ['00到職人員［全體同仁］應繳基本文件_勞動契約(一般人員)114.09版.pdf','到職應繳文件','表單與申請書','11/30 14:05'],
+  ['集團版人力資源管理系統-使用手冊(通用版).pdf','使用手冊與FAQ','操作手冊與流程圖','11/30 14:06'],
+];
+const NAV = ['我的文件','管理後台','新對話 · 營運助理','新對話 · 文件助理','各狀態訂單統計','出差規定 Q&A'];
+const Q = '計程車單趟超過多少錢需要附事由？';
+const A = '根據《業務部出差報支規定（2026 版）》，計程車單趟超過 <b>500 元</b>需要附上事由。來源：sales-travel-policy.pdf';
+const set = (id, html) => { document.getElementById(id).srcdoc = html; };
+const rows = (td) => DOCS.map(d => `<tr><td>${d[0]}</td><td>${td(d[1])} ${td(d[2])}</td><td>${d[3]}</td></tr>`).join('');
+
+// A. current CSS
+fetch('../web/dist/assets/').catch(()=>{});
+set('f-current', `<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="ui-options/app.css"><style>body{padding:0}.layout{height:470px}</style>
+<div class="layout"><aside><header><span class="brand">Agent Platform</span></header><section>${NAV.slice(0,2).map((n,i)=>`<button class="nav${i?' active':''}">${n}</button>`).join('')}</section><section class="chats"><h3>對話</h3>${NAV.slice(4).map(n=>`<div class="chat"><span>${n}</span></div>`).join('')}</section></aside>
+<main><div class="admin docs"><div class="page-head"><h1>我的文件</h1></div><section class="card"><div class="toolbar"><h3>看得到的文件</h3><span class="badge muted">224</span><span class="grow"></span>
+<div class="dropdown open"><button class="btn dropdown-btn"><span class="grow">全部主題</span>▾</button><div class="menu"><button class="item on"><span class="grow">全部主題</span>✓</button><button class="item" style="padding-left:12px"><span class="grow">便民與行政</span><small>46</small></button><button class="item" style="padding-left:28px"><span class="grow">職委會福利互助</span><small>14</small></button><button class="item" style="padding-left:12px"><span class="grow">出勤與請假</span><small>30</small></button></div></div>
+<button class="btn small">匯入</button><button class="btn small primary">＋ 標記</button></div>
+<table class="grid"><thead><tr><th>文件</th><th>主題標籤</th><th>更新</th></tr></thead><tbody>${rows(t=>`<span class="chip on">${t}</span>`)}</tbody></table></section></div></main></div>`);
+
+// B. Ant Design (UMD)
+set('f-antd', `<!doctype html><meta charset="utf-8"><div id="root"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"><\/script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"><\/script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dayjs/1.11.13/dayjs.min.js"><\/script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/antd/5.22.2/antd.min.js"><\/script>
+<script>
+const {Layout,Menu,Table,Tag,Select,Button,Modal,Checkbox,Input,Space,Typography}=antd; const h=React.createElement;
+const docs=${JSON.stringify(DOCS)}.map((d,i)=>({key:i,name:d[0],tags:[d[1],d[2]],at:d[3]}));
+function App(){return h(Layout,{style:{height:470}},
+ h(Layout.Sider,{theme:'light',width:220},h(Menu,{mode:'inline',defaultSelectedKeys:['1'],items:${JSON.stringify(NAV)}.map((n,i)=>({key:String(i),label:n}))})),
+ h(Layout.Content,{style:{padding:20,background:'#f5f5f5',overflow:'auto'}},
+  h(Typography.Title,{level:4,style:{marginTop:0}},'我的文件'),
+  h(Space,{style:{marginBottom:12}},h(Select,{defaultValue:'all',style:{width:220},options:[{value:'all',label:'全部主題'},{value:'a',label:'便民與行政 (46)'},{value:'b',label:'　職委會福利互助 (14)'},{value:'c',label:'出勤與請假 (30)'}]}),h(Button,null,'匯入'),h(Button,{type:'primary'},'＋ 標記')),
+  h(Table,{size:'small',pagination:false,dataSource:docs,columns:[{title:'文件',dataIndex:'name'},{title:'主題標籤',dataIndex:'tags',render:t=>t.map(x=>h(Tag,{color:'blue',key:x},x))},{title:'更新',dataIndex:'at',width:110}]}),
+  h('div',{style:{marginTop:14,padding:14,background:'#fff',border:'1px solid #e5e5e5',borderRadius:8,width:360}},h(Typography.Text,{strong:true},'指派角色'),h('div',{style:{margin:'8px 0'}},h(Checkbox.Group,{options:['sales_rep','hr_viewer','auditor'],defaultValue:['sales_rep']})),h(Input.TextArea,{rows:2,placeholder:'變更理由（會寫進稽核紀錄）'}),h(Space,{style:{marginTop:10,float:'right'}},h(Button,null,'取消'),h(Button,{type:'primary'},'儲存')))
+ ));}
+ReactDOM.createRoot(document.getElementById('root')).render(h(App));
+<\/script>`);
+
+// C. Shoelace
+set('f-shoelace', `<!doctype html><meta charset="utf-8">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@shoelace-style/shoelace@2.20.1/cdn/themes/light.css">
+<script type="module" src="https://cdn.jsdelivr.net/npm/@shoelace-style/shoelace@2.20.1/cdn/shoelace-autoloader.js"><\/script>
+<style>body{margin:0;font:14px/1.5 -apple-system,"Noto Sans TC",sans-serif;display:grid;grid-template-columns:220px 1fr;height:470px;color:#0d0d0d}aside{background:#f9f9f9;padding:10px}aside div{padding:7px 10px;border-radius:8px}aside .on{background:#e8e8e8}main{padding:18px;overflow:auto}h1{font-size:20px;margin:0 0 10px}.bar{display:flex;gap:8px;align-items:center;margin-bottom:10px}table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:8px;border-bottom:1px solid #eee}</style>
+<aside>${NAV.map((n,i)=>`<div class="${i==0?'on':''}">${n}</div>`).join('')}</aside>
+<main><h1>我的文件</h1><div class="bar"><sl-select value="all" style="width:230px"><sl-option value="all">全部主題</sl-option><sl-option value="a">便民與行政 (46)</sl-option><sl-option value="b">　職委會福利互助 (14)</sl-option><sl-option value="c">出勤與請假 (30)</sl-option></sl-select><sl-button size="small">匯入</sl-button><sl-button size="small" variant="primary">＋ 標記</sl-button></div>
+<table><thead><tr><th>文件</th><th>主題標籤</th><th>更新</th></tr></thead><tbody>${rows(t=>`<sl-tag size="small" pill>${t}</sl-tag>`)}</tbody></table>
+<sl-dialog label="指派角色" open><sl-checkbox checked>sales_rep</sl-checkbox><br><sl-checkbox>hr_viewer</sl-checkbox><br><sl-checkbox>auditor</sl-checkbox><sl-textarea rows="2" placeholder="變更理由（會寫進稽核紀錄）" style="margin-top:10px"></sl-textarea><sl-button slot="footer">取消</sl-button><sl-button slot="footer" variant="primary">儲存</sl-button></sl-dialog></main>`);
+
+// D. daisyUI themes
+const daisy = (theme) => `<!doctype html><html data-theme="${theme}"><meta charset="utf-8">
+<link href="https://cdn.jsdelivr.net/npm/daisyui@5.0.35/daisyui.css" rel="stylesheet"><script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.1.8"><\/script>
+<body class="h-screen grid grid-cols-[200px_1fr] text-sm" style="height:460px">
+<aside class="bg-base-200 p-2"><ul class="menu w-full"><li class="menu-title">${theme}</li>${NAV.map((n,i)=>`<li><a class="${i==0?'menu-active':''}">${n}</a></li>`).join('')}</ul></aside>
+<main class="p-4 bg-base-100 overflow-auto"><h1 class="text-lg font-semibold mb-2">我的文件</h1>
+<div class="flex gap-2 items-center mb-2"><details class="dropdown" open><summary class="btn btn-sm">全部主題 ▾</summary><ul class="menu dropdown-content bg-base-100 rounded-box shadow w-56 z-10"><li><a class="menu-active">全部主題</a></li><li><a>便民與行政 <span class="badge badge-ghost badge-sm">46</span></a></li><li><a class="pl-6">職委會福利互助 <span class="badge badge-ghost badge-sm">14</span></a></li><li><a>出勤與請假 <span class="badge badge-ghost badge-sm">30</span></a></li></ul></details><button class="btn btn-sm">匯入</button><button class="btn btn-sm btn-primary">＋ 標記</button></div>
+<table class="table table-sm"><thead><tr><th>文件</th><th>主題標籤</th><th>更新</th></tr></thead><tbody>${rows(t=>`<span class="badge badge-soft badge-primary badge-sm">${t}</span>`)}</tbody></table>
+<div class="card bg-base-200 mt-3 w-80"><div class="card-body p-4"><h3 class="card-title text-sm">指派角色</h3><label class="label gap-2"><input type="checkbox" class="checkbox checkbox-sm" checked>sales_rep</label><label class="label gap-2"><input type="checkbox" class="checkbox checkbox-sm">hr_viewer</label><textarea class="textarea textarea-sm w-full" rows="2" placeholder="變更理由"></textarea><div class="card-actions justify-end"><button class="btn btn-sm">取消</button><button class="btn btn-sm btn-primary">儲存</button></div></div></div></main></body></html>`;
+for (const t of ['corporate','business','nord','cupcake']) set('f-daisy-'+t, daisy(t));
+
+// E. Bootstrap
+set('f-bootstrap', `<!doctype html><meta charset="utf-8"><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<style>body{height:470px;display:grid;grid-template-columns:220px 1fr}aside{background:#f8f9fa;border-right:1px solid #dee2e6;padding:10px}main{padding:18px;overflow:auto;position:relative}</style>
+<aside class="nav flex-column nav-pills">${NAV.map((n,i)=>`<a class="nav-link${i==0?' active':''}" href="#">${n}</a>`).join('')}</aside>
+<main><h5>我的文件</h5><div class="d-flex gap-2 align-items-center mb-2"><div class="dropdown"><button class="btn btn-outline-secondary btn-sm dropdown-toggle">全部主題</button><ul class="dropdown-menu show" style="position:static;display:block;width:220px"><li><a class="dropdown-item active">全部主題</a></li><li><a class="dropdown-item">便民與行政 <span class="badge text-bg-light">46</span></a></li><li><a class="dropdown-item ps-4">職委會福利互助 <span class="badge text-bg-light">14</span></a></li><li><a class="dropdown-item">出勤與請假 <span class="badge text-bg-light">30</span></a></li></ul></div><button class="btn btn-sm btn-outline-secondary">匯入</button><button class="btn btn-sm btn-primary">＋ 標記</button></div>
+<table class="table table-sm table-hover"><thead><tr><th>文件</th><th>主題標籤</th><th>更新</th></tr></thead><tbody>${rows(t=>`<span class="badge rounded-pill text-bg-primary-subtle text-primary">${t}</span>`)}</tbody></table>
+<div class="modal d-block" style="position:absolute;background:rgba(0,0,0,.35)"><div class="modal-dialog modal-sm"><div class="modal-content"><div class="modal-header"><h6 class="modal-title">指派角色</h6></div><div class="modal-body"><div class="form-check"><input class="form-check-input" type="checkbox" checked><label class="form-check-label">sales_rep</label></div><div class="form-check"><input class="form-check-input" type="checkbox"><label class="form-check-label">hr_viewer</label></div><textarea class="form-control form-control-sm mt-2" rows="2" placeholder="變更理由"></textarea></div><div class="modal-footer"><button class="btn btn-sm btn-secondary">取消</button><button class="btn btn-sm btn-primary">儲存</button></div></div></div></div></main>`);
+
+// F. Bulma
+set('f-bulma', `<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bulma@1.0.2/css/bulma.min.css">
+<style>body{height:470px;display:grid;grid-template-columns:220px 1fr}aside{background:#f5f5f5;padding:10px}main{padding:18px;overflow:auto;position:relative}</style>
+<aside class="menu"><ul class="menu-list">${NAV.map((n,i)=>`<li><a class="${i==0?'is-active':''}">${n}</a></li>`).join('')}</ul></aside>
+<main><h1 class="title is-5">我的文件</h1><div class="field is-grouped"><div class="dropdown is-active"><div class="dropdown-trigger"><button class="button is-small">全部主題 ▾</button></div><div class="dropdown-menu"><div class="dropdown-content"><a class="dropdown-item is-active">全部主題</a><a class="dropdown-item">便民與行政 <span class="tag is-light">46</span></a><a class="dropdown-item pl-5">職委會福利互助 <span class="tag is-light">14</span></a><a class="dropdown-item">出勤與請假 <span class="tag is-light">30</span></a></div></div></div><p class="control"><button class="button is-small">匯入</button></p><p class="control"><button class="button is-small is-link">＋ 標記</button></p></div>
+<table class="table is-fullwidth is-narrow is-hoverable"><thead><tr><th>文件</th><th>主題標籤</th><th>更新</th></tr></thead><tbody>${rows(t=>`<span class="tag is-link is-light is-rounded">${t}</span>`)}</tbody></table>
+<div class="modal is-active" style="position:absolute"><div class="modal-background"></div><div class="modal-card" style="width:360px"><header class="modal-card-head"><p class="modal-card-title is-size-6">指派角色</p></header><section class="modal-card-body"><label class="checkbox"><input type="checkbox" checked> sales_rep</label><br><label class="checkbox"><input type="checkbox"> hr_viewer</label><textarea class="textarea is-small mt-2" rows="2" placeholder="變更理由"></textarea></section><footer class="modal-card-foot"><button class="button is-small">取消</button><button class="button is-small is-link">儲存</button></footer></div></div></main>`);
+
+// G. Pico
+set('f-pico', `<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.0.6/css/pico.min.css">
+<style>body{height:470px;display:grid;grid-template-columns:220px 1fr;margin:0}aside{background:var(--pico-card-sectioning-background-color);padding:12px}main{padding:18px;overflow:auto;position:relative}table{font-size:13px}</style>
+<aside><nav><ul>${NAV.map((n,i)=>`<li><a href="#" ${i==0?'aria-current="page"':''}>${n}</a></li>`).join('')}</ul></nav></aside>
+<main><h4>我的文件</h4><div role="group"><details class="dropdown" open><summary>全部主題</summary><ul><li><a>全部主題</a></li><li><a>便民與行政 (46)</a></li><li><a>　職委會福利互助 (14)</a></li><li><a>出勤與請假 (30)</a></li></ul></details><button class="secondary outline">匯入</button><button>＋ 標記</button></div>
+<table><thead><tr><th>文件</th><th>主題標籤</th><th>更新</th></tr></thead><tbody>${rows(t=>`<kbd>${t}</kbd>`)}</tbody></table>
+<dialog open style="position:absolute"><article style="width:360px"><h5>指派角色</h5><label><input type="checkbox" checked> sales_rep</label><label><input type="checkbox"> hr_viewer</label><textarea rows="2" placeholder="變更理由"></textarea><footer><button class="secondary">取消</button><button>儲存</button></footer></article></dialog></main>`);
+</script>
+</body>
+</html>

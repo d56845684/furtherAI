@@ -29,6 +29,32 @@ scripts/seed-docs.sh                           # 建 SFTPGo 使用者 + ingest w
 
 Port 衝突時在 `.env` 設 `PORT_*`。
 
+### 測試帳號（本機）
+
+Keycloak realm `agent-platform`，密碼都和帳號相同；角色與部門存在 `authz.*`（`scripts/seed-local.sh` 寫入），**不在 token 裡**。
+
+| 帳號 | 部門 | 角色 | 能做什麼 | 看不到什麼 |
+|---|---|---|---|---|
+| `alice` | sales, company | `sales_rep` | `search_docs`／`search_terms`／`query_orders`／`run_metric`（只看 sales 的訂單與指標）、`refund_order`（高風險，要在畫面確認）、標記自己看得到的文件 | hr 部門的文件與訂單、管理後台、稽核查詢 |
+| `bob` | hr, company | `hr_viewer` | `search_docs`／`search_terms`（hr + company 文件）、標記文件 | 訂單類工具（`query_orders`／`run_metric` 不會被宣告給 Agent）、管理後台 |
+| `admin` | it, company | `platform_admin` + `auditor` | 管理後台全部：角色／使用者／文件 ACL／概念樹（含認證、匯入匯出）、稽核事件與資料異動查詢、可標記任何文件；工具只有 `search_docs`／`search_terms`／`query_orders`／`run_metric` | 沒有 `refund_order`（寫入權限沒給管理員，刻意的） |
+| 任何沒 seed 的 Keycloak 使用者 | — | — | 登入成功但一律 `authz.subject_unknown`（403） | 全部 |
+
+`company` 部門是 onboarding 知識庫用的全員部門（`scripts/seed-kb.sh` 加的）。
+
+其他服務的帳號：
+
+| 服務 | 帳號 | 用途 |
+|---|---|---|
+| Keycloak 管理 | `admin` / `admin`（http://localhost:20180） | 建使用者、看 client `bff` |
+| SFTPGo 管理 | `admin` / `sftpgoadmin` | 建上傳使用者、看事件規則 |
+| SFTPGo 上傳 | `alice` / `alice` → `t1/dept/sales/`；`bob` / `bob` → `t1/dept/hr/`；`hrkb` / `hrkb` → `t1/dept/company/` | 上傳即 ingest；資料夾決定文件的初始 ACL |
+| ingest API | header `X-Ingest-Token: local-ingest-token` | `GET /v1/failures`、`POST /v1/failures/{id}/retry`、`POST /v1/ingest` |
+| MinIO console | `minio` / `miniosecret` | bucket `docs`、`audit-archive` |
+| Langfuse | `admin@example.com` / `Admin12345!` | trace |
+| PostgreSQL | `postgres` / `pg`；app 角色 `authz_svc` `agent_gateway` `bff_svc` `ingest_svc` `auditor` `archiver` 密碼 `dev` | 整合測試用 `make test-integration` |
+
+
 首次啟動後把 Keycloak 測試使用者寫進權限表，並試打 authz（alice 另有高風險工具 `refund_order`：對話中要求退款會出現確認卡片）：
 
 ```sh

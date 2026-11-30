@@ -439,17 +439,20 @@ func (s *Service) myDocuments(w http.ResponseWriter, r *http.Request, sub Subjec
 	return nil
 }
 
-// putLabels replaces the document's labels with the given certified concepts
-// (all become manual; suggestions not in the list are dropped). Readers only.
+// putLabels replaces the document's *manual* labels with the given certified
+// concepts. Model suggestions are left alone unless listed in concept_ids
+// (accepted → manual) or in dismiss (deleted), so accepting one suggestion
+// never wipes the others. Readers only.
 func (s *Service) putLabels(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
 	var req struct {
 		ConceptIDs []string `json:"concept_ids"`
+		Dismiss    []string `json:"dismiss"`
 	}
 	if err := httpx.DecodeJSON(r, &req); err != nil {
 		return bad(http.StatusBadRequest, "validation.invalid_params", err.Error())
 	}
-	if !allMatch(req.ConceptIDs, conceptIDRe, 20) {
-		return bad(http.StatusBadRequest, "validation.invalid_params", "concept_ids: at most 20 ids")
+	if !allMatch(req.ConceptIDs, conceptIDRe, 20) || !allMatch(req.Dismiss, conceptIDRe, 20) {
+		return bad(http.StatusBadRequest, "validation.invalid_params", "concept_ids / dismiss: at most 20 ids")
 	}
 	want := dedupe(req.ConceptIDs)
 	doc, err := s.loadDoc(r.Context(), tx, sub.TenantID, r.PathValue("doc_id"))
@@ -471,7 +474,8 @@ func (s *Service) putLabels(w http.ResponseWriter, r *http.Request, sub Subject,
 	if n != len(want) {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "unknown or uncertified concept in concept_ids")
 	}
-	if _, err := tx.Exec(r.Context(), `DELETE FROM kb.doc_labels WHERE doc_id = $1 AND NOT (concept_id = ANY ($2))`, doc.DocID, want); err != nil {
+	if _, err := tx.Exec(r.Context(), `DELETE FROM kb.doc_labels WHERE doc_id = $1 AND ((source = 'manual' AND NOT (concept_id = ANY ($2))) OR (source = 'suggested' AND concept_id = ANY ($3)))`,
+		doc.DocID, want, orEmpty(req.Dismiss)); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(r.Context(), `
@@ -479,7 +483,7 @@ func (s *Service) putLabels(w http.ResponseWriter, r *http.Request, sub Subject,
 		ON CONFLICT (doc_id, concept_id) DO UPDATE SET source = 'manual' WHERE kb.doc_labels.source <> 'manual'`, doc.DocID, sub.TenantID, want); err != nil {
 		return err
 	}
-	if err := s.ontologyEvent(r.Context(), tx, sub, "document.label", "document", []string{doc.DocID}, map[string]any{"concept_ids": want}, ""); err != nil {
+	if err := s.ontologyEvent(r.Context(), tx, sub, "document.label", "document", []string{doc.DocID}, map[string]any{"concept_ids": want, "dismissed": orEmpty(req.Dismiss)}, ""); err != nil {
 		return err
 	}
 	httpx.WriteJSON(w, 200, map[string]any{"doc_id": doc.DocID, "concept_ids": want})
