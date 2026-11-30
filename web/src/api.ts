@@ -89,7 +89,7 @@ export const api = {
       resource_ids?: string[]
       approval_id?: string
     }>('POST', `/v1/chats/${id}/confirm`, { nonce, decision, tool }),
-  logout: () => call<void>('POST', '/auth/logout'),
+  logout: () => call<{ logout_url: string }>('POST', '/auth/logout'),
   // ontology (bff proxies to authz): certified concepts, my documents + labels
   concepts: () => call<{ items: Concept[] }>('GET', '/v1/concepts'),
   myDocuments: () => call<{ items: MyDocument[] }>('GET', '/v1/me/documents'),

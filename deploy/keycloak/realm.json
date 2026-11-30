@@ -28,6 +28,9 @@
         "http://localhost:20080/*",
         "http://localhost:5173/*"
       ],
+      "attributes": {
+        "post.logout.redirect.uris": "http://localhost:20080/*##http://localhost:5173/*"
+      },
       "webOrigins": [
         "http://localhost:5173"
       ],

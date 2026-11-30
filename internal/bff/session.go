@@ -119,14 +119,15 @@ type loginState struct {
 
 // OIDC runs Authorization Code + PKCE for one login provider.
 type OIDC struct {
-	Name     string
-	OAuth    oauth2.Config
-	Verifier auth.TokenVerifier
-	Store    *Store
-	DB       *pgxpool.Pool // audit login events (bff_svc)
-	Audit    audit.Logger
-	Secure   bool // cookie Secure flag (false for http://localhost)
-	Public   string
+	EndSession string // OIDC end_session_endpoint; empty when the provider has none
+	Name       string
+	OAuth      oauth2.Config
+	Verifier   auth.TokenVerifier
+	Store      *Store
+	DB         *pgxpool.Pool // audit login events (bff_svc)
+	Audit      audit.Logger
+	Secure     bool // cookie Secure flag (false for http://localhost)
+	Public     string
 	// AllowedNextOrigins may receive post-login redirects besides relative paths (dev: the Vite origin).
 	AllowedNextOrigins []string
 }
@@ -142,8 +143,13 @@ func NewOIDC(ctx context.Context, p auth.Provider, clientSecret, publicURL strin
 	if err != nil {
 		return nil, err
 	}
+	var extra struct {
+		EndSession string `json:"end_session_endpoint"`
+	}
+	_ = prov.Claims(&extra)
 	return &OIDC{
-		Name: p.Name, Verifier: v, Store: st, Public: publicURL,
+		EndSession: extra.EndSession,
+		Name:       p.Name, Verifier: v, Store: st, Public: publicURL,
 		OAuth: oauth2.Config{
 			ClientID: p.ClientID, ClientSecret: clientSecret, Endpoint: prov.Endpoint(),
 			RedirectURL: publicURL + "/auth/callback", Scopes: []string{oidc.ScopeOpenID, "profile", "email"},
@@ -234,15 +240,22 @@ func (o *OIDC) refresh(ctx context.Context, s *Session) error {
 	return o.Store.Save(ctx, s)
 }
 
+// logout ends the bff session and hands the browser the provider's
+// RP-initiated logout URL, so the IdP's own SSO session ends too; without
+// that, the next /auth/login silently signs the same person back in.
 func (o *OIDC) logout(w http.ResponseWriter, r *http.Request) {
+	next := o.Public + "/"
 	if c, err := r.Cookie(CookieName); err == nil {
 		if s, err := o.Store.Get(r.Context(), c.Value); err == nil {
 			o.auditLogin(r, s.Sub, "logout", audit.OutcomeSuccess, "")
+			if o.EndSession != "" && s.IDToken != "" {
+				next = o.EndSession + "?" + url.Values{"id_token_hint": {s.IDToken}, "post_logout_redirect_uri": {o.Public + "/"}, "client_id": {o.OAuth.ClientID}}.Encode()
+			}
 		}
 		_ = o.Store.Delete(r.Context(), c.Value)
 	}
 	http.SetCookie(w, o.cookie("", -1))
-	w.WriteHeader(http.StatusNoContent)
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"logout_url": next})
 }
 
 func (o *OIDC) cookie(v string, maxAge int) *http.Cookie {
