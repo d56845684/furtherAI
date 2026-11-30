@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Alert, Badge, Button, Group, Paper, Pill, Stack, Switch, Table, Text, TextInput, Title, Tooltip, TreeSelect, type TreeNodeData } from '@mantine/core'
+import { Alert, Badge, Button, Group, Paper, Pill, Stack, Switch, Table, Text, TextInput, Title, TreeSelect, type TreeNodeData } from '@mantine/core'
 import { Check, X } from 'lucide-react'
 import { api, ApiError, type Concept, type MyDocument } from './api'
 import { dialog } from './ui'
@@ -184,18 +184,17 @@ export default function Docs() {
                   <Group gap={6}>
                     {d.labels.map((l) =>
                       l.source === 'manual' ? (
-                        <Tooltip key={l.concept_id} label={byId[l.concept_id]?.path ?? l.concept_id} withArrow>
-                          <Pill
-                            withRemoveButton
-                            onRemove={() => remove(d, l.concept_id)}
-                            onClick={() => setConcept(l.concept_id)}
-                            style={{ cursor: 'pointer' }}
-                          >
-                            {byId[l.concept_id]?.label ?? l.concept_id}
-                          </Pill>
-                        </Tooltip>
+                        <Pill
+                          key={l.concept_id}
+                          withRemoveButton
+                          onRemove={() => remove(d, l.concept_id)}
+                          onClick={() => setConcept(l.concept_id)}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          {byId[l.concept_id]?.label ?? l.concept_id}
+                        </Pill>
                       ) : (
-                        <Pill key={l.concept_id} className="pill-suggested" title="模型建議：✓ 接受、× 忽略">
+                        <Pill key={l.concept_id} className="pill-suggested">
                           <Group gap={4} wrap="nowrap">
                             {byId[l.concept_id]?.label ?? l.concept_id}
                             <Check size={12} style={{ cursor: 'pointer' }} onClick={() => accept(d, l.concept_id)} />
