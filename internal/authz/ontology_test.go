@@ -154,12 +154,23 @@ func TestIntegrationOntology(t *testing.T) {
 	if len(docs) != 1 || len(docs[0].(map[string]any)["labels"].([]any)) != 1 {
 		t.Fatalf("my documents: %v", docs)
 	}
-	// set-replace to empty removes the label; a suggested row would go the same way
+	// a model suggestion survives a manual set-replace, is accepted by listing it, and removed only via dismiss
+	if err := audit.WithContext(ctx, pool, seed, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO kb.doc_labels (doc_id, tenant_id, concept_id, source) VALUES ($1, $2, 'leave', 'suggested') ON CONFLICT (doc_id, concept_id) DO UPDATE SET source = 'suggested'`, docSales, tenant)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	st, out, _ = call(alice, "PUT", "/v1/me/documents/"+docSales+"/labels", map[string]any{"concept_ids": []string{}})
-	want("clear labels", st, 200, out)
+	want("clear manual", st, 200, out)
 	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM kb.doc_labels WHERE doc_id = $1 AND source = 'suggested'`, docSales).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("suggestion after clear: %d %v (want 1)", n, err)
+	}
+	st, out, _ = call(alice, "PUT", "/v1/me/documents/"+docSales+"/labels", map[string]any{"concept_ids": []string{}, "dismiss": []string{"leave"}})
+	want("dismiss", st, 200, out)
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM kb.doc_labels WHERE doc_id = $1`, docSales).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("labels after clear: %d %v", n, err)
+		t.Fatalf("labels after dismiss: %d %v", n, err)
 	}
 
 	// YAML export → import under a fresh id set is idempotent (2 upserts, no dupes)

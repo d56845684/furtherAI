@@ -1293,3 +1293,91 @@ textarea.input {
     padding: 16px;
   }
 }
+
+/* label filter on 我的文件 */
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.check input {
+  accent-color: var(--primary);
+  margin: 0;
+}
+/* in-app dropdown (replaces the browser-drawn <select>) */
+.dropdown {
+  position: relative;
+}
+.dropdown-btn {
+  min-width: 180px;
+  max-width: 280px;
+  justify-content: space-between;
+  border-radius: 10px;
+}
+.dropdown-btn .grow {
+  text-align: left;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.dropdown .menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  min-width: 280px;
+  max-height: 360px;
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  padding: 6px;
+  display: grid;
+  gap: 1px;
+  animation: pop 0.12s ease-out;
+}
+.dropdown .item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  background: none;
+  border-radius: 8px;
+  padding: 7px 12px;
+  text-align: left;
+  font-size: 14px;
+  color: var(--text);
+}
+.dropdown .item:hover {
+  background: var(--hover);
+}
+.dropdown .item.on {
+  background: var(--active);
+}
+.dropdown .item small {
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+.chip.on .link,
+.chip.ghost .link {
+  text-decoration: none;
+  color: inherit;
+  font-size: inherit;
+}
+.chip.ghost .x,
+.chip.on .x {
+  border: 0;
+  background: none;
+  color: var(--faint);
+  padding: 0 0 0 4px;
+  line-height: 1;
+}
+.chip.on .x:hover,
+.chip.ghost .x:hover {
+  color: var(--bad);
+}

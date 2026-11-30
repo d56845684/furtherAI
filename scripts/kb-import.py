@@ -18,7 +18,7 @@ BFF = os.environ.get('BFF_URL', 'http://localhost:20080')
 KC = os.environ.get('KC_URL', 'http://localhost:20180')
 
 
-def http(method, url, body=None, headers=None, form=None):
+def http(method, url, body=None, headers=None, form=None, timeout=120):
     h = dict(headers or {})
     data = None
     if form is not None:
@@ -35,7 +35,7 @@ def http(method, url, body=None, headers=None, form=None):
             data = body.encode() if isinstance(body, str) else body
     req = urllib.request.Request(url, data=data, method=method, headers=h)
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read()
             return r.status, (json.loads(raw) if raw and r.headers.get_content_type() == 'application/json' else raw)
     except urllib.error.HTTPError as e:
@@ -89,12 +89,18 @@ def main():
         # retry open ingest failures once (transient: timeouts, LLM hiccups); permanent ones (no text layer) fail again and stay listed
         IN, IT = os.environ.get('INGEST_URL', 'http://localhost:20084'), os.environ.get('INGEST_TOKEN', 'local-ingest-token')
         st, fails = http('GET', f'{IN}/v1/failures', headers={'X-Ingest-Token': IT})
+        PERMANENT = ('no extractable text', 'unsupported document type', 'incorrect format', 'object not found')
         for f in (fails.get('failures', fails.get('items', [])) if isinstance(fails, dict) else fails) if st == 200 else []:
-            if f['id'] not in retried and not f.get('resolved_at'):
-                retried.add(f['id'])
-                http('POST', f'{IN}/v1/failures/{f["id"]}/retry', headers={'X-Ingest-Token': IT})
+            # retry each key once; a failed retry writes a new row, so key (not id) is the memory
+            if f['s3_key'] not in retried and not f.get('resolved_at') and not any(p in f['error'] for p in PERMANENT):
+                retried.add(f['s3_key'])
+                try:  # retry runs the ingest synchronously; a timeout here only means it is still working
+                    http('POST', f'{IN}/v1/failures/{f["id"]}/retry', headers={'X-Ingest-Token': IT}, timeout=20)
+                except Exception:
+                    pass
         st, out = http('GET', f'{BFF}/v1/me/documents', headers=H)
-        assert st == 200, out
+        if st != 200:  # bff redeploy / transient 5xx: try again next poll
+            print(f'  documents list {st}, retrying'); time.sleep(15); continue
         docs = {d['s3_key'].rsplit('/', 1)[-1]: d for d in out['items']}
         missing = [n for n in want if n not in docs]
         failed = subprocess.run(['docker', 'compose', 'exec', '-T', 'postgres', 'psql', '-U', 'postgres', '-At', '-c',

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { X } from 'lucide-react'
+import { Check, ChevronDown, X } from 'lucide-react'
 
 // Shared UI kit: one in-app <dialog> replaces window.confirm/prompt (which
 // render as un-styleable native sheets). dialog.form() is the primitive;
@@ -238,4 +238,70 @@ function fieldsOf(p: FormSpec): Field[] {
 // Status badge used by tool rows, admin tables and audit outcomes.
 export function Badge({ tone, children }: { tone: 'ok' | 'bad' | 'warn' | 'muted' | 'info'; children: ReactNode }) {
   return <span className={'badge ' + tone}>{children}</span>
+}
+
+// Dropdown: a styled replacement for <select>. Options may carry a depth for
+// tree-shaped lists and a hint shown on the right. Closes on outside click / Esc.
+export type DropdownOption = { value: string; label: string; depth?: number; hint?: string }
+export function Dropdown({
+  value,
+  options,
+  onChange,
+  placeholder = '選擇',
+  title,
+}: {
+  value: string
+  options: DropdownOption[]
+  onChange: (v: string) => void
+  placeholder?: string
+  title?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const onDoc = (e: MouseEvent) => {
+      if (!ref.current?.contains(e.target as Node)) setOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+  const current = options.find((o) => o.value === value)
+  return (
+    <div className={'dropdown' + (open ? ' open' : '')} ref={ref}>
+      <button type="button" className="btn dropdown-btn" onClick={() => setOpen(!open)} title={title} aria-haspopup="listbox" aria-expanded={open}>
+        <span className="grow">{current?.label ?? placeholder}</span>
+        <ChevronDown size={14} />
+      </button>
+      {open && (
+        <div className="menu" role="listbox">
+          {options.map((o) => (
+            <button
+              key={o.value}
+              type="button"
+              role="option"
+              aria-selected={o.value === value}
+              className={'item' + (o.value === value ? ' on' : '')}
+              style={{ paddingLeft: 12 + (o.depth ?? 0) * 16 }}
+              onClick={() => {
+                onChange(o.value)
+                setOpen(false)
+              }}
+            >
+              <span className="grow">{o.label}</span>
+              {o.hint && <small>{o.hint}</small>}
+              {o.value === value && <Check size={14} />}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
 }
