@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
+import { Alert, Badge, Button, Group, Paper, Pill, Stack, Switch, Table, Text, TextInput, Title, Tooltip, TreeSelect, type TreeNodeData } from '@mantine/core'
+import { Check, X } from 'lucide-react'
 import { api, ApiError, type Concept, type MyDocument } from './api'
-import { X } from 'lucide-react'
-import { Badge, dialog, Dropdown } from './ui'
+import { dialog } from './ui'
 
 // 我的文件: every document the user can read, with its ontology labels.
 // Manual labels narrow the agent's search; suggested ones (dashed) came from
@@ -16,11 +17,26 @@ const csv = (s: string) =>
     .map((x) => x.trim())
     .filter(Boolean)
 
+// concepts (ordered by path) → Mantine tree
+function toTree(concepts: Concept[], count: (id: string) => number): TreeNodeData[] {
+  const byPath = new Map<string, TreeNodeData>()
+  const roots: TreeNodeData[] = []
+  for (const c of concepts) {
+    const node: TreeNodeData = { value: c.id, label: `${c.label} (${count(c.id)})`, children: [] }
+    byPath.set(c.path, node)
+    const parent = c.path.includes('.') ? byPath.get(c.path.slice(0, c.path.lastIndexOf('.'))) : undefined
+    ;(parent ? parent.children! : roots).push(node)
+  }
+  const prune = (ns: TreeNodeData[]) => ns.forEach((n) => (n.children!.length ? prune(n.children!) : delete n.children))
+  prune(roots)
+  return roots
+}
+
 export default function Docs() {
   const [docs, setDocs] = useState<MyDocument[]>([])
   const [concepts, setConcepts] = useState<Concept[]>([])
   const [q, setQ] = useState('')
-  const [concept, setConcept] = useState('') // filter: a concept id; parents include their subtree
+  const [concept, setConcept] = useState<string | null>(null) // filter: parents include their subtree
   const [unlabelled, setUnlabelled] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const byId = Object.fromEntries(concepts.map((c) => [c.id, c]))
@@ -35,6 +51,8 @@ export default function Docs() {
   }
   useEffect(() => void load(), [])
 
+  const manual = (d: MyDocument) => d.labels.filter((l) => l.source === 'manual').map((l) => l.concept_id)
+  const suggested = (d: MyDocument) => d.labels.filter((l) => l.source === 'suggested').map((l) => l.concept_id)
   const save = async (d: MyDocument, ids: string[], dismiss: string[] = []) => {
     // optimistic: the row updates immediately, the reload only confirms
     setDocs((prev) =>
@@ -57,14 +75,15 @@ export default function Docs() {
       setError(errText(e))
     }
   }
-  const manual = (d: MyDocument) => d.labels.filter((l) => l.source === 'manual').map((l) => l.concept_id)
   const edit = async (d: MyDocument) => {
     const v = await dialog.form({
       title: '標記主題',
       body: (
         <>
           <div>{d.title || d.s3_key}</div>
-          <small className="mono">{d.s3_key}</small>
+          <Text size="xs" ff="monospace" c="dimmed">
+            {d.s3_key}
+          </Text>
         </>
       ),
       confirmText: '儲存',
@@ -81,7 +100,6 @@ export default function Docs() {
     if (!v) return
     await save(d, csv(v.ids))
   }
-  const suggested = (d: MyDocument) => d.labels.filter((l) => l.source === 'suggested').map((l) => l.concept_id)
   const accept = (d: MyDocument, id: string) => save(d, [...manual(d), id])
   const acceptAll = (d: MyDocument) => save(d, [...manual(d), ...suggested(d)])
   const dismiss = (d: MyDocument, id: string) => save(d, manual(d), [id])
@@ -102,103 +120,113 @@ export default function Docs() {
       (!concept || under(d, concept)) &&
       (!unlabelled || !d.labels.some((l) => l.source === 'manual')),
   )
-  const depth = (c: Concept) => c.path.split('.').length - 1
+  const filtering = !!(concept || unlabelled || q)
+
   return (
-    <div className="admin docs">
-      <div className="page-head">
-        <h1>我的文件</h1>
-      </div>
+    <Stack className="page" p="lg" gap="md">
+      <Title order={2}>我的文件</Title>
       {error && (
-        <div className="error banner">
-          <span>{error}</span>
-          <button className="x" onClick={() => setError(null)}>
-            <X size={14} />
-          </button>
-        </div>
+        <Alert color="red" withCloseButton onClose={() => setError(null)}>
+          {error}
+        </Alert>
       )}
-      <section className="card">
-        <div className="toolbar">
-          <h3>看得到的文件</h3>
-          <Badge tone="muted">{docs.length}</Badge>
-          {(concept || unlabelled || q) && <Badge tone="info">{shown.length} 符合</Badge>}
-          <span className="grow" />
-          <Dropdown
+      <Paper p="md">
+        <Group mb="sm" gap="sm" wrap="wrap">
+          <Text fw={600}>看得到的文件</Text>
+          <Badge color="gray">{docs.length}</Badge>
+          {filtering && <Badge color="blue">{shown.length} 符合</Badge>}
+          <span style={{ flex: 1 }} />
+          <TreeSelect
+            w={260}
+            size="sm"
+            data={toTree(concepts, countUnder)}
             value={concept}
-            onChange={setConcept}
-            title="依主題篩選（含子主題）"
-            options={[
-              { value: '', label: '全部主題' },
-              ...concepts.map((c) => ({ value: c.id, label: c.label, depth: depth(c), hint: String(countUnder(c.id)) })),
-            ]}
+            onChange={(v) => setConcept((v as string | null) ?? null)}
+            placeholder="全部主題"
+            clearable
+            searchable
+            expandOnClick
+            defaultExpandAll
+            nothingFoundMessage="沒有符合的主題"
           />
-          <label className="check">
-            <input type="checkbox" checked={unlabelled} onChange={(e) => setUnlabelled(e.target.checked)} />
-            未標記
-          </label>
-          <input className="input" placeholder="搜尋標題 / 路徑 / 主題" value={q} onChange={(e) => setQ(e.target.value)} />
-        </div>
-        {concepts.length === 0 && <div className="hint">管理員尚未認證任何概念；認證後才能標記。</div>}
-        <table className="grid">
-          <thead>
-            <tr>
-              <th>文件</th>
-              <th>權限</th>
-              <th>主題標籤</th>
-              <th>更新</th>
-            </tr>
-          </thead>
-          <tbody>
+          <Switch size="sm" label="未標記" checked={unlabelled} onChange={(e) => setUnlabelled(e.currentTarget.checked)} />
+          <TextInput size="sm" w={220} placeholder="搜尋標題 / 路徑 / 主題" value={q} onChange={(e) => setQ(e.currentTarget.value)} />
+        </Group>
+        {concepts.length === 0 && (
+          <Text size="sm" c="dimmed" ta="center" py="lg">
+            管理員尚未認證任何概念；認證後才能標記。
+          </Text>
+        )}
+        <Table highlightOnHover verticalSpacing="sm" className="docs-table">
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>文件</Table.Th>
+              <Table.Th w={140}>權限</Table.Th>
+              <Table.Th>主題標籤</Table.Th>
+              <Table.Th w={130}>更新</Table.Th>
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
             {shown.map((d) => (
-              <tr key={d.doc_id}>
-                <td title={d.doc_id}>
+              <Table.Tr key={d.doc_id}>
+                <Table.Td title={d.doc_id}>
                   <div>{d.title || '—'}</div>
-                  <small className="mono">{d.s3_key}</small>
-                </td>
-                <td>
-                  <small>
+                  <Text size="xs" ff="monospace" c="dimmed">
+                    {d.s3_key}
+                  </Text>
+                </Table.Td>
+                <Table.Td>
+                  <Text size="xs">
                     {[...d.allow_depts.map((x) => `部門 ${x}`), ...(d.allow_users.length ? [`${d.allow_users.length} 位使用者`] : [])].join('、') || '—'}
-                  </small>
-                </td>
-                <td>
-                  <div className="chips left">
+                  </Text>
+                </Table.Td>
+                <Table.Td>
+                  <Group gap={6}>
                     {d.labels.map((l) =>
                       l.source === 'manual' ? (
-                        <span key={l.concept_id} className="chip on" title={byId[l.concept_id]?.path ?? ''}>
-                          <button className="link" onClick={() => setConcept(l.concept_id)} title="以此主題篩選">
+                        <Tooltip key={l.concept_id} label={byId[l.concept_id]?.path ?? l.concept_id} withArrow>
+                          <Pill
+                            withRemoveButton
+                            onRemove={() => remove(d, l.concept_id)}
+                            onClick={() => setConcept(l.concept_id)}
+                            style={{ cursor: 'pointer' }}
+                          >
                             {byId[l.concept_id]?.label ?? l.concept_id}
-                          </button>
-                          <button className="x" onClick={() => remove(d, l.concept_id)} title="移除標籤">
-                            ×
-                          </button>
-                        </span>
+                          </Pill>
+                        </Tooltip>
                       ) : (
-                        <span key={l.concept_id} className="chip ghost" title="模型建議：✓ 接受、× 忽略">
-                          <button className="link" onClick={() => accept(d, l.concept_id)} title="接受">
-                            {byId[l.concept_id]?.label ?? l.concept_id} ✓
-                          </button>
-                          <button className="x" onClick={() => dismiss(d, l.concept_id)} title="忽略">
-                            ×
-                          </button>
-                        </span>
+                        <Pill key={l.concept_id} className="pill-suggested" title="模型建議：✓ 接受、× 忽略">
+                          <Group gap={4} wrap="nowrap">
+                            {byId[l.concept_id]?.label ?? l.concept_id}
+                            <Check size={12} style={{ cursor: 'pointer' }} onClick={() => accept(d, l.concept_id)} />
+                            <X size={12} style={{ cursor: 'pointer' }} onClick={() => dismiss(d, l.concept_id)} />
+                          </Group>
+                        </Pill>
                       ),
                     )}
                     {suggested(d).length > 1 && (
-                      <button className="link" onClick={() => acceptAll(d)}>
+                      <Button size="compact-xs" variant="subtle" onClick={() => acceptAll(d)}>
                         全部接受
-                      </button>
+                      </Button>
                     )}
-                    <button className="link" onClick={() => edit(d)} disabled={concepts.length === 0}>
+                    <Button size="compact-xs" variant="subtle" onClick={() => edit(d)} disabled={concepts.length === 0}>
                       {d.labels.length ? '編輯' : '＋ 標記'}
-                    </button>
-                  </div>
-                </td>
-                <td>{when(d.updated_at)}</td>
-              </tr>
+                    </Button>
+                  </Group>
+                </Table.Td>
+                <Table.Td>
+                  <Text size="sm">{when(d.updated_at)}</Text>
+                </Table.Td>
+              </Table.Tr>
             ))}
-          </tbody>
-        </table>
-        {shown.length === 0 && <div className="hint">沒有符合的文件</div>}
-      </section>
-    </div>
+          </Table.Tbody>
+        </Table>
+        {shown.length === 0 && docs.length > 0 && (
+          <Text size="sm" c="dimmed" ta="center" py="lg">
+            沒有符合的文件
+          </Text>
+        )}
+      </Paper>
+    </Stack>
   )
 }
