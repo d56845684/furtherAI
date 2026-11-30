@@ -122,6 +122,8 @@ curl -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d '{
 
 對話：側欄 hover 可重新命名／刪除（軟刪除，稽核保留），頁首標題可直接編輯；訊息本體 append-only 不可改。API：`PATCH /v1/chats/{id}` `{title}`、`DELETE /v1/chats/{id}`。
 
+登出：bff 刪掉自己的 session 後回傳 Keycloak 的 end-session URL（帶 `id_token_hint`），前端跳過去把 IdP 的 SSO session 也結束，下次登入才會重新問帳密；Keycloak client 要允許 `post.logout.redirect.uris`（`deploy/keycloak/realm.json` 已設；既有 realm 要在 Clients → bff → Logout settings 補上）。
+
 Session：bff 存進 Valkey 的 token 以 AES-256-GCM 加密，key 為 cookie 值的 SHA-256。金鑰 `SESSION_ENC_KEYS`（compose 有本機預設；prod 必填、由 KMS 解開後放 secret store），`id:base64(32 bytes)` 逗號分隔、最後一把現用，輪替就是加一把。
 
 模型：`.env` 的 `LLM_PROVIDER=fake` 用腳本模型跑流程（不需金鑰）；`litellm`（預設）經 LiteLLM 呼叫 `deploy/litellm/config.yaml` 的 `agent-default`。

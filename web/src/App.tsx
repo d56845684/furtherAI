@@ -89,8 +89,9 @@ export default function App() {
     }
   }
   const logout = async () => {
-    await api.logout().catch(() => {})
-    window.location.reload()
+    // the bff answers with the IdP's end-session URL so the SSO session ends too
+    const r = await api.logout().catch(() => null)
+    window.location.href = r?.logout_url ?? '/'
   }
 
   if (auth.state === 'loading')
