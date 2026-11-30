@@ -1,0 +1,129 @@
+// Command authz is the authorization service. main only wires config →
+// dependencies → server; all logic lives in internal/authz.
+package main
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ikala/agent-platform/internal/audit"
+	"github.com/ikala/agent-platform/internal/auth"
+	"github.com/ikala/agent-platform/internal/authz"
+	"github.com/ikala/agent-platform/internal/httpx"
+	"github.com/ikala/agent-platform/internal/otelx"
+)
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(log)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	otelShutdown, err := otelx.Setup(ctx, "authz", version())
+	if err != nil {
+		fatal(log, "otel", err)
+	}
+	defer func() { _ = otelShutdown(context.Background()) }()
+
+	pool, err := pgxpool.New(ctx, mustEnv("DATABASE_URL"))
+	if err != nil {
+		fatal(log, "db", err)
+	}
+	defer pool.Close()
+	if err := retry(ctx, 60*time.Second, func() error { return pool.Ping(ctx) }); err != nil {
+		fatal(log, "db ping", err)
+	}
+
+	providers, err := auth.ProvidersFromEnv()
+	if err != nil {
+		fatal(log, "oidc config", err)
+	}
+	var verifier *auth.MultiVerifier
+	if err := retry(ctx, 120*time.Second, func() (err error) { verifier, err = auth.NewMultiVerifier(ctx, providers); return }); err != nil {
+		fatal(log, "oidc discovery", err)
+	}
+
+	svc := &authz.Service{DB: pool, Audit: audit.Logger{Service: "authz", Version: version()}}
+	if u := os.Getenv("AUDIT_DATABASE_URL"); u != "" { // auditor role: the only one with SELECT on audit.*
+		if svc.AuditDB, err = pgxpool.New(ctx, u); err != nil {
+			fatal(log, "audit db", err)
+		}
+		defer svc.AuditDB.Close()
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	svc.Routes(mux, auth.Require(verifier))
+	svc.AdminRoutes(mux, auth.Require(verifier))
+
+	srv := &http.Server{Addr: envOr("ADDR", ":8080"), Handler: httpx.RequestID(otelx.Middleware("authz", mux)), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		log.Info("listening", "service", "authz", "addr", srv.Addr, "version", version())
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			fatal(log, "server", err)
+		}
+	}()
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+
+// retry keeps calling fn until it succeeds or the deadline passes (startup
+// ordering: PG / Keycloak may still be booting).
+func retry(ctx context.Context, max time.Duration, fn func() error) error {
+	deadline := time.Now().Add(max)
+	for {
+		err := fn()
+		if err == nil || time.Now().After(deadline) || ctx.Err() != nil {
+			return err
+		}
+		slog.Warn("retrying", "err", err)
+		select {
+		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func version() string {
+	if v := os.Getenv("SERVICE_VERSION"); v != "" {
+		return v
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if s.Key == "vcs.revision" && len(s.Value) >= 12 {
+				return s.Value[:12]
+			}
+		}
+	}
+	return "dev"
+}
+
+func fatal(log *slog.Logger, msg string, err error) {
+	log.Error(msg, "err", err)
+	os.Exit(1)
+}
+
+func mustEnv(k string) string {
+	v := os.Getenv(k)
+	if v == "" {
+		slog.Error("missing required env", "key", k)
+		os.Exit(2)
+	}
+	return v
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}

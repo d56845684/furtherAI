@@ -1,0 +1,1067 @@
+openapi: 3.1.0
+info:
+  title: Agent Platform — 授權服務 (authz)
+  version: 1.0.0
+  summary: 工具授權、資源檢查、權限管理 API
+  description: |
+    權限的**唯一真實來源**（平台 PG `authz` schema）。所有判斷以資料庫為準，不採信 token claims。
+
+    - 使用者身分：`Authorization: Bearer <使用者 access token>`，服務端自行驗 JWKS / `exp` / `aud`。
+    - 呼叫方服務身分：`X-Service-Token`（P0）或 mTLS。
+    - 稽核：管理 API 的寫入由 trigger 寫入 `audit.record_changes`，並寫一筆 `audit.events`（`category=permission`）。
+      所有寫入都需要 `reason`（body）或 `X-Change-Reason`（DELETE）。
+    - 共通約定（錯誤格式、分頁、`If-Match`、冪等）見 `docs/02-api.md`。
+    - 任何內部錯誤一律 fail closed（回 5xx，呼叫方視為拒絕）。
+
+servers:
+  - url: http://authz.agent-platform.svc:8080
+    description: EKS 內部（NetworkPolicy 只允許 bff、gateway）
+
+tags:
+  - name: decision
+    description: 授權判斷（gateway / bff 呼叫，熱路徑）
+  - name: admin-roles
+    description: 角色與工具授權
+  - name: admin-subjects
+    description: 使用者、部門、停權、角色指派
+  - name: admin-documents
+    description: 文件 ACL
+
+security:
+  - userToken: []
+    serviceToken: []
+
+paths:
+  /v1/tools/allowed:
+    get:
+      tags: [decision]
+      operationId: listAllowedTools
+      summary: 使用者目前允許的工具
+      description: |
+        回傳 token `sub` 透過角色被授權的工具名稱。結果快取在 Valkey（`authz:tools:{sub}`，TTL 30 秒），權限變更 commit 後主動清除。
+        **只用於決定 LLM 看得到哪些工具**（UX），不是安全邊界；真正的授權在 `/v1/authorize`。
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+      responses:
+        '200':
+          description: 允許的工具
+          headers:
+            Cache-Status:
+              description: '`hit` / `miss` / `bypass`（Valkey 不可用時 bypass，直接查 PG）'
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tools]
+                properties:
+                  tools:
+                    type: array
+                    description: 工具名稱，對應 `tools.yaml` 的 `name`
+                    items: { type: string }
+                    example: [search_docs, query_orders]
+                  subject_id:
+                    type: string
+                    description: 判斷依據的主體（token `sub`）
+                    example: u_123
+              example:
+                tools: [search_docs, query_orders]
+                subject_id: u_123
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /v1/authorize:
+    post:
+      tags: [decision]
+      operationId: authorize
+      summary: 工具授權判斷（不快取）
+      description: |
+        gateway 在每次工具呼叫時呼叫。檢查：主體存在且未停權、角色擁有 `tool:action`。
+        回傳即時的 subject（tenant、dept_ids、roles），供 gateway 寫入 RLS session 變數與稽核快照。
+        **被拒絕時 authz 自己寫一筆 `audit.events`（`category=permission`, `action=authz.denied`）**。
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/XChannel'
+        - $ref: '#/components/parameters/XAgentID'
+        - $ref: '#/components/parameters/XChatID'
+        - $ref: '#/components/parameters/XClientIP'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AuthorizeRequest' }
+      responses:
+        '200':
+          description: 允許
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthorizeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: 拒絕（`authz.no_permission` / `auth.subject_disabled`）。已寫入稽核。
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              example:
+                type: https://agent.example.com/problems/authz.no_permission
+                title: Permission denied
+                status: 403
+                detail: Role(s) [sales_rep] do not grant refund_order:write
+                instance: /v1/authorize
+                reason_code: authz.no_permission
+                request_id: 0193b2c4-7a1e-7c3d-9f1a-2b3c4d5e6f70
+        '404':
+          description: 工具未註冊（`authz.tool_unknown`）
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /v1/check:
+    post:
+      tags: [decision]
+      operationId: checkResources
+      summary: 非 PG 資源的資源級檢查
+      description: |
+        用於 RLS 管不到的資源（目前只有 S3 文件原文下載）。
+        以 `authz.document_acl` × `authz.subjects` 即時比對，回傳允許的子集合。**不快取**。
+        `resource_ids` 上限 100；超過回 400。
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/XChannel'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckRequest' }
+      responses:
+        '200':
+          description: 允許的資源子集合（可能為空陣列，空陣列不是錯誤）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  # ───────────────────────── 管理 API：角色 ─────────────────────────
+  /v1/admin/roles:
+    get:
+      tags: [admin-roles]
+      operationId: listRoles
+      summary: 角色列表（呼叫者所屬 tenant）
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: 分頁結果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Role' }
+                  next_cursor: { $ref: '#/components/schemas/NextCursor' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [admin-roles]
+      operationId: createRole
+      summary: 建立角色
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RoleCreate' }
+      responses:
+        '201':
+          description: 已建立
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            Location:
+              schema: { type: string }
+              example: /v1/admin/roles/sales_rep
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Role' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: 角色已存在（`conflict.already_exists`）
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422': { $ref: '#/components/responses/IdempotencyConflict' }
+
+  /v1/admin/roles/{role_id}:
+    parameters:
+      - $ref: '#/components/parameters/RoleID'
+    get:
+      tags: [admin-roles]
+      operationId: getRole
+      summary: 取得角色
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+      responses:
+        '200':
+          description: 角色
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Role' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [admin-roles]
+      operationId: deleteRole
+      summary: 刪除角色（連帶移除所有指派與工具授權）
+      description: 刪除是實體刪除；舊值由 `audit.record_changes` 完整保留。
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/XChangeReason'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204': { description: 已刪除 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/StaleVersion' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+
+  /v1/admin/roles/{role_id}/permissions:
+    parameters:
+      - $ref: '#/components/parameters/RoleID'
+    get:
+      tags: [admin-roles]
+      operationId: getRolePermissions
+      summary: 角色的工具授權
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+      responses:
+        '200':
+          description: 授權集合；`ETag` 為角色的 `row_version`
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RolePermissions' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [admin-roles]
+      operationId: replaceRolePermissions
+      summary: 整組取代角色的工具授權
+      description: |
+        以集合語意取代（差異以 INSERT / DELETE 落地，每一筆都進 `audit.record_changes`）。
+        `If-Match` 對應角色列的 `row_version`；成功後角色 `row_version` +1，並清除所有持有該角色之使用者的 `authz:tools:{sub}` 快取。
+        工具名稱必須存在於 `tools.yaml`（gateway `GET /v1/tools`），否則 `400 authz.tool_unknown`。
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RolePermissionsReplace' }
+      responses:
+        '200':
+          description: 取代後的集合
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RolePermissions' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/StaleVersion' }
+        '422': { $ref: '#/components/responses/IdempotencyConflict' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+
+  # ───────────────────────── 管理 API：使用者 ─────────────────────────
+  /v1/admin/subjects:
+    get:
+      tags: [admin-subjects]
+      operationId: listSubjects
+      summary: 使用者列表
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+        - name: q
+          in: query
+          description: 以 id 前綴搜尋
+          schema: { type: string, maxLength: 100 }
+        - name: dept_id
+          in: query
+          schema: { type: string }
+        - name: role_id
+          in: query
+          schema: { type: string }
+        - name: disabled
+          in: query
+          schema: { type: boolean }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: 分頁結果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Subject' }
+                  next_cursor: { $ref: '#/components/schemas/NextCursor' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/subjects/{subject_id}:
+    parameters:
+      - $ref: '#/components/parameters/SubjectID'
+    get:
+      tags: [admin-subjects]
+      operationId: getSubject
+      summary: 取得使用者
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+      responses:
+        '200':
+          description: 使用者
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subject' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [admin-subjects]
+      operationId: updateSubject
+      summary: 修改部門或停權狀態
+      description: |
+        `disabled=true` 立即生效：下一次 `/v1/authorize` 與 RLS 都會拒絕。
+        若 IdP（SCIM / webhook）是部門的真實來源，此端點對 `dept_ids` 的修改會在下次同步被覆蓋，UI 應提示。
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubjectPatch' }
+      responses:
+        '200':
+          description: 修改後的使用者
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subject' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/StaleVersion' }
+        '422': { $ref: '#/components/responses/IdempotencyConflict' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+
+  /v1/admin/subjects/{subject_id}/roles:
+    parameters:
+      - $ref: '#/components/parameters/SubjectID'
+    get:
+      tags: [admin-subjects]
+      operationId: getSubjectRoles
+      summary: 使用者的角色
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+      responses:
+        '200':
+          description: 角色集合；`ETag` 為使用者列的 `row_version`
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubjectRoles' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [admin-subjects]
+      operationId: replaceSubjectRoles
+      summary: 整組取代使用者的角色
+      description: 成功後 `DEL authz:tools:{subject_id}`。角色必須與使用者同一 tenant。
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubjectRolesReplace' }
+      responses:
+        '200':
+          description: 取代後的集合
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubjectRoles' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/StaleVersion' }
+        '422': { $ref: '#/components/responses/IdempotencyConflict' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+
+  # ───────────────────────── 管理 API：文件 ACL ─────────────────────────
+  /v1/admin/documents:
+    get:
+      tags: [admin-documents]
+      operationId: listDocumentACLs
+      summary: 文件 ACL 列表
+      description: 文件的建立與刪除由 ingest 依 SFTPGo 事件處理，此 API 只能查詢與修改 ACL。
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+        - name: prefix
+          in: query
+          description: '`s3_key` 前綴，例如 `t1/dept/sales/`'
+          schema: { type: string, maxLength: 1024 }
+        - name: dept_id
+          in: query
+          description: 只列出 `allow_depts` 含此部門的文件
+          schema: { type: string }
+        - name: user_id
+          in: query
+          description: 只列出 `allow_users` 含此使用者的文件
+          schema: { type: string }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: 分頁結果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/DocumentACL' }
+                  next_cursor: { $ref: '#/components/schemas/NextCursor' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/documents/{doc_id}:
+    parameters:
+      - $ref: '#/components/parameters/DocID'
+    get:
+      tags: [admin-documents]
+      operationId: getDocumentACL
+      summary: 取得文件 ACL
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+      responses:
+        '200':
+          description: 文件 ACL
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocumentACL' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [admin-documents]
+      operationId: updateDocumentACL
+      summary: 修改文件 ACL
+      description: |
+        修改 commit 後，下一次向量檢索（RLS）與 `/v1/check` 立即反映，沒有同步延遲。
+        管理後台修改過的 ACL 不會被 ingest 的路徑預設值覆蓋（DESIGN §7）。
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DocumentACLPatch' }
+      responses:
+        '200':
+          description: 修改後的 ACL
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocumentACL' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/StaleVersion' }
+        '422': { $ref: '#/components/responses/IdempotencyConflict' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+
+  # ───────── Ontology（P10）：概念樹 + 文件標籤；標籤不是權限 ─────────
+  /v1/admin/concepts:
+    get:
+      tags: [admin-ontology]
+      operationId: listConcepts
+      summary: 列出租戶的概念樹（含 suggested），依 path 排序
+      responses:
+        '200': { description: '{ items: Concept[] }' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [admin-ontology]
+      operationId: createConcept
+      summary: 新增概念（id, parent_id?, label, synonyms?, description?, kind?, status?, reason）
+      responses:
+        '201': { description: Concept + ETag }
+        '409': { description: 已存在，或 parent_id 不存在 }
+  /v1/admin/concepts/{id}:
+    patch:
+      tags: [admin-ontology]
+      operationId: patchConcept
+      summary: 修改 label/synonyms/description/kind/mapping，或 status（certified ↔ suggested = 認證／取消認證）；If-Match 可選
+      responses:
+        '200': { description: Concept }
+        '412': { $ref: '#/components/responses/StaleVersion' }
+    delete:
+      tags: [admin-ontology]
+      operationId: deleteConcept
+      summary: 刪除（連同子樹與標籤；X-Change-Reason 必填）
+      responses:
+        '204': { description: 已刪除 }
+  /v1/admin/ontology/export:
+    get:
+      tags: [admin-ontology]
+      operationId: exportOntology
+      summary: 整棵樹匯出為 YAML（version, concepts[id, parent, label, synonyms, description, kind, status]）
+      responses:
+        '200': { description: application/yaml }
+  /v1/admin/ontology/import:
+    put:
+      tags: [admin-ontology]
+      operationId: importOntology
+      summary: 匯入 YAML（同 id 覆寫，不刪除清單外的概念；X-Change-Reason 必填）
+      responses:
+        '200': { description: '{ imported: n }' }
+  /v1/concepts:
+    get:
+      tags: [ontology]
+      operationId: listCertifiedConcepts
+      summary: 使用者可見的概念（只有 certified）
+      responses:
+        '200': { description: '{ items: Concept[] }' }
+  /v1/me/documents:
+    get:
+      tags: [ontology]
+      operationId: listMyDocuments
+      summary: 呼叫者看得到的文件（同 kb.chunks RLS 述詞）與其標籤（manual / suggested）
+      responses:
+        '200': { description: '{ items: MyDocument[] }' }
+  /v1/me/documents/{doc_id}/labels:
+    put:
+      tags: [ontology]
+      operationId: putDocumentLabels
+      summary: 整組取代文件標籤（只接受 certified 概念；全部變 manual，清單外的 suggested 一併移除）。看不到的文件回 404
+      responses:
+        '200': { description: '{ doc_id, concept_ids }' }
+        '400': { description: 未認證或不存在的概念 }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    userToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 使用者 access token（IdP 簽發，`aud=agent-platform`）。服務端以 JWKS 驗證。
+    serviceToken:
+      type: apiKey
+      in: header
+      name: X-Service-Token
+      description: 呼叫方服務身分（P0）。導入 mTLS 後移除。
+
+  headers:
+    ETag:
+      description: '`"<row_version>"`，寫入時放進 `If-Match`'
+      schema: { type: string }
+      example: '"7"'
+
+  parameters:
+    XRequestID:
+      name: X-Request-ID
+      in: header
+      required: true
+      description: UUIDv7，由 bff 產生；缺少 → `400 request.id_required`
+      schema: { type: string, format: uuid }
+      example: 0193b2c4-7a1e-7c3d-9f1a-2b3c4d5e6f70
+    XChannel:
+      name: X-Channel
+      in: header
+      required: false
+      description: 稽核上下文 `app.channel`；只採信已驗證服務送來的值
+      schema: { type: string, enum: [web, api, agent, admin] }
+    XAgentID:
+      name: X-Agent-ID
+      in: header
+      required: false
+      schema: { type: string }
+      example: doc_assistant
+    XChatID:
+      name: X-Chat-ID
+      in: header
+      required: false
+      schema: { type: string }
+      example: c_789
+    XClientIP:
+      name: X-Client-IP
+      in: header
+      required: false
+      description: 使用者端 IP（bff 取 ALB `X-Forwarded-For` 最後一跳）
+      schema: { type: string }
+      example: 203.0.113.9
+    XChangeReason:
+      name: X-Change-Reason
+      in: header
+      required: true
+      description: DELETE 沒有 body，變更理由改放此 header（≤ 500 字）
+      schema: { type: string, maxLength: 500 }
+      example: 部門重組，角色停用
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: 上次 GET 取得的 `ETag`（`"<row_version>"`）
+      schema: { type: string }
+      example: '"7"'
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: 呼叫端產生的 UUID；同 key 同 body 回放，同 key 不同 body → 422
+      schema: { type: string, format: uuid }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    Cursor:
+      name: cursor
+      in: query
+      description: 上一頁回傳的 `next_cursor`
+      schema: { type: string }
+    RoleID:
+      name: role_id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z0-9_]{1,64}$' }
+      example: sales_rep
+    SubjectID:
+      name: subject_id
+      in: path
+      required: true
+      description: IdP `sub`
+      schema: { type: string, maxLength: 255 }
+      example: u_123
+    DocID:
+      name: doc_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+      example: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 問題細節，加上平台擴充欄位。`reason_code` 清單見 `docs/02-api.md` §8。
+      required: [type, title, status, reason_code, request_id]
+      properties:
+        type: { type: string, format: uri, example: 'https://agent.example.com/problems/authz.no_permission' }
+        title: { type: string, example: Permission denied }
+        status: { type: integer, example: 403 }
+        detail: { type: string, description: 人類可讀說明；不得包含他人資料、SQL、堆疊 }
+        instance: { type: string, example: /v1/authorize }
+        reason_code: { type: string, description: 穩定的機器可讀代碼，與 `audit.events.reason_code` 共用, example: authz.no_permission }
+        request_id: { type: string, format: uuid }
+        trace_id: { type: string, example: 4bf92f3577b34da6a3ce929d0e0e4736 }
+        errors:
+          type: array
+          description: 只在 `validation.*` 出現
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: { type: string, example: amount }
+              message: { type: string, example: must be >= 0 }
+      example:
+        type: https://agent.example.com/problems/authz.no_permission
+        title: Permission denied
+        status: 403
+        detail: Role(s) [sales_rep] do not grant refund_order:write
+        instance: /v1/authorize
+        reason_code: authz.no_permission
+        request_id: 0193b2c4-7a1e-7c3d-9f1a-2b3c4d5e6f70
+        trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    NextCursor:
+      type: [string, 'null']
+      description: 下一頁 cursor；`null` 表示沒有更多
+      example: eyJrIjoiMjAyNi0xMS0yNVQwMzowNDowNVoiLCJpZCI6MTIzfQ
+
+    AuditStamp:
+      type: object
+      description: 標準紀錄欄位（DESIGN §12.2），由 trigger 寫入，唯讀
+      required: [created_at, created_by, updated_at, updated_by, row_version]
+      properties:
+        created_at: { type: string, format: date-time, example: '2026-11-20T08:00:00.000000Z' }
+        created_by: { type: string, example: 'user:u_admin' }
+        updated_at: { type: string, format: date-time, example: '2026-11-25T03:04:05.123456Z' }
+        updated_by: { type: string, example: 'user:u_admin' }
+        row_version: { type: integer, format: int64, example: 7 }
+
+    Action:
+      type: string
+      enum: [read, write]
+      description: 工具動作類型（`authz.role_permissions.action`）
+
+    AuthorizeRequest:
+      type: object
+      additionalProperties: false
+      required: [tool, action]
+      properties:
+        tool: { type: string, description: '`tools.yaml` 的工具名稱', example: search_docs }
+        action: { $ref: '#/components/schemas/Action' }
+        agent_id:
+          type: string
+          description: 可選；若提供，一併檢查工具是否在該 Agent 的白名單（`authz.agent_not_allowed`）
+          example: doc_assistant
+      example:
+        tool: search_docs
+        action: read
+        agent_id: doc_assistant
+
+    SubjectSnapshot:
+      type: object
+      description: 判斷當下的主體快照；gateway 用它設定 RLS session 變數並寫入 `audit.events.actor_roles / actor_depts`
+      required: [id, tenant_id, dept_ids, roles, disabled]
+      properties:
+        id: { type: string, example: u_123 }
+        tenant_id: { type: string, example: t1 }
+        dept_ids: { type: array, items: { type: string }, example: [sales, apac] }
+        roles: { type: array, items: { type: string }, example: [sales_rep] }
+        disabled: { type: boolean, example: false }
+
+    AuthorizeResponse:
+      type: object
+      required: [allow, subject, decision_basis]
+      properties:
+        allow: { type: boolean, const: true, description: 拒絕時以 403 problem 回傳，不會出現 `allow=false` }
+        subject: { $ref: '#/components/schemas/SubjectSnapshot' }
+        decision_basis:
+          type: object
+          description: 命中的授權規則，原樣寫入 `audit.events.decision_basis`
+          properties:
+            role: { type: string, example: sales_rep }
+            perm: { type: string, example: 'search_docs:read' }
+        evaluated_at: { type: string, format: date-time, example: '2026-11-25T03:04:05.123456Z' }
+      example:
+        allow: true
+        subject: { id: u_123, tenant_id: t1, dept_ids: [sales], roles: [sales_rep], disabled: false }
+        decision_basis: { role: sales_rep, perm: 'search_docs:read' }
+        evaluated_at: '2026-11-25T03:04:05.123456Z'
+
+    CheckRequest:
+      type: object
+      additionalProperties: false
+      required: [action, resource_type, resource_ids]
+      properties:
+        action: { $ref: '#/components/schemas/Action' }
+        resource_type:
+          type: string
+          enum: [document]
+          description: 目前只支援 `document`（S3 原文）
+        resource_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { type: string, format: uuid }
+      example:
+        action: read
+        resource_type: document
+        resource_ids: [7c9e6679-7425-40de-944b-e07fc1f90ae7, 9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d]
+
+    CheckResponse:
+      type: object
+      required: [allowed]
+      properties:
+        allowed:
+          type: array
+          description: 允許的 `resource_ids` 子集合，順序不保證
+          items: { type: string, format: uuid }
+        denied_count:
+          type: integer
+          description: 被拒絕的數量（不列出 id，避免洩漏存在性）
+      example:
+        allowed: [7c9e6679-7425-40de-944b-e07fc1f90ae7]
+        denied_count: 1
+
+    Role:
+      allOf:
+        - type: object
+          required: [id, tenant_id]
+          properties:
+            id: { type: string, example: sales_rep }
+            tenant_id: { type: string, example: t1 }
+            description: { type: string, example: 業務代表 }
+        - $ref: '#/components/schemas/AuditStamp'
+      example:
+        id: sales_rep
+        tenant_id: t1
+        description: 業務代表
+        created_at: '2026-11-20T08:00:00.000000Z'
+        created_by: 'user:u_admin'
+        updated_at: '2026-11-20T08:00:00.000000Z'
+        updated_by: 'user:u_admin'
+        row_version: 1
+
+    RoleCreate:
+      type: object
+      additionalProperties: false
+      required: [id, reason]
+      properties:
+        id: { type: string, pattern: '^[a-z0-9_]{1,64}$', example: sales_rep }
+        description: { type: string, maxLength: 200 }
+        reason: { $ref: '#/components/schemas/Reason' }
+      example:
+        id: sales_rep
+        description: 業務代表
+        reason: 新增業務部門角色（工單 OPS-1234）
+
+    Permission:
+      type: object
+      additionalProperties: false
+      required: [tool, action]
+      properties:
+        tool: { type: string, example: search_docs }
+        action: { $ref: '#/components/schemas/Action' }
+
+    RolePermissions:
+      type: object
+      required: [role_id, permissions, row_version]
+      properties:
+        role_id: { type: string, example: sales_rep }
+        permissions:
+          type: array
+          items: { $ref: '#/components/schemas/Permission' }
+        row_version: { type: integer, format: int64, description: 角色列的 `row_version`, example: 7 }
+      example:
+        role_id: sales_rep
+        permissions:
+          - { tool: search_docs, action: read }
+          - { tool: query_orders, action: read }
+        row_version: 7
+
+    RolePermissionsReplace:
+      type: object
+      additionalProperties: false
+      required: [permissions, reason]
+      properties:
+        permissions:
+          type: array
+          maxItems: 500
+          items: { $ref: '#/components/schemas/Permission' }
+        reason: { $ref: '#/components/schemas/Reason' }
+      example:
+        permissions:
+          - { tool: search_docs, action: read }
+          - { tool: query_orders, action: read }
+          - { tool: refund_order, action: write }
+        reason: 業務代表開放退款工具（需確認卡片）；核准人：財務主管
+
+    Subject:
+      allOf:
+        - type: object
+          required: [id, tenant_id, dept_ids, disabled, roles]
+          properties:
+            id: { type: string, example: u_123 }
+            tenant_id: { type: string, example: t1 }
+            dept_ids: { type: array, items: { type: string }, example: [sales] }
+            disabled: { type: boolean, example: false }
+            roles: { type: array, items: { type: string }, example: [sales_rep] }
+        - $ref: '#/components/schemas/AuditStamp'
+      example:
+        id: u_123
+        tenant_id: t1
+        dept_ids: [sales]
+        disabled: false
+        roles: [sales_rep]
+        created_at: '2026-11-01T00:00:00.000000Z'
+        created_by: 'service:scim'
+        updated_at: '2026-11-25T03:04:05.123456Z'
+        updated_by: 'user:u_admin'
+        row_version: 3
+
+    SubjectPatch:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      minProperties: 2
+      properties:
+        dept_ids: { type: array, items: { type: string }, maxItems: 50 }
+        disabled: { type: boolean }
+        reason: { $ref: '#/components/schemas/Reason' }
+      example:
+        disabled: true
+        reason: 離職生效（HR-5566）
+
+    SubjectRoles:
+      type: object
+      required: [subject_id, role_ids, row_version]
+      properties:
+        subject_id: { type: string, example: u_123 }
+        role_ids: { type: array, items: { type: string }, example: [sales_rep] }
+        row_version: { type: integer, format: int64, example: 3 }
+
+    SubjectRolesReplace:
+      type: object
+      additionalProperties: false
+      required: [role_ids, reason]
+      properties:
+        role_ids: { type: array, items: { type: string }, maxItems: 50 }
+        reason: { $ref: '#/components/schemas/Reason' }
+      example:
+        role_ids: [sales_rep, sales_lead]
+        reason: 升任業務主管（HR-5600）
+
+    DocumentACL:
+      allOf:
+        - type: object
+          required: [doc_id, tenant_id, s3_key, allow_depts, allow_users]
+          properties:
+            doc_id: { type: string, format: uuid, example: 7c9e6679-7425-40de-944b-e07fc1f90ae7 }
+            tenant_id: { type: string, example: t1 }
+            s3_key: { type: string, example: t1/dept/sales/2026/q3-report.pdf }
+            allow_depts: { type: array, items: { type: string }, example: [sales] }
+            allow_users: { type: array, items: { type: string }, example: [] }
+        - $ref: '#/components/schemas/AuditStamp'
+      example:
+        doc_id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+        tenant_id: t1
+        s3_key: t1/dept/sales/2026/q3-report.pdf
+        allow_depts: [sales]
+        allow_users: []
+        created_at: '2026-11-10T02:00:00.000000Z'
+        created_by: 'service:ingest'
+        updated_at: '2026-11-10T02:00:00.000000Z'
+        updated_by: 'service:ingest'
+        row_version: 1
+
+    DocumentACLPatch:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      minProperties: 2
+      properties:
+        allow_depts: { type: array, items: { type: string }, maxItems: 200 }
+        allow_users: { type: array, items: { type: string }, maxItems: 1000 }
+        reason: { $ref: '#/components/schemas/Reason' }
+      example:
+        allow_depts: [sales, finance]
+        reason: 財務部需讀取 Q3 報告（主管核准信件 2026-11-24）
+
+    Reason:
+      type: string
+      minLength: 1
+      maxLength: 500
+      description: 變更理由，寫入 `audit.record_changes.reason`
+      example: 部門重組（工單 OPS-1234）
+
+  responses:
+    BadRequest:
+      description: 請求格式錯誤（`validation.*` / `request.id_required` / `pagination.invalid_cursor`）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: https://agent.example.com/problems/validation.invalid_params
+            title: Invalid request
+            status: 400
+            instance: /v1/check
+            reason_code: validation.invalid_params
+            request_id: 0193b2c4-7a1e-7c3d-9f1a-2b3c4d5e6f70
+            errors: [{ field: resource_ids, message: must contain at most 100 items }]
+    Unauthorized:
+      description: 未認證（`auth.unauthenticated` / `auth.token_invalid` / `auth.token_expired` / `auth.token_audience`）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: 已認證但拒絕（`authz.no_permission` / `authz.role_required` / `auth.subject_disabled` / `auth.service_identity_required`）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: 不存在或無權知道其存在（`not_found`）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    StaleVersion:
+      description: '`If-Match` 與目前 `row_version` 不符（`conflict.stale_version`）；回應 `ETag` 為最新版本'
+      headers:
+        ETag: { $ref: '#/components/headers/ETag' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    PreconditionRequired:
+      description: 缺 `If-Match`（`precondition.required`）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    IdempotencyConflict:
+      description: 同 `Idempotency-Key` 但 body 不同（`idempotency.key_reused`）
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InternalError:
+      description: 內部錯誤（`internal` / `audit_write_failed`）；呼叫方視為拒絕
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unavailable:
+      description: 相依服務不可用（`upstream.db_unavailable`）；呼叫方視為拒絕
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }

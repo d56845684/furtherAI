@@ -1,0 +1,264 @@
+# Local dev stack. Host ports default to 20xxx (override with PORT_* in .env). `docker compose up -d` = PG(+migrations) / Valkey / Keycloak / LiteLLM + the 3 Go services.
+# Profiles: `--profile observability` adds Langfuse(+ClickHouse+MinIO); `--profile docs` adds SFTPGo.
+name: agent-platform
+
+x-go-service: &go-service
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    valkey:   { condition: service_healthy }
+  environment: &go-env
+    ADDR: ":8080"
+    VALKEY_ADDR: valkey:6379
+    VALKEY_PASSWORD: ${VALKEY_PASSWORD:-dev}
+    OIDC_ISSUER: http://localhost:${PORT_KEYCLOAK:-20180}/realms/agent-platform   # must equal token `iss`
+    OIDC_DISCOVERY_URL: http://keycloak:8080/realms/agent-platform                  # in-network fetch
+    OIDC_CLIENT_ID: bff
+    OIDC_PROVIDERS: ${OIDC_PROVIDERS:-}   # optional JSON array; overrides OIDC_ISSUER (docs/11-sso.md)
+    LITELLM_URL: http://litellm:4000
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://langfuse-web:3000/api/public/otel}   # empty = no export
+    LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-local}
+    LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-local}
+    OTEL_CAPTURE_CONTENT: ${OTEL_CAPTURE_CONTENT:-true}   # local only; prod default false (docs/06)
+    ENV: local
+    SERVICE_TOKEN: ${SERVICE_TOKEN:-local-service-token}   # bff → gateway context headers
+    SESSION_ENC_KEYS: ${SESSION_ENC_KEYS:-v1:niFzzKHhpuqKy5MudC4dKmCAAcPsJ8sELyRydPaabkQ=}   # AES-256-GCM for Valkey session blobs; prod: KMS data key via secret store
+    LITELLM_API_KEY: ${LITELLM_MASTER_KEY:-sk-local-master}
+    LLM_PROVIDER: ${LLM_PROVIDER:-litellm}
+    EMBED_MODEL: embedding
+    EMBED_DIM: "1024"
+    S3_BUCKET: docs
+    S3_ENDPOINT: http://minio:9000
+    S3_PUBLIC_ENDPOINT: http://localhost:${PORT_MINIO:-20900}   # presigned URLs the browser opens
+    S3_USE_PATH_STYLE: "true"
+    AWS_REGION: us-east-1
+    AWS_ACCESS_KEY_ID: minio
+    AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-miniosecret}
+    INGEST_TOKEN: ${INGEST_TOKEN:-local-ingest-token}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg18
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pg}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-dev}
+    ports: ["55432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./migrations:/migrations:ro
+      - ./deploy/compose/pg-init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres && psql -U postgres -tAc \"SELECT 1 FROM pg_namespace WHERE nspname='audit'\" | grep -q 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  valkey:
+    image: valkey/valkey:9.1
+    command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD:-dev}", "--appendonly", "yes"]
+    ports: ["56379:6379"]
+    volumes: [valkeydata:/data]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-a", "${VALKEY_PASSWORD:-dev}", "ping"]
+      interval: 3s
+      retries: 20
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    command: ["start-dev", "--import-realm", "--http-port=8080"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: postgres
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:-pg}
+      KC_HOSTNAME: http://localhost:${PORT_KEYCLOAK:-20180}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID:-}
+      MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
+      MICROSOFT_TENANT_ID: ${MICROSOFT_TENANT_ID:-}
+    ports: ["${PORT_KEYCLOAK:-20180}:8080"]
+    volumes: ["./deploy/keycloak/realm.json:/opt/keycloak/data/import/realm.json:ro"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.111.0
+    command: ["--config", "/config.yaml", "--port", "4000"]
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-local-master}
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-pg}@postgres:5432/litellm
+      VALKEY_HOST: valkey
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:-dev}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_REGION_NAME: ${AWS_REGION:-ap-northeast-1}
+    ports: ["${PORT_LITELLM:-20400}:4000"]
+    volumes: ["./deploy/litellm/config.yaml:/config.yaml:ro"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      valkey:   { condition: service_healthy }
+
+  authz:
+    <<: *go-service
+    build: { context: ., args: { SERVICE: authz } }
+    environment:
+      <<: *go-env
+      DATABASE_URL: postgres://authz_svc:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
+      AUDIT_DATABASE_URL: postgres://auditor:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # /v1/audit/* read pool
+    ports: ["${PORT_AUTHZ:-20082}:8080"]
+
+  gateway:
+    <<: *go-service
+    build: { context: ., args: { SERVICE: gateway } }
+    environment:
+      <<: *go-env
+      DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
+      BUSINESS_DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # prod: the business PG
+      AUTHZ_URL: http://authz:8080
+    ports: ["${PORT_GATEWAY:-20081}:8080"]
+
+  bff:
+    <<: *go-service
+    build: { context: ., args: { SERVICE: bff } }
+    environment:
+      <<: *go-env
+      DATABASE_URL: postgres://bff_svc:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
+      AUTHZ_URL: http://authz:8080
+      GATEWAY_URL: http://gateway:8080
+      OIDC_CLIENT_SECRET: bff-local-secret
+      PUBLIC_URL: http://localhost:${PORT_BFF:-20080}
+      LLM_PROVIDER: ${LLM_PROVIDER:-litellm}          # fake | litellm
+      WEB_DIR: /web                                    # built React app (Dockerfile web stage)
+      ALLOWED_NEXT_ORIGINS: http://localhost:5173       # Vite dev server may receive post-login redirects
+      LLM_MODEL: ${LLM_MODEL:-agent-default}
+      LITELLM_API_KEY: ${LITELLM_MASTER_KEY:-sk-local-master}   # local: master key; prod: a bff virtual key
+    ports: ["${PORT_BFF:-20080}:8080"]
+
+  ingest:
+    <<: *go-service
+    build: { context: ., args: { SERVICE: ingest } }
+    environment:
+      <<: *go-env
+      DATABASE_URL: postgres://ingest_svc:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
+    ports: ["${PORT_INGEST:-20084}:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      minio: { condition: service_started }
+
+  # ---------- profile: jobs (P4) — run once: docker compose run --rm archiver export [-date YYYY-MM-DD] ----------
+  archiver:
+    profiles: [jobs]
+    build: { context: ., args: { SERVICE: archiver } }
+    restart: "no"
+    environment:
+      <<: *go-env
+      DATABASE_URL: postgres://archiver:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
+      ARCHIVE_BUCKET: audit-archive
+      ARCHIVE_PREFIX: local
+      ARCHIVE_OBJECT_LOCK: GOVERNANCE        # prod: COMPLIANCE (docs/07-operations §1); bucket is created with lock enabled
+      ARCHIVE_RETENTION_YEARS: "7"
+    command: ["export"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      minio: { condition: service_started }
+
+  # ---------- profile: docs (P1) ----------
+  sftpgo:
+    profiles: [docs]
+    image: drakkan/sftpgo:v2.7.6
+    environment:
+      SFTPGO_DEFAULT_ADMIN_USERNAME: admin
+      SFTPGO_DEFAULT_ADMIN_PASSWORD: ${SFTPGO_ADMIN_PASSWORD:-sftpgoadmin}
+      SFTPGO_DATA_PROVIDER__CREATE_DEFAULT_ADMIN: "true"
+      SFTPGO_HTTPD__BINDINGS__0__PORT: "8080"
+    ports: ["${PORT_SFTP:-20022}:2022", "${PORT_SFTPGO_WEB:-20083}:8080"]
+    volumes: [sftpgodata:/srv/sftpgo]
+    depends_on:
+      minio: { condition: service_started }
+
+  # ---------- profile: observability ----------
+  clickhouse:
+    profiles: [observability]
+    image: clickhouse/clickhouse-server:26.3
+    environment: { CLICKHOUSE_USER: clickhouse, CLICKHOUSE_PASSWORD: clickhouse }
+    volumes: [chdata:/var/lib/clickhouse]
+    ulimits: { nofile: { soft: 262144, hard: 262144 } }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping | grep -q Ok"]
+      interval: 5s
+      retries: 20
+
+  minio:
+    image: cgr.dev/chainguard/minio
+    environment: { MINIO_ROOT_USER: minio, MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-miniosecret}" }
+    entrypoint: sh
+    # create the langfuse bucket on first start
+    command: ["-c", "mkdir -p /data/langfuse /data/docs && minio server /data --address :9000 --console-address :9001"]   # buckets: langfuse (traces), docs (SFTPGo / ingest)
+    ports: ["${PORT_MINIO:-20900}:9000", "${PORT_MINIO_CONSOLE:-20901}:9001"]
+    volumes: [miniodata:/data]
+
+  langfuse-worker: &langfuse
+    profiles: [observability]
+    image: docker.langfuse.com/langfuse/langfuse-worker:4
+    depends_on:
+      postgres:   { condition: service_healthy }
+      clickhouse: { condition: service_healthy }
+      valkey:     { condition: service_healthy }
+      minio:      { condition: service_started }
+    environment: &langfuse-env
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-pg}@postgres:5432/langfuse
+      NEXTAUTH_URL: http://localhost:${PORT_LANGFUSE:-20300}
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-changeme-nextauth}
+      SALT: ${LANGFUSE_SALT:-changeme-salt}
+      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+      TELEMETRY_ENABLED: "false"
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+      CLICKHOUSE_CLUSTER_ENABLED: "false"
+      REDIS_HOST: valkey
+      REDIS_PORT: "6379"
+      REDIS_AUTH: ${VALKEY_PASSWORD:-dev}
+      REDIS_TLS_ENABLED: "false"
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-miniosecret}
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+      LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-miniosecret}
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://localhost:${PORT_MINIO:-20900}
+      LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+      # headless init so local dev has a project + API keys without clicking (docs/06)
+      LANGFUSE_INIT_ORG_ID: local
+      LANGFUSE_INIT_ORG_NAME: Local
+      LANGFUSE_INIT_PROJECT_ID: agent-platform
+      LANGFUSE_INIT_PROJECT_NAME: agent-platform
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-local}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-local}
+      LANGFUSE_INIT_USER_EMAIL: admin@example.com
+      LANGFUSE_INIT_USER_NAME: admin
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_ADMIN_PASSWORD:-Admin12345!}
+
+  langfuse-web:
+    <<: *langfuse
+    image: docker.langfuse.com/langfuse/langfuse:4
+    ports: ["${PORT_LANGFUSE:-20300}:3000"]
+
+volumes:
+  pgdata: {}
+  valkeydata: {}
+  sftpgodata: {}
+  chdata: {}
+  miniodata: {}

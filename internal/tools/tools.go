@@ -1,0 +1,208 @@
+// Package tools loads tools.yaml, validates tool input against JSON Schema,
+// and rejects schemas that carry identity fields (DESIGN §4, §10). Shared by
+// gateway (enforcement) and bff (tool declarations for ADK).
+package tools
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
+	"gopkg.in/yaml.v3"
+)
+
+type Tool struct {
+	Name         string         `yaml:"name" json:"name"`
+	Description  string         `yaml:"description" json:"description"`
+	Action       string         `yaml:"action" json:"action"`               // read | write
+	ResourceType string         `yaml:"resource_type" json:"resource_type"` // document | order | ...
+	Risk         string         `yaml:"risk" json:"risk"`                   // low | high (high = user confirmation)
+	InputSchema  map[string]any `yaml:"input_schema" json:"input_schema"`
+
+	schema *jsonschema.Schema
+}
+
+type Registry struct {
+	byName map[string]*Tool
+	order  []string
+}
+
+var (
+	nameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	// IdentityFields may never appear as a tool parameter (DESIGN §19.1).
+	IdentityFields = []string{"user_id", "uid", "sub", "subject", "owner", "owner_id",
+		"dept", "dept_id", "dept_ids", "role", "roles", "tenant", "tenant_id", "actor"}
+)
+
+func IsIdentityField(name string) bool {
+	return slices.Contains(IdentityFields, strings.ToLower(name))
+}
+
+func Load(path string) (*Registry, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return Parse(b)
+}
+
+// Parse validates every tool definition up front so a bad tools.yaml fails
+// deployment, not the first request.
+func Parse(b []byte) (*Registry, error) {
+	var list []*Tool
+	if err := yaml.Unmarshal(b, &list); err != nil {
+		return nil, fmt.Errorf("tools.yaml: %w", err)
+	}
+	r := &Registry{byName: make(map[string]*Tool, len(list))}
+	for _, t := range list {
+		if err := t.validateDefinition(); err != nil {
+			return nil, fmt.Errorf("tool %q: %w", t.Name, err)
+		}
+		if _, dup := r.byName[t.Name]; dup {
+			return nil, fmt.Errorf("tool %q: duplicate name", t.Name)
+		}
+		r.byName[t.Name] = t
+		r.order = append(r.order, t.Name)
+	}
+	return r, nil
+}
+
+func (t *Tool) validateDefinition() error {
+	switch {
+	case !nameRe.MatchString(t.Name):
+		return errors.New("name must match ^[a-z][a-z0-9_]{0,63}$")
+	case t.Description == "":
+		return errors.New("description required")
+	case t.Action != "read" && t.Action != "write":
+		return errors.New("action must be read or write")
+	case t.ResourceType == "":
+		return errors.New("resource_type required")
+	case t.Risk != "low" && t.Risk != "high":
+		return errors.New("risk must be low or high")
+	case t.InputSchema == nil:
+		return errors.New("input_schema required")
+	case t.InputSchema["type"] != "object":
+		return errors.New("input_schema.type must be object")
+	case t.InputSchema["additionalProperties"] != false:
+		return errors.New("input_schema.additionalProperties must be false")
+	}
+	if f := findIdentityField(t.InputSchema); f != "" {
+		return fmt.Errorf("input_schema declares identity field %q; identity comes from the token only", f)
+	}
+	c := jsonschema.NewCompiler()
+	if err := c.AddResource(t.Name+".json", t.InputSchema); err != nil {
+		return err
+	}
+	s, err := c.Compile(t.Name + ".json")
+	if err != nil {
+		return fmt.Errorf("input_schema: %w", err)
+	}
+	t.schema = s
+	return nil
+}
+
+// findIdentityField walks every `properties` map in the schema (nested
+// objects, arrays, allOf/oneOf/anyOf) and returns the first forbidden name.
+func findIdentityField(node any) string {
+	switch n := node.(type) {
+	case map[string]any:
+		if props, ok := n["properties"].(map[string]any); ok {
+			for name, sub := range props {
+				if IsIdentityField(name) {
+					return name
+				}
+				if f := findIdentityField(sub); f != "" {
+					return name + "." + f
+				}
+			}
+		}
+		for _, k := range []string{"items", "allOf", "anyOf", "oneOf", "not", "if", "then", "else"} {
+			if f := findIdentityField(n[k]); f != "" {
+				return f
+			}
+		}
+	case []any:
+		for _, x := range n {
+			if f := findIdentityField(x); f != "" {
+				return f
+			}
+		}
+	}
+	return ""
+}
+
+func (r *Registry) Get(name string) (*Tool, bool) {
+	t, ok := r.byName[name]
+	return t, ok
+}
+
+func (r *Registry) List() []*Tool {
+	out := make([]*Tool, 0, len(r.order))
+	for _, n := range r.order {
+		out = append(out, r.byName[n])
+	}
+	return out
+}
+
+// ValidationError lists offending fields for a validation.* problem.
+type ValidationError struct {
+	Code   string // validation.identity_field_forbidden | validation.invalid_params
+	Fields []Field
+}
+
+type Field struct {
+	Field   string
+	Message string
+}
+
+func (e *ValidationError) Error() string {
+	var b strings.Builder
+	b.WriteString(e.Code)
+	for _, f := range e.Fields {
+		fmt.Fprintf(&b, "; %s: %s", f.Field, f.Message)
+	}
+	return b.String()
+}
+
+// Validate checks args (decoded JSON) against the tool schema. Identity
+// fields are reported with their own code even though additionalProperties
+// would also reject them, so the attempt is auditable as security-relevant.
+func (t *Tool) Validate(args map[string]any) error {
+	for k := range args {
+		if IsIdentityField(k) {
+			return &ValidationError{Code: "validation.identity_field_forbidden", Fields: []Field{{k, "identity fields are not accepted as parameters"}}}
+		}
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	err := t.schema.Validate(args)
+	if err == nil {
+		return nil
+	}
+	ve := &ValidationError{Code: "validation.invalid_params"}
+	var jv *jsonschema.ValidationError
+	if errors.As(err, &jv) {
+		for _, leaf := range leaves(jv) {
+			ve.Fields = append(ve.Fields, Field{Field: "/" + strings.Join(leaf.InstanceLocation, "/"), Message: leaf.ErrorKind.KeywordPath()[0] + ": " + leaf.Error()})
+		}
+	} else {
+		ve.Fields = []Field{{"/", err.Error()}}
+	}
+	return ve
+}
+
+func leaves(e *jsonschema.ValidationError) []*jsonschema.ValidationError {
+	if len(e.Causes) == 0 {
+		return []*jsonschema.ValidationError{e}
+	}
+	var out []*jsonschema.ValidationError
+	for _, c := range e.Causes {
+		out = append(out, leaves(c)...)
+	}
+	return out
+}

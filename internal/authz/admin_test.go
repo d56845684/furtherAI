@@ -1,0 +1,215 @@
+package authz
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ikala/agent-platform/internal/audit"
+	"github.com/ikala/agent-platform/internal/auth"
+	"github.com/ikala/agent-platform/internal/httpx"
+)
+
+// Admin + audit API over HTTP against real PG: role gate, reason → record_changes,
+// set-replace diffs, If-Match, tenant scoping, audit.query self-logging.
+func TestIntegrationAdmin(t *testing.T) {
+	url, auditorURL := os.Getenv("TEST_DATABASE_URL"), os.Getenv("TEST_AUDITOR_DATABASE_URL")
+	if url == "" || auditorURL == "" {
+		t.Skip("TEST_DATABASE_URL / TEST_AUDITOR_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	auditDB, err := pgxpool.New(ctx, auditorURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(auditDB.Close)
+
+	run := httpx.NewUUID()[:8]
+	tenant, admin, alice, other := "t_"+run, "adm_"+run, "alice_"+run, "o_"+run
+	seed := audit.ForService("test", httpx.NewUUID())
+	if err := audit.WithContext(ctx, pool, seed, func(tx pgx.Tx) error {
+		for _, q := range []string{
+			`INSERT INTO authz.roles (id, tenant_id) SELECT r, $1 FROM unnest('{platform_admin,auditor}'::text[]) r WHERE $2 <> '' AND $3 <> '' AND $4 <> '' ON CONFLICT DO NOTHING`,
+			`INSERT INTO authz.subjects (id, tenant_id, dept_ids) VALUES ($2, $1, '{it}'), ($3, $1, '{sales}'), ($4, 'other_' || $1, '{x}')`,
+			`INSERT INTO authz.subject_roles (subject_id, role_id) SELECT $2, r FROM unnest('{platform_admin,auditor}'::text[]) r WHERE $1 <> '' AND $3 <> '' AND $4 <> ''`,
+		} {
+			if _, err := tx.Exec(ctx, q, tenant, admin, alice, other); err != nil {
+				return fmt.Errorf("%s: %w", q, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = audit.WithContext(context.Background(), pool, seed, func(tx pgx.Tx) error {
+			_, _ = tx.Exec(context.Background(), `DELETE FROM authz.subjects WHERE id = ANY($1)`, []string{admin, alice, other})
+			_, _ = tx.Exec(context.Background(), `DELETE FROM authz.roles WHERE tenant_id = $1 AND id <> 'platform_admin' AND id <> 'auditor'`, tenant)
+			return nil
+		})
+	})
+
+	svc := &Service{DB: pool, AuditDB: auditDB, Audit: audit.Logger{Service: "authz", Version: "test"}}
+	mux := http.NewServeMux()
+	// stub verifier: token "sub:<id>" → claims
+	svc.AdminRoutes(mux, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sub := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer sub:")
+			ten := tenant
+			if sub == other {
+				ten = "other_" + tenant
+			}
+			next.ServeHTTP(w, r.WithContext(auth.WithClaims(r.Context(), auth.Claims{Subject: sub, Tenant: ten}, "")))
+		})
+	})
+	srv := httptest.NewServer(httpx.RequestID(mux))
+	defer srv.Close()
+
+	call := func(as, method, path string, body any, hdr ...string) (int, map[string]any, http.Header) {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = strings.NewReader(string(b))
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, rd)
+		req.Header.Set("Authorization", "Bearer sub:"+as)
+		req.Header.Set("Content-Type", "application/json")
+		for i := 0; i+1 < len(hdr); i += 2 {
+			req.Header.Set(hdr[i], hdr[i+1])
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out, res.Header
+	}
+	want := func(name string, got, exp int, out map[string]any) {
+		t.Helper()
+		if got != exp {
+			t.Fatalf("%s: status %d want %d: %v", name, got, exp, out)
+		}
+	}
+
+	// non-admin → 403 admin_required, audited as a deny
+	st, out, _ := call(alice, "GET", "/v1/admin/roles", nil)
+	want("alice list roles", st, 403, out)
+	if out["reason_code"] != CodeAdminRequired {
+		t.Fatalf("reason %v", out["reason_code"])
+	}
+
+	// create role, missing reason → 400; with reason → 201 + ETag
+	role := "r_" + run
+	st, out, _ = call(admin, "POST", "/v1/admin/roles", map[string]any{"id": role})
+	want("create without reason", st, 400, out)
+	st, out, h := call(admin, "POST", "/v1/admin/roles", map[string]any{"id": role, "description": "test", "reason": "OPS-1"})
+	want("create", st, 201, out)
+	if h.Get("ETag") != `"1"` || out["created_by"] != "user:"+admin {
+		t.Fatalf("etag %q created_by %v", h.Get("ETag"), out["created_by"])
+	}
+	st, out, _ = call(admin, "POST", "/v1/admin/roles", map[string]any{"id": role, "reason": "again"})
+	want("duplicate", st, 409, out)
+
+	// permissions: replace, stale If-Match, record_changes carries reason/channel
+	perms := []map[string]any{{"tool": "search_docs", "action": "read"}, {"tool": "query_orders", "action": "read"}}
+	st, out, h = call(admin, "PUT", "/v1/admin/roles/"+role+"/permissions", map[string]any{"permissions": perms, "reason": "grant read"}, "If-Match", `"1"`)
+	want("put perms", st, 200, out)
+	if h.Get("ETag") != `"2"` || len(out["permissions"].([]any)) != 2 {
+		t.Fatalf("after put: etag %q %v", h.Get("ETag"), out)
+	}
+	st, out, _ = call(admin, "PUT", "/v1/admin/roles/"+role+"/permissions", map[string]any{"permissions": perms[:1], "reason": "stale"}, "If-Match", `"1"`)
+	want("stale if-match", st, 412, out)
+	st, out, _ = call(admin, "PUT", "/v1/admin/roles/"+role+"/permissions", map[string]any{"permissions": perms[:1], "reason": "revoke orders"})
+	want("revoke", st, 200, out)
+	var n int
+	var reason, channel string
+	if err := auditDB.QueryRow(ctx, `SELECT count(*), max(reason), max(channel) FROM audit.record_changes WHERE table_name = 'authz.role_permissions' AND row_pk->>'role_id' = $1 AND op = 'DELETE'`, role).Scan(&n, &reason, &channel); err != nil || n != 1 || reason != "revoke orders" || channel != "admin" {
+		t.Fatalf("record_changes: n=%d reason=%q channel=%q err=%v", n, reason, channel, err)
+	}
+
+	// subject roles: unknown role → 400; replace → alice gets the role; tenant scoping
+	st, out, _ = call(admin, "PUT", "/v1/admin/subjects/"+alice+"/roles", map[string]any{"role_ids": []string{"nope_" + run}, "reason": "x"})
+	want("unknown role", st, 400, out)
+	st, out, _ = call(admin, "PUT", "/v1/admin/subjects/"+alice+"/roles", map[string]any{"role_ids": []string{role}, "reason": "HR-1"})
+	want("grant role", st, 200, out)
+	st, out, _ = call(admin, "GET", "/v1/admin/subjects/"+other, nil)
+	want("other tenant subject", st, 404, out)
+	st, out, _ = call(admin, "GET", "/v1/admin/subjects?role_id="+role, nil)
+	want("list by role", st, 200, out)
+	if items := out["items"].([]any); len(items) != 1 || items[0].(map[string]any)["id"] != alice {
+		t.Fatalf("list by role: %v", out)
+	}
+	// authz decision reflects the grant immediately
+	if resp, err := svc.Authorize(ctx, auth.Claims{Subject: alice, Tenant: tenant}, audit.ForUser(alice, tenant, nil, httpx.NewUUID()), AuthorizeRequest{Tool: "search_docs", Action: "read"}); err != nil || !resp.Allow {
+		t.Fatalf("authorize after grant: %+v %v", resp, err)
+	}
+
+	// disable → subject.disable event; authorize now denies
+	st, out, _ = call(admin, "PATCH", "/v1/admin/subjects/"+alice, map[string]any{"disabled": true, "reason": "HR-2"})
+	want("disable", st, 200, out)
+	if _, err := svc.Authorize(ctx, auth.Claims{Subject: alice, Tenant: tenant}, audit.ForUser(alice, tenant, nil, httpx.NewUUID()), AuthorizeRequest{Tool: "search_docs", Action: "read"}); err == nil {
+		t.Fatal("disabled subject still authorized")
+	}
+
+	// audit query: events for this run, by actor; the query itself is logged
+	from, to := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	st, out, _ = call(admin, "GET", "/v1/audit/events?from="+from+"&to="+to+"&actor_id=user:"+admin+"&limit=3", nil)
+	want("audit events", st, 200, out)
+	items := out["items"].([]any)
+	if len(items) != 3 || out["next_cursor"] == nil {
+		t.Fatalf("page: %d items cursor %v", len(items), out["next_cursor"])
+	}
+	actions := map[string]bool{}
+	for cur := ""; ; {
+		st, out, _ = call(admin, "GET", "/v1/audit/events?from="+from+"&to="+to+"&actor_id=user:"+admin+"&limit=3&cursor="+cur, nil)
+		want("audit page", st, 200, out)
+		for _, it := range out["items"].([]any) {
+			actions[it.(map[string]any)["action"].(string)] = true
+		}
+		if out["next_cursor"] == nil {
+			break
+		}
+		cur = out["next_cursor"].(string)
+	}
+	for _, a := range []string{"role.create", "role_permission.grant", "role_permission.revoke", "subject_role.grant", "subject.disable", "audit.query"} {
+		if !actions[a] {
+			t.Fatalf("missing action %s in %v", a, actions)
+		}
+	}
+	st, out, _ = call(admin, "GET", "/v1/audit/changes?from="+from+"&to="+to+"&table_name=authz.roles&row_pk="+`{"id":"`+role+`"}`, nil)
+	want("audit changes", st, 200, out)
+	if len(out["items"].([]any)) < 1 || out["masked"] != true {
+		t.Fatalf("changes: %v", out)
+	}
+	st, out, _ = call(admin, "GET", "/v1/audit/events?from=bad&to="+to, nil)
+	want("bad range", st, 400, out)
+	st, out, _ = call(alice, "GET", "/v1/audit/events?from="+from+"&to="+to, nil)
+	want("alice audit", st, 403, out)
+
+	// delete role: reason via header; cascades
+	st, out, _ = call(admin, "DELETE", "/v1/admin/roles/"+role, nil)
+	want("delete without reason", st, 400, out)
+	st, out, _ = call(admin, "DELETE", "/v1/admin/roles/"+role, nil, "X-Change-Reason", "cleanup")
+	want("delete", st, 204, out)
+	st, out, _ = call(admin, "GET", "/v1/admin/roles/"+role, nil)
+	want("gone", st, 404, out)
+}

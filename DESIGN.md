@@ -1,0 +1,1014 @@
+# Agent Platform 設計（基於 RBAC + 資料權限架構）
+
+> 來源架構：`agent_rbac_data_permission_architecture.png`
+> 技術棧：**Go 後端、PostgreSQL + pgvector、Valkey 快取、React 前端、Google ADK (adk-go)、LiteLLM（AI gateway）、Langfuse（可觀測性）、文件存 SFTPGo + AWS S3**
+> 核心原則：**Agent（LLM）不是權限主體，使用者才是。** LLM 只能「提議」呼叫工具；身分與權限一律在 LLM 之外強制執行。
+
+---
+
+## 0. 與原架構圖的差異
+
+| 原架構圖 | 本設計 | 原因 |
+|---|---|---|
+| Milvus（向量 + 屬性**副本**） | **pgvector**，與權限資料放在同一個 PG | 向量和 ACL 在同一個 DB → 用 RLS 直接 JOIN 權限真實來源，**沒有副本、沒有最終一致的問題** |
+| 同步 worker + outbox 事件 | **移除** | 沒有副本就不需要同步；改權限 = 一個 transaction，commit 後立即生效 |
+| 授權服務「最終檢查」 | 文件檢索由 RLS 強制執行；`/check` 保留給非 PG 資源（S3 原文下載） | 查詢結果本身就已經過權限過濾 |
+| （圖中沒有） | **LiteLLM** AI gateway：所有 LLM / embedding 呼叫的唯一出口 | 模型抽換、金鑰集中、成本與 rate limit 控管 |
+| （圖中沒有） | **Langfuse**：每個 agent session 的完整 trace | 除錯、成本、品質評估、稽核補充 |
+
+> 若之後向量量級超過單一 PG 能負荷（約數千萬 chunks 以上），再把向量拆到獨立 instance，屆時恢復原圖的 outbox + 同步 worker + 最終檢查模式（見 §8.4）。
+
+---
+
+## 1. 目標與非目標
+
+**目標**
+- 多個 Agent 共用同一個平台：同一套登入、工具註冊、權限、稽核。
+- 列級資料權限：業務 PG 與向量 chunks 都用 Row-Level Security；S3 原文透過閘道簽發的短效 URL 存取。
+- 撤權**立即**生效（同一個 transaction commit 後）。
+- Prompt injection 無法提權：工具參數裡永遠沒有身分欄位。
+
+**非目標（MVP 不做）**
+- 自建 IdP（用 Keycloak / Entra ID / Okta / Cognito）。
+- ReBAC 關係式權限（先做 RBAC + 部門 + 資源 ACL；真的需要時再導入 OpenFGA）。
+- 多區域部署。
+
+---
+
+## 2. 元件總覽
+
+| 元件 | 層 | 職責 | 技術 |
+|---|---|---|---|
+| Web 前端 | UI | 對話、串流回應、高風險操作確認卡片、權限管理後台 | React + Vite，SSE |
+| BFF / 編排層 | 執行路徑 | OIDC 登入（cookie session）、ADK runner、**依角色載入工具** | Go + adk-go |
+| 身分提供者 | 權限控制 | OIDC，token 帶 `sub`、`roles`、`dept`、`tenant` | Keycloak / Entra / Cognito |
+| 工具閘道 | 執行路徑 | 唯一能碰資料的服務；驗 token、呼叫授權服務、執行工具、寫稽核 | Go |
+| 授權服務 | 權限控制 | 工具授權、範圍解析、非 PG 資源的檢查、權限管理 API | Go |
+| **平台 PG** | 權限控制 + 資料 | `authz` schema：權限**唯一真實來源**；`kb` schema：文件 chunks + 向量（pgvector） | PostgreSQL 18 + pgvector |
+| 文件儲存 | 資料 | 使用者上傳／瀏覽文件；後端為 S3 | SFTPGo（S3 backend）+ AWS S3 |
+| 文件匯入 (ingest) | 資料 | 收 SFTPGo 事件 → 解析、切塊、embedding → 寫入平台 PG | Go |
+| 業務 PG | 資料 | 業務資料，RLS 強制列級權限 | PostgreSQL（RDS，既有） |
+| AI gateway | 執行路徑 | 所有 chat / embedding 呼叫的唯一出口；模型別名、fallback、虛擬金鑰、預算、rate limit | LiteLLM Proxy |
+| 可觀測性 | 橫切 | 每個 agent session 的 trace：LLM 呼叫、工具呼叫、延遲、token、成本、使用者回饋 | Langfuse（自架）+ OpenTelemetry |
+| 快取 | 橫切 | BFF session、工具清單快取、確認 nonce、rate limit、LiteLLM rate limit | Valkey（ElastiCache for Valkey） |
+| 稽核軌跡 | 橫切 | 標準紀錄欄位、資料異動前後值、登入／讀取／拒絕／管理事件；不可竄改、依法保存（§12） | PG `audit` schema（trigger + 事件表）+ S3 Object Lock 封存 + pgaudit，可再接 SIEM |
+
+**Repo 結構**：單一 Go module，多個 binary。
+
+```
+agent-platform/
+├── cmd/
+│   ├── bff/          # OIDC + ADK runner + SSE
+│   ├── gateway/      # 工具閘道
+│   ├── authz/        # 授權服務
+│   └── ingest/       # SFTPGo 事件 → 切塊/向量化
+├── internal/         # 共用：auth、db、audit、tools、llm（ADK ↔ LiteLLM 轉接）、otel
+├── migrations/       # golang-migrate SQL
+├── tools.yaml        # 工具註冊
+├── deploy/litellm/config.yaml   # 模型別名與路由
+└── web/              # React
+```
+
+Go 依賴保持精簡：stdlib `net/http` 路由、`pgx/v5`、`pgvector-go`、`sqlc`、`coreos/go-oidc/v3`、`aws-sdk-go-v2`、`valkey-go`、`google.golang.org/adk`、`openai-go/v3`（呼叫 LiteLLM）、`go.opentelemetry.io/otel`。版本見 §16。
+
+---
+
+## 3. 請求流程
+
+```mermaid
+sequenceDiagram
+    participant U as 使用者 (React)
+    participant IdP as 身分提供者
+    participant B as BFF / ADK 編排層
+    participant L as LiteLLM
+    participant LF as Langfuse
+    participant G as 工具閘道
+    participant Z as 授權服務
+    participant P as 平台 PG (authz + kb/pgvector)
+    participant D as 業務 PG
+    participant S as S3
+
+    U->>B: 登入
+    B->>IdP: OIDC Authorization Code + PKCE
+    IdP-->>B: tokens（存在 Valkey session）
+    B-->>U: httpOnly session cookie
+    U->>B: POST /chat (cookie)
+    B->>Z: 允許的工具？（Valkey 快取 30s）
+    Z-->>B: 工具清單
+    B->>L: ADK：instruction + 只有允許的工具（OpenAI 相容 API + traceparent）
+    L-->>B: function_call search_docs{query}
+    B->>G: POST /tools/search_docs  Authorization: Bearer <使用者 token> + traceparent
+    G->>G: 驗 JWT 簽章 / 過期
+    G->>Z: 這個人能用 search_docs 嗎？
+    Z-->>G: allow
+    G->>L: embedding(query)
+    G->>P: set_config(app.user_id) → 向量搜尋（RLS 依 authz 表即時過濾）
+    P-->>G: 有權限的 chunks
+    G->>D: 業務查詢：set_config(app.*) → RLS
+    G-->>B: 結果
+    B->>L: function_response
+    L-->>B: 回答（附引用 doc_id）
+    B-->>U: SSE 串流
+    B--)LF: OTLP spans（非同步批次）
+    G--)LF: OTLP spans
+    L--)LF: OTLP spans（token、成本）
+    U->>B: 點擊引用
+    B->>G: 取得原文
+    G->>Z: /check doc_id
+    G->>S: presigned GET（60 秒）
+```
+
+### 三道防線（缺一不可）
+1. **工具可見性**（ADK Toolset）：LLM 看不到沒權限的工具。這是 UX + 減少攻擊面，**不是**安全邊界。
+2. **工具閘道 + 授權服務**：每次呼叫都自己驗 token、自己問授權，不信任編排層。這才是安全邊界。
+3. **資料層強制**：平台 PG 與業務 PG 的 RLS、S3 bucket 只允許閘道的 IAM role 讀取。閘道某個工具寫錯 SQL，RLS 一樣擋得住。
+
+---
+
+## 4. 身分傳遞
+
+- **瀏覽器拿不到 token。** BFF 跑 OIDC code flow，token 存在伺服器端 session（Valkey，key=`sess:{id}`，TTL 與 refresh token 一致；token 以 KMS data key 加密後存放）。前端只拿到 `HttpOnly; Secure; SameSite=Lax` cookie。
+- **LLM context 裡沒有 token。** 也**不放進 ADK session state**（state 會持久化，也可能被 instruction 模板帶進 prompt）。token 只透過 Go `context.Context` 從 HTTP middleware 傳到工具函式。
+- ADK runner 的 `userID` 一律取自已驗證的 session，**絕不**從 request body 讀取。
+- BFF 呼叫閘道時帶使用者的 access token；閘道**自己驗 JWT**（JWKS），不採信 BFF 宣稱的身分。BFF ↔ 閘道之間另外用 mTLS 或 service token 確認呼叫方是 BFF。
+- P2：閘道往下游改用 Token Exchange（RFC 8693）換成短效、限定 audience 的 token。
+- 工具 input schema **禁止**出現 `user_id`、`dept`、`role`、`tenant` 這類欄位；載入 `tools.yaml` 時就直接拒絕。
+
+---
+
+## 5. Agent 編排層（Google ADK, Go）
+
+每個 Agent = `instruction + 工具上限白名單 + 模型`。實際可用的工具 = Agent 白名單 ∩ 使用者被允許的工具，透過**動態 Toolset**在每次呼叫時計算：
+
+```go
+// 示意：實際 API 依 adk-go v1.10.0 godoc 調整
+type userToolset struct {
+	agentAllow map[string]bool // 這個 Agent 的工具上限
+	authz      *authz.Client
+	gw         *gateway.Client
+}
+
+func (t *userToolset) Name() string { return "user-tools" }
+
+func (t *userToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
+	allowed, err := t.authz.AllowedTools(ctx, auth.TokenFrom(ctx)) // fail closed
+	if err != nil {
+		return nil, err
+	}
+	var out []tool.Tool
+	for _, name := range allowed {
+		if t.agentAllow[name] {
+			out = append(out, t.gw.RemoteTool(name)) // 呼叫 = 轉送到閘道
+		}
+	}
+	return out, nil
+}
+
+a, _ := llmagent.New(llmagent.Config{
+	Name:        "doc_assistant",
+	Model:       model,
+	Instruction: "你是公司內部文件助理……",
+	Toolsets:    []tool.Toolset{&userToolset{...}},
+})
+r, _ := runner.New(runner.Config{AppName: "agent-platform", Agent: a, SessionService: pgSessions})
+// userID 來自 cookie session，不是 request body
+events := r.Run(ctxWithToken, sess.UserID, sess.ChatID, userMsg, agent.RunConfig{StreamingMode: agent.StreamingModeSSE})
+```
+
+- **ADK 工具只負責轉送**：`RemoteTool` 把 LLM 產生的參數原封不動 POST 到閘道；編排層本身沒有任何資料庫或 S3 憑證。
+- **Session service**：ADK 的對話紀錄存在平台 PG（`chat` schema），以 `user_id` 隔離。
+- **模型**：一律經過 LiteLLM（§17）。ADK 這邊只需要一個實作 `model.LLM`、呼叫 OpenAI 相容 API 的轉接層（`internal/llm`，用 `openai-go/v3` 指向 LiteLLM，約 200 行）。
+  - ponytail：adk-go v1.10.0 只內建 `gemini` 與 `apigee` 兩種模型；main branch 已有 `openaimodel`，等它正式發布後就刪掉自寫的轉接層改用官方版本。
+  - Agent 設定只寫 LiteLLM 的**模型別名**（例如 `agent-default`），換模型＝改 LiteLLM config，不用改程式碼。
+- **護欄**：`BeforeToolCallback` 限制每輪最多 20 次工具呼叫；多 Agent 時用 ADK sub-agents，每個 sub-agent 各自套用同一個 userToolset（權限不因委派而擴大）。
+- 檢索到的內容只放在 function response，絕不拼進 instruction。
+
+---
+
+## 6. 授權服務
+
+### 6.1 API
+
+```http
+GET  /v1/tools/allowed                     (Bearer token)
+  → { "tools": ["search_docs", "query_orders"] }
+
+POST /v1/authorize
+  { "tool": "search_docs", "action": "read" }
+  → { "allow": true, "subject": { "id": "u_123", "tenant": "t1", "dept_ids": ["sales"] } }
+
+POST /v1/check                              # 給非 PG 資源用（S3 原文下載）
+  { "action": "read", "resource_type": "document", "resource_ids": ["d1","d2"] }
+  → { "allowed": ["d1"] }
+```
+
+- 主體一律從 token 的 `sub` 取得；**角色與部門以 `authz` 表為準**，不採信 token claims（token 還沒過期但人已被降權，也要立刻生效）。IdP 若是部門的真實來源，就用 SCIM / webhook 同步進 `authz.subjects`。
+- **快取只用在工具清單**：`authz:tools:{sub}` 存 Valkey，TTL 30 秒，權限變更 commit 後主動 `DEL`。最壞情況是 LLM 多看到一個工具 30 秒，但 `/authorize` 與 RLS 都**不走快取**，所以不會越權。
+- Valkey 掛掉時直接查 PG（降級，不是拒絕）。
+- 任何錯誤一律 **fail closed**。
+
+### 6.2 平台 PG：`authz` schema
+
+> 以下 DDL 為概念示意，省略 §12.2 的標準稽核欄位與 `audit.enable()`；**可執行的完整版本在 `migrations/`**（已在 PG 18 + pgvector 0.8 實測），以 migration 為準。
+
+```sql
+CREATE SCHEMA authz;
+
+CREATE TABLE authz.subjects (
+  id         text PRIMARY KEY,           -- IdP sub
+  tenant_id  text NOT NULL,
+  dept_ids   text[] NOT NULL DEFAULT '{}',
+  disabled   boolean NOT NULL DEFAULT false
+);
+CREATE TABLE authz.roles (id text PRIMARY KEY, tenant_id text NOT NULL);
+CREATE TABLE authz.subject_roles (
+  subject_id text REFERENCES authz.subjects, role_id text REFERENCES authz.roles,
+  PRIMARY KEY (subject_id, role_id)
+);
+CREATE TABLE authz.role_permissions (
+  role_id text REFERENCES authz.roles,
+  tool    text NOT NULL,                 -- 'search_docs'
+  action  text NOT NULL CHECK (action IN ('read','write')),
+  PRIMARY KEY (role_id, tool, action)
+);
+
+-- 文件 ACL：權限的真實來源
+CREATE TABLE authz.document_acl (
+  doc_id       uuid PRIMARY KEY,
+  tenant_id    text NOT NULL,
+  s3_key       text NOT NULL UNIQUE,
+  allow_depts  text[] NOT NULL DEFAULT '{}',
+  allow_users  text[] NOT NULL DEFAULT '{}'
+);
+```
+
+---
+
+## 7. 文件儲存：SFTPGo + S3
+
+```mermaid
+flowchart LR
+    U[使用者 SFTP / WebDAV / Web] --> SG[SFTPGo]
+    SG -->|S3 backend| S3[(S3 bucket<br/>private, SSE-KMS)]
+    SG -->|Event Manager<br/>upload / delete / rename| IN[ingest]
+    IN -->|GetObject| S3
+    IN -->|一個 transaction：<br/>document_acl + chunks + embedding| PP[(平台 PG<br/>pgvector)]
+    GW[工具閘道] -->|/check 通過後 presigned GET 60s| S3
+```
+
+- **人透過 SFTPGo 上傳、瀏覽**；SFTPGo 的 WebClient 接同一個 IdP（OIDC）登入。
+- **Agent 不經過 SFTPGo**：檢索直接查 pgvector；需要原文時，閘道在 `/check` 通過後對 S3 簽發 60 秒的 presigned URL。
+- **S3**：bucket 封鎖所有公開存取、SSE-KMS 加密、開啟 versioning。bucket policy 只允許兩類 IAM role：SFTPGo（讀寫）、閘道 + ingest（唯讀）。
+- **ACL 由路徑推導，`authz` 表為準**：
+  - 資料夾慣例：`/{tenant}/dept/{dept_id}/...` → `allow_depts=[dept_id]`；`/{tenant}/users/{sub}/...` → `allow_users=[sub]`。
+  - ingest 在**第一次建立** `document_acl` 時套用路徑預設值；之後在管理後台改的 ACL 以 DB 為準，ingest 不會覆蓋。
+  - SFTPGo 的資料夾權限只控制「人能不能上傳／瀏覽」，與 Agent 讀取權限分開；兩邊用同一套資料夾慣例，避免語意分歧。
+- **ingest 流程**：SFTPGo Event Manager 送 HTTP action（`upload`、`delete`、`rename`）→ ingest 用 HMAC 驗證來源 → 冪等處理（以 `s3_key + ETag` 為 key）→ 解析（PDF/DOCX/TXT）→ 切塊 → embedding → **單一 transaction** 寫入 `document_acl` 與 `kb.chunks`（先刪舊 chunks 再寫入新的）。刪除事件會刪掉 `document_acl`，chunks 透過 `ON DELETE CASCADE` 一併刪除。
+- ponytail：事件先直接打 HTTP；量大或需要重試佇列時，再改成 SFTPGo → SQS → ingest。
+
+---
+
+## 8. 向量檢索：pgvector + RLS
+
+### 8.1 Schema
+
+> 概念示意，完整版（含標準稽核欄位、`content_sha256` 生成欄位、`kb.ingest_failures`）見 `migrations/0005_kb_tables.up.sql`。
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE SCHEMA kb;
+
+CREATE TABLE kb.chunks (
+  id         bigserial PRIMARY KEY,
+  doc_id     uuid NOT NULL REFERENCES authz.document_acl ON DELETE CASCADE,
+  tenant_id  text NOT NULL,
+  seq        int  NOT NULL,              -- 在文件中的順序
+  content    text NOT NULL,
+  embedding  vector(1024) NOT NULL       -- 維度依 embedding 模型；HNSW 上限 2000 維，超過就改用 halfvec
+);
+CREATE INDEX ON kb.chunks USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX ON kb.chunks (doc_id);
+```
+
+ACL **不複製**到 chunks，RLS 直接 JOIN 真實來源：
+
+```sql
+ALTER TABLE kb.chunks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE kb.chunks FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY chunks_read ON kb.chunks FOR SELECT USING (
+  EXISTS (
+    SELECT 1
+      FROM authz.document_acl a
+      JOIN authz.subjects s ON s.id = current_setting('app.user_id')
+     WHERE a.doc_id = kb.chunks.doc_id
+       AND a.tenant_id = s.tenant_id
+       AND NOT s.disabled
+       AND (s.id = ANY (a.allow_users) OR a.allow_depts && s.dept_ids)
+  )
+);
+```
+
+- 部門異動、停權、改 ACL → commit 後下一個查詢立刻反映，**沒有同步延遲**。
+- `agent_gateway` 角色對 `authz.*` 只有 `SELECT`；policy 中的子查詢以呼叫者的權限執行。
+
+### 8.2 查詢
+
+```go
+err := WithAuditContext(ctx, platformPool, ac, func(tx pgx.Tx) error {
+	// pgvector ≥ 0.8：HNSW 遇到 RLS 過濾掉大量結果時會繼續往下掃，避免回傳空結果
+	if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = relaxed_order`); err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT doc_id, seq, content, embedding <=> $1 AS distance
+		  FROM kb.chunks
+		 ORDER BY embedding <=> $1
+		 LIMIT 8`, pgvector.NewVector(queryEmbedding))
+	...
+})
+```
+
+- `relaxed_order` 可能讓結果有輕微亂序；需要嚴格排序時，在外層再 `ORDER BY distance` 一次。
+- 用 `EXPLAIN ANALYZE` 確認走的是 HNSW 索引。若某些部門可見的文件比例極低（< 1%）導致掃描過多，調整 `hnsw.max_scan_tuples` 或依 tenant 分區。
+
+### 8.3 容量與調校
+- 預估：1000 萬 chunks × 1024 維 ≈ 40GB 向量 + HNSW 索引約同等大小 → RDS `r7g.2xlarge`（64GB）起跳。
+- `maintenance_work_mem` 調大以加速建立索引；大量匯入時先匯入資料，再建立索引。
+- 檢索走 read replica 分擔負載（ACL 變更的複製延遲通常 < 1 秒，可接受；若要嚴格一致就讀 primary）。
+
+### 8.4 退場條件（何時改回原圖的 Milvus + 同步模式）
+- chunks 超過約 5000 萬筆，或 P95 檢索延遲 > 200ms 且調校無效。
+- 屆時：向量拆到獨立 instance，ACL 複製到 chunks，恢復 outbox + 同步 worker + 最終檢查。§6 的授權 API 不需要改。
+
+---
+
+## 9. 業務 PG：Row-Level Security
+
+```sql
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders FORCE ROW LEVEL SECURITY;      -- table owner 也受限
+
+CREATE POLICY orders_read ON orders FOR SELECT USING (
+  tenant_id = current_setting('app.tenant_id')
+  AND (dept_id = ANY (string_to_array(current_setting('app.dept_ids'), ','))
+       OR owner_id = current_setting('app.user_id'))
+);
+
+CREATE ROLE agent_gateway LOGIN NOSUPERUSER NOBYPASSRLS;
+```
+
+業務 PG 與平台 PG 不同庫，無法 JOIN `authz.subjects`，所以由閘道把 `/authorize` 回傳的 subject（**即時查詢，不走快取**）寫進 session 變數。平台 PG 與業務 PG 共用同一個 helper：
+
+```go
+func WithSubject(ctx context.Context, pool *pgxpool.Pool, s Subject, fn func(pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		// is_local=true → 只在這個 transaction 有效，連線還回 pool 時不會殘留身分
+		_, err := tx.Exec(ctx, `
+			SELECT set_config('app.user_id',   $1, true),
+			       set_config('app.tenant_id', $2, true),
+			       set_config('app.dept_ids',  $3, true)`,
+			s.ID, s.TenantID, strings.Join(s.DeptIDs, ","))
+		if err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+```
+
+- 沒設 `app.*` 時：新連線 `current_setting` 直接報錯；連線池中曾設定過的連線會回 `''` → policy 比對不到任何列。兩種情況都是 0 列（fail closed），但不要依賴「一定報錯」。
+- `app.user_id` = IdP `sub`（不含前綴，供 RLS JOIN `authz.subjects.id`）；`app.actor_id` = `user:{sub}` / `service:{name}` / `system:{name}`（供稽核）。兩者由 `audit.set_context` 一起設定。
+- 實際程式中 `WithSubject` 由 §12.3 的 `WithAuditContext` 取代：同一次呼叫同時設定 RLS 身分與稽核上下文。
+- 一律參數化 `set_config`，不用字串拼接 `SET`。
+
+---
+
+## 10. 工具註冊與閘道
+
+`tools.yaml`（MVP 放 repo，PR 審核即變更流程）：
+
+```yaml
+- name: search_docs
+  description: 搜尋公司內部文件
+  action: read
+  resource_type: document
+  risk: low
+  input_schema:
+    type: object
+    additionalProperties: false
+    properties:
+      query: { type: string, maxLength: 500 }
+    required: [query]
+
+- name: refund_order
+  description: 對訂單退款
+  action: write
+  resource_type: order
+  risk: high                # 需要使用者明確確認
+  input_schema:
+    type: object
+    additionalProperties: false
+    properties:
+      order_id: { type: string }
+      amount:   { type: number, minimum: 0 }
+    required: [order_id, amount]
+```
+
+閘道處理每次呼叫的固定順序：
+1. 驗 JWT（JWKS）。
+2. JSON Schema 驗證參數（`additionalProperties: false`）。
+3. `/authorize`：檢查 tool + action，並取得即時 subject（含停權檢查）。
+4. 執行：`WithAuditContext` → SQL / 向量查詢（RLS 強制）；S3 走 `/check` + presigned URL。
+5. `risk: high`：回傳 `{status: "confirmation_required", nonce}`；React 顯示確認卡片，使用者按下確認後由**前端直接**帶 nonce 呼叫 BFF → 閘道執行。nonce 存在 Valkey：`SET confirm:{nonce} {sub}:{args_sha256} NX EX 300`，執行時 `GETDEL` 取出並比對 → 只能用一次、5 分鐘過期、綁定 user + 參數雜湊。**LLM 無法自己確認。**
+6. 寫稽核（允許與拒絕都寫；寫入類與業務操作同一個 transaction，稽核失敗＝操作失敗，見 §12）。
+7. 結果上限 50KB，超過就截斷並標註。
+8. Rate limit：Valkey `INCR rl:{sub}:{tool}:{minute}` + `EXPIRE 60`，超過上限回 429。
+
+---
+
+## 11. 前端（React）
+
+- **對話頁**：`fetch` + SSE 接收 ADK 事件串流；工具呼叫中顯示「正在搜尋文件…」；引用文件時顯示來源連結（點擊時再向 BFF 要 presigned URL，不預先簽發）。
+- **確認卡片**：顯示工具名稱與參數，按下確認後送出 nonce。
+- **管理後台**（限 `platform_admin` 角色）：角色 ↔ 工具、使用者 ↔ 角色、文件 ACL 編輯、ingest 失敗列表、稽核查詢。
+- 前端只做顯示控制，所有權限判斷都在後端。CSRF：cookie `SameSite=Lax`，寫入類 API 額外檢查 `Origin` header。
+
+---
+
+## 12. 稽核軌跡（企業級）
+
+> 目標：平台上**每一筆資料紀錄**都能回答 **誰、何時、從哪裡、透過什麼管道、做了什麼、改了什麼、依據什麼權限或核准、結果如何**，且稽核紀錄**不可竄改、可驗證、依法保存**。
+
+### 12.1 三層稽核
+
+| 層 | 回答的問題 | 機制 | 存放 |
+|---|---|---|---|
+| ① 紀錄層欄位 | 這一列是誰建立、誰最後修改、第幾版 | 每張表的標準欄位，由 trigger 強制寫入 | 該表本身 |
+| ② 資料異動軌跡 | 這一列從哪個值改成哪個值、誰改的、為什麼 | 通用 trigger → `audit.record_changes` | 平台 PG / 業務 PG 各自的 `audit` schema |
+| ③ 事件軌跡 | 誰登入、誰**讀取**了什麼、誰被拒絕、Agent 呼叫了哪些工具、誰匯出了什麼 | 應用程式寫入 `audit.events` | 平台 PG `audit` schema |
+
+三層都以 `request_id` / `trace_id` 串接，也可以連到 Langfuse 的 trace。
+
+### 12.2 ① 標準紀錄欄位（所有業務表、權限表、知識庫表都必須有）
+
+| 欄位 | 型別 | 規則 |
+|---|---|---|
+| `created_at` | `timestamptz NOT NULL` | 由 trigger 設定，之後不可修改 |
+| `created_by` | `text NOT NULL` | 主體 ID（`user:u_123` / `service:ingest` / `system:migration`），由 trigger 設定，不可修改 |
+| `updated_at` | `timestamptz NOT NULL` | 每次 UPDATE 由 trigger 更新 |
+| `updated_by` | `text NOT NULL` | 同上 |
+| `row_version` | `bigint NOT NULL` | 每次 UPDATE +1；API 以此做樂觀鎖（`If-Match`） |
+| `deleted_at` / `deleted_by` | `timestamptz` / `text` | **只在需要「可復原刪除」的表上使用**；其他表採實體刪除，刪除內容由 ② 完整保留 |
+
+**應用程式不能自行填寫這些欄位**：trigger 會用 DB session 中的身分覆蓋，所以無法偽造。
+
+### 12.3 稽核上下文（每個 transaction 都必須設定）
+
+§9 的 `WithSubject` 擴充為 `WithAuditContext`，在同一個 transaction 中設定：
+
+| session 變數 | 內容 | 範例 |
+|---|---|---|
+| `app.actor_id` | 實際操作的主體 | `user:u_123` |
+| `app.actor_type` | `user` / `service` / `system` | `user` |
+| `app.user_id` / `app.tenant_id` / `app.dept_ids` | RLS 用（§8、§9） | |
+| `app.channel` | `web` / `api` / `agent` / `sftp` / `batch` / `admin` | `agent` |
+| `app.agent_id` / `app.chat_id` / `app.tool` | 透過 Agent 操作時填寫 | `doc_assistant` / `c_789` / `refund_order` |
+| `app.request_id` | BFF 產生的 UUIDv7，所有服務透過 `X-Request-ID` 傳遞 | |
+| `app.trace_id` | OTel trace id（連到 Langfuse） | |
+| `app.client_ip` / `app.user_agent` | 使用者端來源（ALB 的 `X-Forwarded-For` 只信任最後一跳） | |
+| `app.reason` | 敏感操作的理由（使用者在 UI 輸入，或確認卡片的說明） | |
+| `app.approval_id` | 高風險操作的確認紀錄 ID（§10 的 nonce 對應紀錄） | |
+
+```go
+// 所有 DB 寫入都只能透過這個 helper；同一組 set_config(..., true) 只在當前 transaction 有效
+func WithAuditContext(ctx context.Context, pool *pgxpool.Pool, ac AuditContext, fn func(pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT audit.set_context($1::jsonb)`, ac.JSON()); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+```
+
+`audit.set_context` 會驗證必填欄位（`actor_id`、`actor_type`、`channel`、`request_id`），缺少就報錯。**沒有稽核上下文的寫入一律失敗**（只有 `migrator` 角色例外，記錄為 `system:migration`、`request_id` 為 nil UUID `00000000-0000-0000-0000-000000000000`）。
+
+### 12.4 ② 資料異動軌跡
+
+```sql
+CREATE SCHEMA audit;
+
+CREATE TABLE audit.record_changes (
+  id             bigint GENERATED ALWAYS AS IDENTITY,
+  occurred_at    timestamptz NOT NULL DEFAULT clock_timestamp(),
+  tx_id          xid8        NOT NULL DEFAULT pg_current_xact_id(),
+  table_name     text        NOT NULL,           -- schema.table
+  op             text        NOT NULL CHECK (op IN ('INSERT','UPDATE','DELETE','TRUNCATE')),
+  row_pk         jsonb       NOT NULL,           -- {"id": "..."}
+  old_row        jsonb,                           -- 已遮罩敏感欄位
+  new_row        jsonb,
+  changed_cols   text[],
+  actor_id       text        NOT NULL,
+  actor_type     text        NOT NULL,
+  channel        text        NOT NULL,
+  agent_id       text,
+  chat_id        text,
+  tool           text,
+  request_id     uuid        NOT NULL,
+  trace_id       text,
+  client_ip      inet,
+  user_agent     text,
+  reason         text,
+  approval_id    uuid,
+  db_user        text        NOT NULL DEFAULT current_user,
+  PRIMARY KEY (id, occurred_at)
+) PARTITION BY RANGE (occurred_at);              -- 每月一個 partition：audit.ensure_partitions() 預建本月+下月（cron 每日呼叫），另有 DEFAULT partition 兜底
+
+CREATE INDEX ON audit.record_changes (table_name, (row_pk), occurred_at);
+CREATE INDEX ON audit.record_changes (actor_id, occurred_at);
+CREATE INDEX ON audit.record_changes (request_id);
+```
+
+每張表在 migration 裡只需要一行：
+
+```sql
+-- 建立 BEFORE trigger（寫入 ① 標準欄位）+ AFTER trigger（寫入 ② 異動軌跡）
+SELECT audit.enable('business.orders', pk => '{id}', redact => '{card_number}');
+SELECT audit.enable('authz.document_acl', pk => '{doc_id}');
+SELECT audit.enable('authz.subject_roles', pk => '{subject_id,role_id}');
+```
+
+`audit.enable` 建立的 trigger 固定命名為 `audit_stamp`（BEFORE）與 `audit_changes`（AFTER），§12.9 的 CI 檢查依此名稱判斷。
+
+- `redact` 欄位在 `old_row` / `new_row` 中以 `"***"` 取代（例如卡號、密碼雜湊）；`changed_cols` 仍會記錄「這個欄位有被改」。
+- `kb.chunks` 的 `embedding` 欄位一律排除（量大且沒有稽核價值），只記錄 `doc_id`、`seq` 與內容雜湊。
+- trigger function 是 `SECURITY DEFINER`，由 `audit_owner` 擁有；應用程式角色對 `audit.*` **沒有任何直接權限**。
+- `TRUNCATE` 由 statement-level trigger 記錄，而且應用程式角色本來就沒有 `TRUNCATE` 權限。
+
+**權限變更也是資料異動**：角色指派、工具授權、文件 ACL 的每一次變更都會自動進入 ②，能回答「這個人在 3 月 5 日為什麼看得到這份文件」。
+
+### 12.5 ③ 事件軌跡
+
+```sql
+CREATE TABLE audit.events (
+  id                bigint GENERATED ALWAYS AS IDENTITY,
+  event_id          uuid        NOT NULL,          -- UUIDv7，重送時冪等
+  occurred_at       timestamptz NOT NULL,          -- 事件發生時間（UTC，微秒）
+  recorded_at       timestamptz NOT NULL DEFAULT clock_timestamp(),
+  -- 誰
+  actor_id          text        NOT NULL,
+  actor_type        text        NOT NULL,          -- user | service | system
+  actor_name        text,                          -- 當下顯示名稱快照
+  tenant_id         text        NOT NULL,
+  actor_roles       text[],                        -- 當下角色快照（事後可證明「當時為何被允許」）
+  actor_depts       text[],
+  auth_method       text,                          -- oidc | sftp_key | sftp_password | service_token
+  session_ref       text,                          -- session id 的 SHA-256，不存原值
+  -- 透過什麼
+  channel           text        NOT NULL,          -- web | api | agent | sftp | batch | admin
+  agent_id          text,
+  chat_id           text,
+  tool              text,
+  model_alias       text,
+  -- 做了什麼
+  category          text        NOT NULL,          -- auth | access | change | permission | admin | export | security | system
+  action            text        NOT NULL,          -- 例如 login.success、document.read、order.refund、acl.update
+  resource_type     text,
+  resource_ids      text[],
+  -- 結果與依據
+  outcome           text        NOT NULL CHECK (outcome IN ('success','denied','failed')),
+  reason_code       text,                          -- 例如 authz.no_permission、rate_limited
+  decision_basis    jsonb,                         -- 命中的授權規則：{"role":"sales_rep","perm":"search_docs:read"}
+  approval_id       uuid,
+  justification     text,
+  -- 從哪裡
+  client_ip         inet,
+  user_agent        text,
+  service           text        NOT NULL,          -- bff | gateway | authz | ingest | sftpgo | idp
+  service_version   text        NOT NULL,          -- git sha
+  -- 關聯
+  request_id        uuid,
+  trace_id          text,
+  details           jsonb,                         -- 已遮罩；工具參數、筆數、檔案大小等
+  PRIMARY KEY (id, occurred_at),
+  UNIQUE (event_id, occurred_at)
+) PARTITION BY RANGE (occurred_at);
+```
+
+**必須記錄的事件**：
+
+| 類別 | 事件 | 來源 |
+|---|---|---|
+| auth | 登入成功／失敗、登出、token refresh、session 逾時、MFA | IdP 事件（Keycloak event listener / Entra 稽核記錄）+ BFF |
+| access | Agent 工具**讀取**了哪些資料（`resource_ids`）、原文下載（presigned URL 簽發） | gateway |
+| access | SFTP / Web 檔案上傳、下載、刪除、改名 | SFTPGo Event Manager → ingest → `audit.events` |
+| change | 每次寫入類工具呼叫（含參數摘要、`approval_id`） | gateway（資料值的變化另由 ② 記錄） |
+| permission | 授權拒絕（每一次 deny）、角色／ACL 變更操作 | authz、gateway |
+| admin | 管理後台的所有操作、工具註冊變更（`tools.yaml` 部署版本） | BFF、CI |
+| export | 稽核查詢、報表與資料匯出 | BFF |
+| security | rate limit 觸發、確認 nonce 重放／不符、JWT 驗證失敗、RLS 錯誤 | gateway、BFF |
+| system | 服務啟動、設定變更、LiteLLM 模型路由變更、migration 執行 | 各服務、CI |
+
+- 寫入方式：與業務操作**同一個 transaction**（寫入類）；讀取類與拒絕類事件為獨立 insert。**稽核寫入失敗＝該操作失敗**（fail closed），不可「先回應、稽核再說」。
+- 對話內容**不寫進** `audit.events`（量大且敏感）：以 `chat_id` + `trace_id` 連到 `chat` schema 與 Langfuse。
+
+### 12.6 不可竄改與保存
+
+| 機制 | 做法 |
+|---|---|
+| 只能新增 | `audit_owner` 擁有 `audit` schema；應用程式角色只能透過 `SECURITY DEFINER` 函式寫入，沒有 `UPDATE` / `DELETE` / `TRUNCATE`；auditor 角色只有 `SELECT` |
+| DBA 的帶外操作 | 啟用 **pgaudit**（RDS 支援），記錄所有 DDL、角色變更，以及對 `audit` schema 的直接存取 → CloudWatch Logs → S3 |
+| WORM 封存 | 每日 job 把前一天的 partition 匯出成 `jsonl.gz` → S3 bucket 開啟 **Object Lock（Compliance mode）**，保存期限到期前連 root 帳號也無法刪除 |
+| 防竄改驗證 | 每日產生 manifest：`{date, 檔案 SHA-256, 筆數, id 範圍, 前一日 manifest 的 SHA-256}` → 形成雜湊鏈；每週 job 重新計算並比對 PG 與 S3，不一致就告警 |
+| 保存期限 | PG 熱資料 **13 個月**（月 partition；該月每一天的 manifest 都已 `verified_at` 後才可 detach / drop，job 狀態存 `audit.archive_manifests`）；S3 冷資料 **預設 7 年**（依產業法規與法務確認後調整） |
+| 時間 | 所有主機使用 AWS Time Sync（chrony）；DB 一律存 `timestamptz`（UTC），UI 以 Asia/Taipei 顯示 |
+| 基礎設施層 | AWS CloudTrail（organization trail，送到另一個開啟 Object Lock 的帳號）、EKS audit log、RDS log、ALB access log |
+
+ponytail：不做逐筆雜湊鏈（每筆都要序列化計算，寫入會互相阻塞）；每日 manifest 雜湊鏈 + Object Lock 已能提供防竄改證據。若法規要求逐筆不可否認，再加上 RFC 3161 可信時間戳服務對每日 manifest 簽章。（AWS QLDB 已停止服務，不考慮。）
+
+### 12.7 存取稽核資料
+- 只有 `auditor` 角色能在管理後台查詢稽核資料；**查詢本身也會記錄**成 `audit.events`（`category=export`，含查詢條件）。
+- 支援的查詢：依使用者、依資源（「這份文件被誰讀過」）、依 request_id 還原一次操作的全部異動、依時間區間匯出 CSV（匯出檔帶浮水印與匯出人）。
+- `old_row` / `new_row` 可能含個資：auditor 預設看到遮罩後的值，查看原值需要第二人核准（雙人控管），核准紀錄同樣寫入 `audit.events`。
+- 個資刪除請求與稽核保存的衝突：稽核紀錄屬於法定保存義務，不因當事人刪除請求而刪除；於保存期限屆滿後才銷毀，並由法務確認適用條款。
+
+### 12.8 法規對應（供法遵確認）
+
+| 要求 | 對應 |
+|---|---|
+| 個資法施行細則第 12 條：使用紀錄、軌跡資料及證據保存 | ②③ + §12.6 |
+| ISO/IEC 27001:2022 A.8.15 日誌、A.8.16 監控、A.8.17 時鐘同步 | §12.5、§18.5、§12.6 |
+| ISO/IEC 27001:2022 A.5.15 / A.8.3 存取控制 | 權限變更進入 ②、每次 deny 進入 ③ |
+| SOC 2 CC6.1 / CC6.3 / CC7.2 | 同上 + 告警 |
+| 產業特別規範（如金融、醫療） | 保存年限與欄位由法遵另行確認，透過設定調整 |
+
+### 12.9 強制檢查（CI）
+欄位與 trigger 不靠人工記得，由 CI 檢查。migration 套用後執行：
+
+```sql
+-- 任何業務 schema 的表缺少標準欄位或稽核 trigger → CI 失敗
+SELECT t.table_schema || '.' || t.table_name AS missing
+  FROM information_schema.tables t
+ WHERE t.table_schema IN ('authz','kb','chat','gw','business')
+   AND t.table_type = 'BASE TABLE'
+   AND (
+     (SELECT count(*) FROM information_schema.columns c
+       WHERE c.table_schema = t.table_schema AND c.table_name = t.table_name
+         AND c.column_name IN ('created_at','created_by','updated_at','updated_by','row_version')) < 5
+     OR NOT EXISTS (SELECT 1 FROM information_schema.triggers g
+                     WHERE g.event_object_schema = t.table_schema
+                       AND g.event_object_table = t.table_name
+                       AND g.trigger_name IN ('audit_stamp','audit_changes'))   -- 實作版 audit.check_coverage() 另檢查 audit_truncate
+   );
+```
+
+**例外範圍**（要寫在 CI 的白名單裡並經資安核可）：
+- 第三方系統自己管理的資料庫：`litellm_db`、Langfuse、SFTPGo 的設定 DB。這些系統的管理操作改由它們自己的 audit log 與 pgaudit 涵蓋。
+- adk-go 內建 DB session service 建立的表（若採用）沒有標準欄位。建議自行實作 PG 版 `session.Service`，讓 `chat` schema 同樣受 §12 規範。
+
+另外的必備測試：
+- 沒有設定稽核上下文的寫入 → 必須失敗。
+- 應用程式角色 `UPDATE` / `DELETE audit.*` → 必須失敗。
+- 應用程式嘗試自行填寫 `created_by` → 被 trigger 覆蓋為真實主體。
+- 一次 Agent 退款操作 → 能以 `request_id` 查到：工具呼叫事件、確認核准、`orders` 的前後值、Langfuse trace。
+- 每週雜湊鏈驗證 job 在竄改測試資料後能偵測出來。
+
+## 13. 失敗模式
+
+| 情境 | 行為 |
+|---|---|
+| 授權服務掛掉 | 閘道 fail closed；ADK Toolset 回傳錯誤，Agent 告知使用者暫時無法存取 |
+| 稽核寫入失敗 | 該操作失敗並回錯誤（fail closed）；不允許無稽核的資料存取或異動 |
+| 每日封存 job 失敗 | PG 熱資料仍在，不影響服務；告警並重跑；partition 未確認封存前**不得** drop |
+| 平台 PG 掛掉 | 權限與檢索都無法使用 → 全部 fail closed（RDS Multi-AZ 自動切換） |
+| Valkey 掛掉 | 工具清單改為直接查 PG；session、nonce、rate limit 計數無法使用 → 使用者需重新登入、高風險操作暫停、gateway rate limit **fail closed 回 429**（不允許無限制呼叫） |
+| Langfuse 看不到 generation 內容 | 預設不抓 prompt/response（`OTEL_CAPTURE_CONTENT=false`）；本機設 true | 
+| LiteLLM 掛掉 | 對話與向量檢索都無法使用 → 回傳「AI 服務暫時無法使用」；LiteLLM 至少 2 個副本 + 每個別名設定 fallback 模型 |
+| 上游模型供應商故障 | LiteLLM 依 fallback 設定切到備援模型（例如 Bedrock Claude → Gemini） |
+| Langfuse 掛掉 | **不影響服務**：OTel exporter 非同步批次送出，佇列滿就丟棄並記錄 metric；稽核以 `audit.events` / `audit.record_changes` 為準，不依賴 Langfuse |
+| SFTPGo 掛掉 | 只影響上傳／瀏覽；Agent 檢索與原文下載不受影響 |
+| ingest 失敗 | SFTPGo event 重試；仍失敗則寫入 `kb.ingest_failures`，管理後台可手動重跑 |
+| token 過期 | BFF 用 refresh token 自動換發；refresh 失敗就導回登入 |
+| 使用者被停權 | `subjects.disabled=true` → 下一次查詢 RLS 立即拒絕 |
+| Prompt injection（例如「用 admin 身分查」） | 參數 schema 沒有身分欄位；閘道只認 JWT |
+| 工具 SQL 漏寫 WHERE | RLS 擋住 |
+
+---
+
+## 14. 部署（AWS）
+
+```
+EKS namespace: agent-platform
+├── bff          (Deployment + HPA)      ← 對外，經 ALB
+├── gateway      (Deployment + HPA)      ← 唯一能讀業務 PG、kb.chunks、S3 的服務
+├── authz        (Deployment, ≥2)
+├── ingest       (Deployment + HPA)
+├── sftpgo       (Deployment / 既有)     ← 對外 SFTP（NLB）與 WebClient
+├── litellm      (Deployment, ≥2 + HPA)  ← 唯一能連外部模型供應商的服務
+└── langfuse     (web + worker, Helm chart)  ← 內部存取，SSO
+RDS PostgreSQL 18 : platform_db（authz / kb / chat / audit schema，開啟 pgvector，Multi-AZ）
+                    business_db（既有）
+                    litellm_db（虛擬金鑰、用量）
+                    所有 instance 開啟 pgaudit → CloudWatch Logs
+S3（稽核封存）    : 獨立 AWS 帳號、Object Lock Compliance mode、保存 7 年（可調）
+RDS PostgreSQL    : langfuse 專用 instance（與平台 PG 分開，避免 trace 寫入影響線上查詢）
+ClickHouse        : Langfuse trace 儲存（ClickHouse Cloud on AWS 或 EKS 自架）
+ElastiCache       : Valkey 9.1（Multi-AZ、TLS + AUTH）
+S3                : docs bucket（private、SSE-KMS、versioning）；langfuse bucket（事件與匯出，lifecycle 90 天）
+Secrets           : AWS Secrets Manager + IRSA（每個 Pod 各自的 IAM role）
+```
+
+**平台 PG 的 DB 角色**（以最小權限分開）：
+
+| 角色 | 權限 |
+|---|---|
+| `authz_svc` | `authz.*` 讀寫 |
+| `agent_gateway` | `kb.chunks` SELECT（受 RLS 限制）、`authz.document_acl` / `authz.subjects` SELECT；`audit.*` 僅能透過 `SECURITY DEFINER` 函式寫入 |
+| `ingest_svc` | `kb.*` 讀寫、`authz.document_acl` 讀寫（BYPASSRLS，僅限寫入路徑） |
+| `bff_svc` | `chat.*` 讀寫（受 RLS 限制）、`kb.ingest_failures` SELECT/UPDATE（管理後台重跑） |
+| `agent_gateway`（補充） | `gw.approvals` 讀寫（高風險確認紀錄） |
+| `ingest_svc`（補充） | `authz.subjects` SELECT（路徑 → ACL 推導時驗證使用者存在） |
+| `audit_owner` | 擁有 `audit` schema 與所有 SECURITY DEFINER 函式；應用程式角色只有 EXECUTE |
+| `auditor` | `audit.*` SELECT（透過管理後台，查詢本身被記錄） |
+| `archiver` | `audit.*` SELECT、`audit.archive_manifests` 寫入；每日封存 job 專用 |
+| `migrator` | DDL；唯一可不帶稽核上下文寫入的角色 |
+
+完整的角色 × schema 權限矩陣與 `gw` schema 定義見 `docs/03-data-model.md` 與 `migrations/0002_roles.up.sql`。
+
+- NetworkPolicy：只有 gateway 能連業務 PG；bff、gateway、authz、ingest 能連平台 PG（各用自己的 DB 角色）；bff、gateway、authz、litellm 能連 Valkey；只有 bff、gateway、ingest 能連 LiteLLM；只有 LiteLLM 能 egress 到模型供應商（Bedrock 走 VPC endpoint）；所有服務都能送 OTLP 到 Langfuse，Langfuse 不能主動連任何業務服務。
+- BFF 沒有任何業務資料憑證。
+
+---
+
+## 15. 分階段交付
+
+| 階段 | 內容 | 驗收 |
+|---|---|---|
+| P0（2 週） | OIDC + BFF session、ADK 單一 Agent + 動態 Toolset、**LiteLLM + ADK 轉接層**、**Langfuse + OTel（session/user 對應）**、authz、閘道、一個業務 PG 工具 + RLS、**稽核三層（標準欄位 + 異動 trigger + 事件表）與 CI 檢查**、React 對話頁 | 不同部門的人問同一個問題拿到不同資料；工具 SQL 漏寫 WHERE 仍被 RLS 擋下；**Langfuse 上一個 session 能看到完整的 LLM → 工具 → DB 樹狀結構，且不重複計算 generation** |
+| P1（2 週） | SFTPGo + S3 + ingest、pgvector 檢索 + chunks RLS、引用連結 + presigned URL | 改 ACL 後下一次搜尋立即反映；不同部門搜同一關鍵字結果不同 |
+| P2（2 週） | 高風險寫入工具 + 確認卡片、Token Exchange、管理後台（含稽核查詢與雙人控管）、**S3 Object Lock 封存 + 雜湊鏈驗證**、pgaudit、Langfuse 使用者回饋分數 + 評測資料集 | LLM 無法自行完成退款 |
+| P10 | Ontology：租戶概念樹（ltree）+ 文件標籤，機器建議／人認證，`search_terms` 工具與 `search_docs.concepts` 縮小檢索，YAML 匯出入 | 使用者只看得到認證過的概念；標了主題的文件在該主題下被優先檢索；改 ACL 後標籤不影響可見性 |
+| P11 | Ontology Metric：`kind=metric` 概念帶一段認證過的 SELECT（`mapping.sql`，具名參數 `:name`），ops_assistant 用 `run_metric` 執行；LLM 只能選指標、填參數 | 同一個指標不同部門的人跑出不同數字（RLS）；含 DELETE / `;` / 註解的 SQL 無法建立；交易 READ ONLY |
+| 之後 | 多 Agent（ADK sub-agents）、ReBAC（OpenFGA）、混合檢索（pgvector + 全文搜尋）、SQS 佇列、評測 | 依需求 |
+
+### 必備測試（P0 起）
+- **越權矩陣**：角色 × 工具 × 允許／拒絕的資源，table-driven Go test，打真的 PG（testcontainers + `pgvector/pgvector:pg18` image）。
+- **RLS**：以 `agent_gateway` 角色連線、不設 `app.*` → 必須報錯。
+- **連線池殘留**：同一條連線先後跑兩個使用者，第二個看不到第一個的資料。
+- **向量 RLS**：使用者 A 只能看到 1% 的文件時，top-8 仍能回傳 8 筆有權限的結果（驗證 iterative scan）。
+- **撤權**：改 ACL / 移出部門 / 停權後，下一次查詢立即看不到。
+- **Trace 完整性**：一次對話的所有 span（bff → LiteLLM → gateway → PG）在 Langfuse 是同一個 trace，`session.id` = chat_id、`user.id` = sub。
+- **身分偽造**：BFF 傳入他人的 userID、工具參數夾帶 `user_id` → 都必須被拒絕。
+
+---
+
+## 16. 版本基準（2026-11-25 查核）
+
+查核來源：Go module proxy、npm registry、GitHub releases/tags、endoflife.date、AWS RDS / ElastiCache 文件。
+原則：託管服務以 **AWS 實際支援的最高版本**為準；函式庫用目前最新穩定版，並在 `go.mod` / `package-lock.json` 鎖定版本。
+
+### 執行環境與基礎設施
+
+| 項目 | 版本 | 備註 |
+|---|---|---|
+| Go | **1.27.4** | adk-go v1.10.0 要求 ≥ 1.26.10；1.26.11 也可以 |
+| PostgreSQL（RDS） | **18.6** | 社群已出 19.0，但 RDS 目前最高到 18；本機與 CI 也用 18 對齊 |
+| pgvector | **0.8.x**（RDS 文件列 0.8.2；社群最新 0.8.7） | 需要 ≥ 0.8.0 才有 `hnsw.iterative_scan`；RDS 上的版本跟著 minor version 走，以 `SELECT extversion FROM pg_extension` 為準 |
+| Valkey（ElastiCache） | **9.1** | 社群最新 9.2.0，ElastiCache 目前最高支援 9.1；本機與 CI 用 `valkey:9.1` |
+| SFTPGo | **2.7.6** | |
+| LiteLLM Proxy | **1.111.0** | 2026-11-25 剛發布；正式環境建議用前一個已穩定運行一週以上的版本，image 以 **digest** 鎖定 |
+| Langfuse（自架） | **v4.86.0**，Helm chart `langfuse-2.2.6` | 依賴 PG、ClickHouse、Redis 相容快取（可用 Valkey）、S3 |
+| ClickHouse | **26.3.x**（跟隨 Langfuse 官方 compose 指定的版本） | 不要自行升到 Langfuse 未驗證的版本 |
+| Keycloak（若自建 IdP） | **26.8.2** | 若使用 Entra ID / Cognito 則不需要 |
+
+### Go 函式庫
+
+| Module | 版本 | 用途 |
+|---|---|---|
+| `google.golang.org/adk` | **v1.10.0** | Agent 框架 |
+| `google.golang.org/genai` | v1.79.1 | adk-go 的 Gemini 模型層（間接依賴） |
+| `github.com/jackc/pgx/v5` | **v5.13.0** | PG driver / pool |
+| `github.com/pgvector/pgvector-go` | **v0.4.1** | pgx 的 vector 型別 |
+| `github.com/sqlc-dev/sqlc` | **v1.31.1** | SQL → Go 程式碼產生（只用在開發階段） |
+| `github.com/golang-migrate/migrate/v4` | **v4.20.1** | DB migration |
+| `github.com/coreos/go-oidc/v3` | **v3.21.0** | OIDC / JWT 驗證 |
+| `github.com/aws/aws-sdk-go-v2` | **v1.48.0** | 核心 |
+| `github.com/aws/aws-sdk-go-v2/config` | v1.33.21 | |
+| `github.com/aws/aws-sdk-go-v2/service/s3` | **v1.116.0** | presigned URL、GetObject |
+| `github.com/valkey-io/valkey-go` | **v1.0.80** | Valkey client |
+| `github.com/santhosh-tekuri/jsonschema/v6` | **v6.0.3** | 工具參數 JSON Schema 驗證 |
+| `github.com/testcontainers/testcontainers-go` | v0.45.0 | 整合測試（PG / Valkey） |
+| `github.com/openai/openai-go/v3` | **v3.107.0** | 呼叫 LiteLLM 的 OpenAI 相容 API（ADK 轉接層、embedding） |
+| `go.opentelemetry.io/otel`、`otel/sdk`、`otlptracehttp` | **v1.47.0** | trace 匯出到 Langfuse |
+| `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp` | 與 otel 同期的 contrib 版本（開工時 `go get` 取最新） | HTTP client/server 自動帶 traceparent |
+
+### 前端
+
+| 套件 | 版本 |
+|---|---|
+| `react` / `react-dom` | **19.3.1** |
+| `react-router` | **8.5.3** |
+| `lucide-react` | 0.552.0 |
+| `vite` | **8.3.8** |
+| `@vitejs/plugin-react` | 6.3.0 |
+| `typescript` | **7.0.2** |
+
+### 注意事項
+- **adk-go 的 API**：已對照 v1.10.0 原始碼確認 `tool.Toolset{Name(); Tools(agent.ReadonlyContext)}`、`ReadonlyContext.UserID()/SessionID()`、`llmagent.New`、`runner.New`、`telemetry.New(WithSpanProcessors, WithGenAICaptureMessageContent)` 都存在；其餘細節以 godoc 為準。
+- **adk-go v1.10.0 沒有 OpenAI 相容模型**：要自己寫 `model.LLM` 轉接層（§5）。
+- **adk-go 的依賴樹**比較大（會帶進 GCP、A2A、MCP SDK）。只在 `cmd/bff` 匯入它，讓 gateway / authz 的 binary 保持精簡。
+- **pgvector + RLS 效能**：RLS 的 EXISTS 子查詢會在 HNSW 每個候選上執行；P1 要用接近正式環境的資料量壓測（例如 100 萬 chunks、可見比例 1% / 10% / 100%）。
+- **升級節奏**：託管服務跟著 AWS 支援的版本走；Go 函式庫由 Dependabot 每月發 PR；主版本升級（PG 19、Valkey 9.2）等 AWS 支援後再評估。
+
+---
+
+## 17. AI Gateway：LiteLLM
+
+**角色**：平台內所有 LLM 與 embedding 呼叫的唯一出口。Go 服務只知道 LiteLLM 的 URL、虛擬金鑰和模型別名；真正的供應商金鑰只存在 LiteLLM。
+
+```yaml
+# deploy/litellm/config.yaml
+model_list:
+  - model_name: agent-default            # 規劃、對話
+    litellm_params: { model: bedrock/<claude-model-id>, aws_region_name: ap-northeast-1 }
+  - model_name: agent-default-fallback
+    litellm_params: { model: gemini/<gemini-model-id>, api_key: os.environ/GEMINI_API_KEY }
+  - model_name: agent-fast               # 路由、分類、摘要
+    litellm_params: { model: bedrock/<haiku-class-model-id> }
+  - model_name: embedding                # 維度必須與 kb.chunks.embedding 一致
+    litellm_params: { model: bedrock/<embedding-model-id> }
+
+router_settings:
+  fallbacks: [{ agent-default: [agent-default-fallback] }]
+  redis_host: os.environ/VALKEY_HOST     # Valkey 相容 Redis 協定；多副本共用 rate limit 計數
+  num_retries: 2
+  timeout: 60
+
+litellm_settings:
+  callbacks: ["otel"]                    # 送到 Langfuse 的 OTLP endpoint（§18）
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/LITELLM_DATABASE_URL   # litellm_db：虛擬金鑰、用量
+```
+
+- **模型 ID 不寫死在 Go 裡**。上面的 `<...>` 在 P0 依可用性決定，之後換模型只改這個檔案。
+- **虛擬金鑰（每個服務一把）**：
+  | 金鑰 | 可用別名 | 預算 |
+  |---|---|---|
+  | `bff` | `agent-default`、`agent-fast` | 每月上限 + 告警 |
+  | `gateway` | `embedding` | |
+  | `ingest` | `embedding` | 獨立預算，避免大量匯入吃光額度 |
+- **每個使用者的用量**：BFF 呼叫時在 OpenAI `user` 欄位帶入 `sub`，LiteLLM 依使用者統計花費並套用個人 rate limit（例如每分鐘 20 次請求）。
+- **安全**：
+  - LiteLLM 不對外開放，只接受來自 bff / gateway / ingest 的連線（NetworkPolicy）。
+  - Admin UI 只在內網開放，用 SSO 登入；master key 放 Secrets Manager。
+  - image 以 digest 鎖定，升級前先在 staging 跑過；它握有所有供應商金鑰，是供應鏈上的高價值目標。
+- **LiteLLM 不負責權限**：它只管「哪個服務能用哪個模型、花多少錢」。資料權限仍由閘道 + RLS 負責；LiteLLM 看到的 prompt 已經是使用者有權限看到的內容。
+
+---
+
+## 18. 可觀測性：Langfuse
+
+### 18.1 目標
+**每一個 agent session 都能在 Langfuse 完整重播**：使用者問了什麼、Agent 看到哪些工具、每次 LLM 呼叫的輸入／輸出／token／成本／延遲、每次工具呼叫的參數與結果摘要、哪裡失敗。
+
+### 18.2 對應關係
+
+| 平台概念 | Langfuse 概念 | 來源 |
+|---|---|---|
+| 對話（chat_id） | **Session** | span attribute `langfuse.session.id` |
+| 使用者（sub） | **User** | `langfuse.user.id` |
+| 使用者的一次提問（一個 ADK invocation） | **Trace** | BFF 建立的 root span |
+| ADK agent / sub-agent 執行 | Span | adk-go 內建 OTel instrumentation |
+| LLM 呼叫 | **Generation**（含 token、成本） | LiteLLM `otel` callback（唯一來源） |
+| 工具呼叫 | Span | adk-go（`execute_tool`）+ gateway 子 span |
+| authz 決策、SQL / 向量查詢 | Span | gateway 手動 instrument |
+| 使用者按讚／倒讚 | **Score** | BFF 呼叫 Langfuse API，帶 trace id |
+
+Trace 結構：
+
+```
+trace: chat turn (session=chat_123, user=u_123, tags=[agent:doc_assistant, env:prod])
+├── invoke_agent doc_assistant                  (ADK)
+│   ├── generation agent-default                (LiteLLM：input/output、tokens、cost)
+│   ├── execute_tool search_docs                (ADK)
+│   │   └── gateway POST /tools/search_docs     (gateway，透過 traceparent 接續)
+│   │       ├── authz.authorize  allow
+│   │       ├── generation embedding            (LiteLLM)
+│   │       └── pg.vector_search  rows=8
+│   └── generation agent-default
+└── (score: user_feedback = 1)
+```
+
+### 18.3 實作
+
+**BFF（ADK）**
+
+```go
+// 匯出到 Langfuse 的 OTLP/HTTP endpoint
+exp, _ := otlptracehttp.New(ctx,
+	otlptracehttp.WithEndpointURL(cfg.LangfuseURL+"/api/public/otel/v1/traces"),
+	otlptracehttp.WithHeaders(map[string]string{
+		"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(cfg.LFPublicKey+":"+cfg.LFSecretKey)),
+	}))
+providers, _ := telemetry.New(ctx,
+	telemetry.WithSpanProcessors(sdktrace.NewBatchSpanProcessor(exp)),
+	telemetry.WithGenAICaptureMessageContent(false), // generation 內容由 LiteLLM 記錄，避免重複
+)
+otel.SetTextMapPropagator(propagation.TraceContext{})
+
+// 每次 /chat：建立 root span，掛上 session / user
+ctx, span := tracer.Start(ctx, "chat turn", trace.WithAttributes(
+	attribute.String("langfuse.session.id", sess.ChatID),
+	attribute.String("langfuse.user.id", sess.UserID),
+	attribute.StringSlice("langfuse.trace.tags", []string{"agent:" + agentID, "env:" + env}),
+	attribute.String("langfuse.trace.input", userMsg),
+))
+defer span.End()
+```
+
+- 呼叫 LiteLLM 和閘道的 HTTP client 都包 `otelhttp.NewTransport`，自動帶 `traceparent` header → 下游的 span 接到同一個 trace。
+- 閘道、authz 用同一套 OTel 設定（不匯入 ADK，只用 otel SDK）。
+- LiteLLM 的 `otel` callback 讀取請求中的 `traceparent`，把 generation 掛在呼叫它的 span 底下。
+
+> ⚠️ **P0 第一週要驗證**：LiteLLM 是否正確接續 `traceparent`，以及 Langfuse 是否把 LiteLLM 的 span 辨識為 generation（含成本）。若不行，改用 LiteLLM 原生的 `langfuse` callback，在請求的 `metadata` 帶 `existing_trace_id` / `parent_observation_id` / `session_id`，並維持 ADK 端 `GenAICaptureMessageContent(false)`，確保每次 LLM 呼叫只記錄一筆。
+
+### 18.4 資料保護（Langfuse 會存下使用者看得到的敏感資料）
+Langfuse 裡的 prompt 與工具結果是**經過 RLS 過濾後的真實業務資料**，所以 Langfuse 本身就是一個資料外洩管道，必須比照業務資料庫保護：
+- **自架**在同一個 VPC，不用 Langfuse Cloud（資料不出 AWS）。
+- **SSO**：Langfuse 接同一個 IdP；只有 `platform_engineer` 群組能登入；依環境分 project（prod 只有少數人能存取）。
+- **工具結果不全文記錄**：閘道的 span 只記 `result_ids`、筆數、大小；全文只出現在 LLM generation 的 input 裡（LiteLLM 記錄）。
+- **遮罩**：LiteLLM 在 callback 前啟用 PII 遮罩（例如身分證字號、手機、Email 的 regex / Presidio guardrail）；高敏感 Agent 可以設定只記 metadata、不記內容。
+- **保留期限**：prod trace 保留 90 天（ClickHouse TTL + S3 lifecycle）；使用者被刪除時依 `user.id` 刪除其 traces。
+- **與稽核的分工**：`audit.*`（PG + S3 Object Lock，§12）是**稽核的正式紀錄**，不可刪、長期保存；Langfuse 是除錯、成本和品質分析用，可以抽樣、可以過期。
+
+### 18.5 指標與告警（Langfuse 儀表板 + Prometheus）
+- 每個 Agent / 模型別名 / 使用者的 token 用量與成本（Langfuse）。
+- P50 / P95：每個 turn 的總延遲、第一個 token 的延遲、工具延遲（Langfuse）。
+- 工具拒絕率（authz deny）、工具錯誤率、LiteLLM fallback 次數 → Prometheus 告警。
+- 倒讚率高的 trace 自動加入 Langfuse dataset，供 P2 之後的離線評測使用。
+
+---
+
+## 19. 文件化過程中確定的補充決策與待決事項（2026-11-25）
+
+`docs/` 展開時發現 DESIGN 未定義、由文件作者採用的預設值。**已採用**者視為設計的一部分；**待決**者需要產品/資安/法遵拍板。
+
+### 19.1 已採用
+
+| 主題 | 決策 | 文件 |
+|---|---|---|
+| 工具定義來源 | gateway 提供 `GET /v1/tools`（從 `tools.yaml` 載入）；bff 由此取得 input_schema 宣告給 ADK，避免兩邊版本不一致 | 02-api、openapi/gateway.yaml |
+| bff → gateway 稽核上下文 | 服務間 header：`X-Request-ID`、`X-Channel`、`X-Agent-ID`、`X-Chat-ID`、`X-Client-IP`、`X-Client-User-Agent`；gateway 只在呼叫方通過 `X-Service-Token`（P0）/ mTLS（之後）驗證時採信；使用者身分仍只來自 JWT | 02-api §5 |
+| Agent 工具白名單的強制點 | `/v1/authorize` 接受可選 `agent_id`，authz 以 `authz.agent_tools`（Agent ↔ 工具白名單，由 `tools.yaml` 同步）檢查，回 `authz.agent_not_allowed`；白名單不再只存在 bff | openapi/authz.yaml、migrations |
+| 高風險確認紀錄 | 持久化於 `gw.approvals`（`approval_id` = 該列 `id`；狀態 pending → confirmed → executed / rejected / expired / failed）；Valkey `confirm:{nonce}` 只是一次性消耗閘門；頁面重新整理後以 `GET /v1/chats/{id}` 的 `pending_confirmation` 續接 | 03-data-model、02-api §6 |
+| 確認後的續接 | `POST /v1/chats/{id}/confirm` 回 SSE，Agent 回合恢復，工具結果回到 LLM | openapi/bff.yaml |
+| `/v1/check` 存在性洩漏 | 只回 `allowed` 與 `denied_count`，不列被拒 id；文件 URL 端點對無權限一律 404 | openapi/gateway.yaml |
+| 稽核查詢 API | `GET /v1/audit/events`、`/changes`、`/requests/{request_id}`、匯出、`reveal-requests`（雙人控管，核准有效 1 小時、限定範圍） | openapi/bff.yaml、05-audit-trail §7 |
+| 集合型資源的樂觀鎖 | `role_permissions`、`subject_roles` 整組 PUT 時 `If-Match` 對應父列（role / subject）的 `row_version`，寫入時同時 UPDATE 父列（觸發 `audit_stamp`） | 02-api §2 |
+| chat schema | 自行實作 ADK `session.Service` 的 PG 版：`chat.chats` / `chat.events`（append-only）/ `chat.user_state`，帶標準稽核欄位與 RLS | migrations/0006 |
+| `kb.chunks` 稽核 | `content` 遮罩、`embedding` 排除、另有生成欄位 `content_sha256` 供比對 | migrations/0005 |
+| gateway 讀寫分流 | 稽核事件必須寫 primary；P0/P1 gateway 一律連 primary，read replica 留到效能需要時再加（需兩個 pool） | 07-operations |
+| 身分欄位黑名單 | 擴充為 `user_id, uid, sub, subject, owner, owner_id, dept, dept_id, dept_ids, role, roles, tenant, tenant_id, actor`（不分大小寫） | 04-security |
+| session 逾時 | idle 30 分鐘、絕對 12 小時（與 IdP refresh token 一致者取短） | 04-security |
+| ingest HMAC | 簽章涵蓋 timestamp，窗口 5 分鐘；`event_id` 冪等 | 04-security |
+| presigned URL | 不寫入 log / trace / `audit.events.details`，只記 `doc_id` 與簽發事件 | 04-security、06-observability |
+| `permission.denied` 洪水 | 每筆仍寫 `audit.events`（法定紀錄），但同一 `actor_id + tool` 每分鐘超過 N 次改記一筆 `security.deny_flood` 聚合事件 + 告警，並觸發 rate limit | 05-audit-trail |
+| Langfuse 存取稽核 | 管理員瀏覽 trace 的行為由 Langfuse 自身 audit log 匯出到稽核封存；不進 `audit.events` | 05-audit-trail、18.4 |
+| **generation 的來源** | 以 **adk-go 的 `generate_content` span** 為 Langfuse generation（含 `gen_ai.request.model` 與 token 用量，已實測）；**不啟用** LiteLLM 的 `otel` callback，避免同一次呼叫被計兩次。LiteLLM 的成本與用量留在它自己的 DB / Admin UI。§18.2 表格「LLM 呼叫 → LiteLLM」據此修正 | 06-observability、internal/otelx |
+| Langfuse v4 events-only | 自架 v4.86 預設 events-only：`/api/public/traces` 等舊讀取 API 停用，讀取用 `/api/public/v2/observations`（或 UI）；資料在 ClickHouse `events_core` / `events_full` | 06-observability |
+| 文件匯入（P1 實作） | SFTPGo S3 使用者的 `key_prefix` = `{tenant}/dept/{dept}/`，Event Manager HTTP action 送 `FsPath`（即 S3 key）到 ingest；webhook 以 **靜態 `X-Ingest-Token`** 驗證（SFTPGo 無法算 HMAC；重放由 `s3_key+etag` 冪等吸收）；P1 只解析 text/markdown，PDF/DOCX 待加 parser；失敗進 `kb.ingest_failures`，`POST /v1/failures/{id}/retry` 重跑 | internal/ingest、scripts/seed-docs.sh |
+| 文件下載 URL | gateway `GET /v1/documents/{id}/url`：authz `/v1/check` → 以 **瀏覽器可達的 endpoint**（`S3_PUBLIC_ENDPOINT`）簽 60 秒 presigned GET；拒絕一律 404；URL 本身不進稽核 | internal/gateway/documents.go |
+| 高風險確認（P2 實作） | `gw.approvals` 是唯一的一次性閘門：確認 = 單一條件式 `UPDATE … WHERE nonce_sha256=$1 AND subject_id=$2 AND tool=$3 AND status='pending' AND expires_at>now()`，PG 原子性保證不可重放；**不另存 Valkey `confirm:{nonce}`**（與 §10 步驟 5 的描述不同，少一個儲存點）。nonce 只存雜湊；前端回送的 args 只用來與 `args_sha256` 比對，不符即標記 failed；確認時**重新 `/v1/authorize`**；執行交易帶 `app.approval_id`，`business.orders` 的 UPDATE policy `WITH CHECK` 以此強制 | internal/gateway/approvals.go |
+| 確認後的回覆 | bff `POST /v1/chats/{id}/confirm` 回 JSON（工具結果），不是 SSE 續接 Agent 回合（與 docs/02-api §6 不同）；要讓 LLM 轉述結果是下一輪對話。頁面重新整理後待確認卡片不會重現（nonce 5 分鐘內過期），`pending_confirmation` 未實作 | internal/bff/chat.go |
+| trace 與稽核的關聯 | `audit.events.trace_id` = OTel trace id（gateway / authz 從 span context 取得）；`message.start` 的 `trace_id` 同一值，前端回饋評分用 | 06-observability |
+| 管理後台（P3 實作） | 管理 API 與稽核查詢 API **都在 authz**（稽核查詢在 OpenAPI 原放 bff；bff 只用 `ReverseProxy` 把 `/v1/admin/*`、`/v1/audit/*` 以使用者自己的 token 轉給 authz，外部契約不變）。管理權限看 `authz.subject_roles` 是否含 `platform_admin`／`auditor`（DB，不看 token roles）；每個寫入必帶 `reason`（body；DELETE 用 `X-Change-Reason`），以 `audit.set_context(current_context() \|\| {reason})` 在交易中補進 context，trigger 寫到 `record_changes.reason`、`channel=admin`，另寫一筆 `permission` 類事件（`role.create`、`role_permission.grant/revoke`、`subject_role.grant/revoke`、`subject.disable/enable/update`、`acl.update`），`justification` 同 reason。`If-Match` 有帶就比對 `row_version`（412），**不強制**（無 428）；`Idempotency-Key` 不實作（PUT 是集合取代、天然冪等）；cursor = 上一頁最後一筆的 pk。授權的 tool 名稱只驗格式，不查 `tools.yaml`（authz 沒有 registry 副本） | internal/authz/admin.go、internal/bff/admin.go |
+| 文件解析（P5 實作） | PDF 用 **go-pdfium（pdfium 編成 WebAssembly，wazero 執行）**：純 Go、無 cgo、distroless 可跑，正確處理 CJK / ToUnicode CMap（先試過純 Go 的 ledongthuc/pdf，中文 Identity-H 字型只吐 glyph id，放棄）；6MB wasm 在第一份 PDF 時初始化一次（約 4 秒），之後 pool 重用。DOCX 用 stdlib `archive/zip` + `encoding/xml` 走 `word/document.xml`（`w:t` 文字、`w:tab`、`w:br`、`w:p` 換行）。只取文字層：掃描 PDF 抽不到文字 → 失敗進 `kb.ingest_failures`（不做 OCR）；單檔上限 50MB；pptx/xlsx 未做 | internal/ingest/extract.go |
+| 稽核封存（P4 實作） | `cmd/archiver` 一次性 CLI（`export [-date]` / `verify [-days]`），排程交給 K8s CronJob / EventBridge，本機 `docker compose run --rm archiver export`。以 `archiver` PG 角色（0002 補建；0011 給 `SELECT audit.*` + `INSERT archive_manifests` + `UPDATE verified_at`）直接讀主庫，不是 read replica。每日兩檔 `{prefix}/data/{events,record_changes}/{date}.jsonl.gz`（依 id 排序、gzip 無時間戳 → 同資料同位元組）+ `manifest/{date}.json`；`manifest_sha256` = 去掉該欄位後 Go 欄位序 JSON 的 SHA-256；`prev_manifest` 從 S3 **重讀前一日 manifest 並重算**。PutObject 帶 `If-None-Match: *` + Object Lock（`ARCHIVE_OBJECT_LOCK`=COMPLIANCE/GOVERNANCE/off，retain-until = date + 7 年），寫完**回讀重算**才寫 `archive_manifests` 與 `audit.archive` 事件；兩表共用同一 `manifest_sha256`。冪等：同日重跑 = 重匯出比對，不同 → 失敗（資料或封存被動過）。**`archive_runs` 表不另建**，`archive_manifests.verified_at` 就是 verified 狀態；超過 1GB 的單日目前整檔在記憶體，之後改串流 + multipart | internal/archive、cmd/archiver |
+| 封存驗證 | `verify` 重讀區間內每日 manifest 與資料檔、重算雜湊、檢查 `prev_manifest` 鏈與 PG 列一致，成功才戳 `verified_at`；缺日報 `missing_days`（gap）而非 mismatch；寫 `system / audit.verify` 事件。**不做** §6.2 的熱資料逐列重匯出比對（`export` 重跑同日就是這個檢查）。實測 MinIO：鎖定版本 `DeleteObject` 被拒（WORM）；但不帶 version-id 的 delete 會留 delete marker、覆寫會新增一個版本，`verify` 讀「目前版本」即偵測到（missing / 解析失敗）。復原 = 列版本、取 sha 與 `archive_manifests.file_sha256` 相符者；prod 以 IAM 只給 `PutObject` 杜絕 | docs/07-operations §6 |
+| 分區生命週期（P6 實作） | `archiver prune [-min-age-months 13] [-keep-days 7]`：`audit.detach_partition(table, month, min_age)` 是 SECURITY DEFINER，在 DB 端強制「該月每一天都在 `archive_manifests` 且 `verified_at IS NOT NULL`」才 `DETACH`，任何一天沒驗證就 RAISE（呼叫端記 `audit.partition.detach failed` 並以非 0 結束 → 告警）；detach 用**非** CONCURRENTLY（函式內不能用，鎖很短、排離峰）；detach 紀錄在 `audit.partition_lifecycle`（禁 DELETE），`audit.drop_detached(keep)` 只 drop 超過保留期的。**不另建 `archive_runs`**：verified 狀態 = `archive_manifests.verified_at`。每個分區一個交易，一個被拒不影響其他 | internal/archive（Prune）、migrations/0012 |
+| 整合測試資料殘留 | 修正所有整合測試把 `defer pool.Close()` 放在 `t.Cleanup` 之前執行（defer 先於 Cleanup 跑，清理用到已關閉的 pool 而靜默失敗）；改成 `t.Cleanup(pool.Close)` 讓 LIFO 順序正確。本機 DB 殘留列已以 `service:test-purge` 身分清除（有稽核紀錄） | internal/*/\*_test.go |
+| session 靜態加密（P7 實作） | bff 存進 Valkey 的 session（access/refresh/id token）以 **AES-256-GCM** 加密，AAD = session id（blob 不能換 id 重放）；Valkey key 是 `sess:<sha256(cookie 值)>`，dump 出來既沒有可用的 cookie 也沒有 token。金鑰來自 `SESSION_ENC_KEYS="v1:<base64 32B>,v2:…"`，最後一把為現用、其餘只解密 → 輪替 = 加一把、重佈、過了 session TTL 再移除舊的。**不在程式裡呼叫 KMS**：prod 由部署流程用 KMS 解開 data key 放進 secret store，程式只看 env；缺 env 直接啟動失敗 | internal/bff/crypto.go |
+| 前端體驗（P7） | 助理訊息以 marked 渲染 Markdown、DOMPurify 消毒（模型輸出視為不可信）、連結強制新分頁；等待第一個 token 前顯示「思考中…」；空對話依 agent 顯示建議提示詞（含 `<order_id>` 佔位的只填入不送出）；只有使用者停在底部才自動跟捲；助理訊息 hover 顯示複製；錯誤可關閉；輸入框自動對焦與高度、IME 組字中 Enter 不送出；工具名稱中文化；≤720px 側欄變抽屜。未做：token 級串流（後端 ADK 回合是整段）、重整後重現待確認卡片 | web/src |
+| 對話 CRUD（P8） | 訊息本體（`chat.events`）維持 **append-only**，不提供編輯／刪除單則訊息；對話層只有兩個可變動作：`PATCH /v1/chats/{id}` 改標題（1..120 字）、`DELETE /v1/chats/{id}` 軟刪除（`deleted_at/deleted_by`，列表與讀取不再回傳，資料與稽核保留）。兩者都走 RLS（只動 `app.user_id` 本人的列），異動由 trigger 進 `record_changes`（`changed_cols = {title}` / `{deleted_at,deleted_by}`），不另寫 `audit.events`。已知小瑕疵：PGSessions 的 audit context 固定 `channel=agent`，改名／刪除其實來自 web | internal/bff/chat.go、pgsession.go |
+| UI 風格（P8） | 改成 Notion 式：暖灰側欄 `#f7f7f5`、hairline 邊框、hover 才出現的操作（對話列的 ✎ / 🗑）、內容欄寬 760px、頁首大標題可直接編輯（blur / Enter 儲存，Esc 還原）、訊息改為「頭像 + 區塊」而非對話泡泡、工具呼叫是淡色 callout、確認卡片左側橘色邊。深色模式沿用同一套 token。新增 `.prettierrc` 固定既有風格（單引號、無分號、160 欄） | web/src/styles.css、App.tsx、Chat.tsx |
+| 共用 UI 套件（P9） | 原生 `window.confirm/prompt` 是瀏覽器畫的、無法改樣式，全部換成 `web/src/ui.tsx` 的應用內 `<dialog>`：`dialog.form({title, body, fields, withReason, danger})` 是基礎元件，`confirm()`／`prompt()` 是捷徑；`withReason` 自動附上必填的稽核理由欄，管理後台每個寫入都走它，理由不可能漏。欄位支援 required / pattern / hint，Esc 或點背景取消、⌘/Ctrl+Enter 送出。同檔提供 `Badge`（ok/bad/warn/info/muted）。設計 token：`--radius 6px`、`--radius-lg 12px`、`--shadow-lg`、`.input` 焦點環、`.segmented` 分頁、`.card` 容器；三個頁面（對話、管理、確認卡）共用同一套按鈕與輸入框。`prefers-reduced-motion` 關閉動畫 | web/src/ui.tsx、styles.css |
+| 稽核讀取 | authz 另開一個以 `auditor` PG 角色連線的 pool（`AUDIT_DATABASE_URL`），這是唯一能 `SELECT audit.*` 的角色；每次查詢在 authz_svc 的交易寫一筆 `export / audit.query`（`query_type, filters, row_count`）。`record_changes` 回傳**原樣**：個資欄位已在寫入時由 trigger 遮罩，沒有可再「揭露」的東西，`reveal-requests` 流程不實作、`masked` 恆為 true。`record_changes` 沒有 tenant 欄位，暫以列內 `tenant_id` 過濾（沒有的列全 tenant 可見）；多租戶正式上線前要加欄位 | internal/authz/auditquery.go |
+| Ontology（P10） | 參考 NVIDIA auto-ontology，但只抄資料模型與「機器建議、人認證」流程，不接它的服務（它跑 LLM 生成的任意 SQL、信任轉發身分，與三道防線衝突）。`kb.concepts`：每租戶一棵樹，`path` 用 PG 內建 `ltree`（`hr.leave`），`kind` topic/entity/metric、`mapping` jsonb 預留資料面對應、`status` suggested→certified（誰、何時認證）。`kb.doc_labels`：文件 × 概念，`source` manual/suggested。**標籤不是權限**：kb.chunks 的 RLS 不看它，ACL 仍是唯一真實來源；兩張表沒有 RLS，gateway 只透過 chunks JOIN 讀，authz 寫入前以同一個 ACL 述詞檢查「看得到才能標」（沒有 owner 概念，部門文件本來就沒有）。只有 certified 概念對使用者與 agent 可見；檢索只用 manual 標籤，模型在 ingest 建議的 suggested 要人接受才生效。`search_terms`（讀）回概念與**呼叫者看得到的**文件數；`search_docs.concepts[]` 以 `path <@` 涵蓋子樹。管理 API 走 reason／If-Match／audit.events（`concept.create/update/certify/uncertify/delete`、`ontology.import/export`），使用者標記 `document.label`（channel=web）。不支援改父節點（刪了重建）。YAML 是自家簡化格式，需要時再對 Apache Ossie | migrations/0013、internal/authz/ontology.go、internal/gateway/tool_terms.go、internal/ingest/labels.go、web/src/Docs.tsx |
+| Ontology Metric（P11） | auto-ontology 的 text-to-SQL 價值留下、風險不進來：**人寫 SQL、人認證，LLM 只能選**。指標就是 `kb.concepts` 的 `kind=metric`，`mapping.sql` 一段 SELECT，具名參數 `:name` 由 agent 以字串傳入（作者自己加 cast）。四道牆：① authz 建立／修改／匯入時 `tools.CheckMetricSQL`（單一 SELECT/WITH、無 `;`、無註解、關鍵字黑名單含 set_config / current_setting / pg_sleep）；② gateway 執行前再檢一次（DB 列可能被手改）；③ `SET TRANSACTION READ ONLY` + `statement_timeout 5s` + 外層 `LIMIT 200`；④ 以 agent_gateway 角色、呼叫者的 `app.*` 跑，RLS 與 grants 照舊——同一指標 sales 與 hr 跑出不同數字。沒有 EXPLAIN 預檢、沒有欄位白名單：指標回傳什麼欄位由認證者負責。`search_terms` 回 kind 與 `params`，找不到時退回整份清單（matched=false），模型從清單挑；稽核 `tool.invoke` 的 resource_ids = 指標 id。未做：管理後台「試跑」按鈕（需要以管理員身分跑 BizDB，等有人要再加）、指標結果快取 | internal/tools/metric.go、internal/gateway/tool_metric.go、scripts/seed-local.sh（兩個示範指標） |
+| UI 風格（ChatGPT 式，取代 P8 的 Notion 式） | 不引入 CSS 元件庫：ChatGPT 是 Tailwind + Radix 客製，沒有現成套件長那樣；shadcn/ui 要改 Tailwind 重寫全部元件，Pico／Radix Themes／daisyUI 各有自己的長相。既有 token 化 CSS 就是設計系統，只換 token 與版型。唯一新依賴 `lucide-react`（線條圖示，取代 emoji）。版型：灰側欄 `#f9f9f9`（導覽、每個 agent 一個新對話、對話列表、底部使用者列）、白色主欄；對話是 768px 單欄，使用者訊息右側圓角 24px 灰泡泡，助理訊息純文字無頭像、hover 才出現複製；工具呼叫是一行灰字 + 圖示；輸入框是底部圓角 28px 浮動盒、內含黑色圓形送出鈕，空對話時標題「有什麼可以幫忙的？」與輸入框置中；按鈕一律 pill、主按鈕黑底白字（深色模式反轉）；對話框圓角 20px 右上有關閉鈕。深色：`#212121` / `#171717` / 泡泡 `#303030`。拿掉頁首大標題編輯（ChatGPT 只在側欄改名） | web/src/styles.css、App.tsx、Chat.tsx |
+| `drop_params` | staging 設 `false` 以暴露轉接層不支援的參數；prod 設 `true` | 17 |
+
+### 19.2 待決（需要拍板）
+
+| # | 問題 | 建議預設 | 誰決定 |
+|---|---|---|---|
+| 1 | 高風險工具是否要金額上限 / 每日累計上限 / 第二人核准？ | P2 先做單筆上限（`tools.yaml` 的 `limits`），第二人核准視業務需求 | 產品 + 財務 |
+| 2 | LiteLLM fallback 到 Gemini 會把資料送出 AWS；是否允許？是否依租戶 / 資料分類限制？ | 預設 **不啟用** 跨供應商 fallback，改為 Bedrock 內兩個模型互為備援；需要 Gemini 時以租戶白名單開啟 | 資安 + 法遵 |
+| 3 | 權限變更（角色指派、ACL）是否需要雙人控管？ | 平台管理員角色的指派需雙人；一般 ACL 不需 | 資安 |
+| 4 | `authz.subjects.dept_ids` 真實來源：IdP SCIM 還是管理後台？ | IdP 為準；管理後台只能改「平台內自訂群組」，不能改部門 | IT |
+| 5 | 稽核保存年限 7 年是否符合產業法規？docs bucket 是否也需 Object Lock？ | 7 年；docs bucket 開 versioning + MFA Delete，不開 Object Lock | 法遵 |
+| 6 | adk-go 內建 `call_llm` span 若帶 `gen_ai.*` 屬性，Langfuse 可能重複計算 generation | P0 第一週驗證；若重複，在 ADK span processor 過濾 `gen_ai.*` | 後端 |

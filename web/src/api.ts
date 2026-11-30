@@ -1,0 +1,260 @@
+// Thin client for the bff API (docs/openapi/bff.yaml). Same origin, cookie auth.
+
+export type Problem = {
+  type?: string
+  title?: string
+  status: number
+  detail?: string
+  reason_code?: string
+  request_id?: string
+}
+
+export class ApiError extends Error {
+  problem: Problem
+  constructor(p: Problem) {
+    super(p.detail || p.title || `HTTP ${p.status}`)
+    this.problem = p
+  }
+}
+
+async function call<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    credentials: 'same-origin',
+    headers: body ? { 'Content-Type': 'application/json', ...headers } : headers,
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  if (res.status === 204) return undefined as T
+  const ct = res.headers.get('content-type') || ''
+  const data = ct.includes('json') ? await res.json() : undefined
+  if (!res.ok) throw new ApiError(data ?? { status: res.status })
+  return data as T
+}
+
+export type Me = {
+  sub: string
+  username: string
+  tenant: string
+  provider: string
+}
+export type Agent = { id: string; description: string; tools: string[] }
+export type ChatSummary = {
+  chat_id: string
+  agent_id: string
+  title: string
+  updated_at: string
+}
+export type ToolCall = { tool_call_id: string; tool: string }
+export type ToolResult = {
+  tool_call_id: string
+  tool: string
+  status: 'ok' | 'denied' | 'failed'
+  reason_code?: string
+  truncated?: boolean
+  resource_ids?: string[]
+}
+export type HistoryMessage = {
+  id: string
+  author: string
+  at: string
+  text: string
+  tool_calls: ToolCall[] | null
+  tool_results: ToolResult[] | null
+}
+
+export const api = {
+  me: () => call<Me>('GET', '/v1/me'),
+  agents: () => call<{ agents: Agent[] }>('GET', '/v1/agents'),
+  chats: () => call<{ chats: ChatSummary[] }>('GET', '/v1/chats'),
+  createChat: (agent_id: string) =>
+    call<{ chat_id: string; agent_id: string }>('POST', '/v1/chats', {
+      agent_id,
+    }),
+  chat: (id: string) =>
+    call<{
+      chat_id: string
+      agent_id: string
+      title: string
+      messages: HistoryMessage[]
+    }>('GET', `/v1/chats/${id}`),
+  renameChat: (id: string, title: string) =>
+    call<{ chat_id: string; title: string }>('PATCH', `/v1/chats/${id}`, {
+      title,
+    }),
+  deleteChat: (id: string) => call<void>('DELETE', `/v1/chats/${id}`),
+  confirm: (id: string, nonce: string, decision: 'approve' | 'reject', tool: string) =>
+    call<{
+      status: string
+      result?: unknown
+      resource_ids?: string[]
+      approval_id?: string
+    }>('POST', `/v1/chats/${id}/confirm`, { nonce, decision, tool }),
+  logout: () => call<void>('POST', '/auth/logout'),
+  // ontology (bff proxies to authz): certified concepts, my documents + labels
+  concepts: () => call<{ items: Concept[] }>('GET', '/v1/concepts'),
+  myDocuments: () => call<{ items: MyDocument[] }>('GET', '/v1/me/documents'),
+  setLabels: (docId: string, concept_ids: string[]) =>
+    call<{ doc_id: string; concept_ids: string[] }>('PUT', `/v1/me/documents/${docId}/labels`, { concept_ids }),
+  documentUrl: (docId: string) => call<{ doc_id: string; title: string; url: string; expires_at: string }>('GET', `/v1/documents/${docId}/url`),
+  loginUrl: () => `/auth/login?next=${encodeURIComponent(window.location.href)}`,
+  // admin + audit: bff proxies to authz (docs/openapi/authz.yaml 管理 API)
+  admin: {
+    get: <T>(path: string) => call<T>('GET', path),
+    send: <T>(method: string, path: string, body: unknown, headers?: Record<string, string>) => call<T>(method, path, body, headers),
+    del: (path: string, reason: string) => call<void>('DELETE', path, undefined, { 'X-Change-Reason': reason }),
+    exportOntology: async () => {
+      const r = await fetch('/v1/admin/ontology/export', { credentials: 'same-origin' })
+      if (!r.ok) throw new ApiError((await r.json().catch(() => ({ status: r.status }))) as Problem)
+      return r.text()
+    },
+    importOntology: async (yaml: string, reason: string) => {
+      const r = await fetch('/v1/admin/ontology/import', {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/yaml', 'X-Change-Reason': reason },
+        body: yaml,
+      })
+      const data = await r.json().catch(() => ({ status: r.status }))
+      if (!r.ok) throw new ApiError(data as Problem)
+      return data as { imported: number }
+    },
+  },
+}
+
+export type Page<T> = { items: T[]; next_cursor: string | null }
+export type Stamp = {
+  created_at: string
+  created_by: string
+  updated_at: string
+  updated_by: string
+  row_version: number
+}
+export type Role = Stamp & {
+  id: string
+  tenant_id: string
+  description: string | null
+}
+export type Permission = { tool: string; action: 'read' | 'write' }
+export type Subject = Stamp & {
+  id: string
+  tenant_id: string
+  display_name: string | null
+  dept_ids: string[]
+  disabled: boolean
+  roles: string[]
+}
+export type DocumentACL = Stamp & {
+  doc_id: string
+  tenant_id: string
+  s3_key: string
+  title: string | null
+  allow_depts: string[]
+  allow_users: string[]
+}
+export type Concept = Stamp & {
+  id: string
+  parent_id: string | null
+  path: string
+  label: string
+  synonyms: string[]
+  description: string
+  kind: 'topic' | 'entity' | 'metric'
+  mapping: Record<string, unknown>
+  status: 'suggested' | 'certified'
+  certified_by: string | null
+  certified_at: string | null
+  docs: number
+}
+export type Label = { concept_id: string; source: 'manual' | 'suggested' }
+export type MyDocument = {
+  doc_id: string
+  title: string | null
+  s3_key: string
+  allow_depts: string[]
+  allow_users: string[]
+  labels: Label[]
+  updated_at: string
+}
+export type AuditEvent = {
+  event_id: string
+  occurred_at: string
+  actor_id: string
+  channel: string
+  category: string
+  action: string
+  outcome: string
+  reason_code: string | null
+  tool: string | null
+  resource_type: string | null
+  resource_ids: string[] | null
+  service: string
+  request_id: string | null
+  justification: string | null
+  details: Record<string, unknown> | null
+}
+export type AuditChange = {
+  occurred_at: string
+  table_name: string
+  op: string
+  row_pk: Record<string, unknown>
+  changed_cols: string[] | null
+  actor_id: string
+  channel: string
+  reason: string | null
+  request_id: string
+  approval_id: string | null
+  old_row: Record<string, unknown> | null
+  new_row: Record<string, unknown> | null
+}
+
+// ---- SSE over fetch (POST bodies, so EventSource can't be used) ----
+
+export type SseEvent = {
+  id?: string
+  event: string
+  data: Record<string, unknown>
+}
+
+export async function* streamMessage(chatId: string, text: string, signal?: AbortSignal): AsyncGenerator<SseEvent> {
+  const res = await fetch(`/v1/chats/${chatId}/messages`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    },
+    body: JSON.stringify({ text }),
+    signal,
+  })
+  if (!res.ok || !res.body) {
+    const p = (await res.json().catch(() => ({ status: res.status }))) as Problem
+    throw new ApiError(p)
+  }
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  let buf = ''
+  let cur: Partial<SseEvent> = {}
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buf += dec.decode(value, { stream: true })
+    let nl: number
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl)
+      buf = buf.slice(nl + 1)
+      if (line === '') {
+        if (cur.event) yield { id: cur.id, event: cur.event, data: cur.data ?? {} }
+        cur = {}
+      } else if (line.startsWith('id: ')) cur.id = line.slice(4)
+      else if (line.startsWith('event: ')) cur.event = line.slice(7)
+      else if (line.startsWith('data: ')) {
+        try {
+          cur.data = JSON.parse(line.slice(6))
+        } catch {
+          cur.data = { raw: line.slice(6) }
+        }
+      }
+      // lines starting with ':' are keep-alive comments
+    }
+  }
+}

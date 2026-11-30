@@ -1,0 +1,53 @@
+#!/bin/sh
+# Provision the Keycloak demo users into authz.* (local dev only).
+# Usage: scripts/seed-local.sh   (compose stack must be up)
+set -eu
+KC=${KC_URL:-http://localhost:20180}
+sub_of() {
+  curl -sf -X POST "$KC/realms/agent-platform/protocol/openid-connect/token" \
+    -d grant_type=password -d client_id=bff -d client_secret=bff-local-secret -d username="$1" -d password="$1" \
+  | python3 -c 'import json,sys,base64;t=json.load(sys.stdin)["access_token"].split(".")[1];t+="="*(-len(t)%4);print(json.loads(base64.urlsafe_b64decode(t))["sub"])'
+}
+ALICE=$(sub_of alice); BOB=$(sub_of bob); ADMIN=$(sub_of admin)
+docker compose exec -T postgres psql -U authz_svc -d postgres -v ON_ERROR_STOP=1 -q <<SQL
+BEGIN;
+SELECT audit.set_context('{"actor_id":"system:seed-local","actor_type":"system","channel":"admin","request_id":"00000000-0000-0000-0000-00000000c0de","reason":"local seed"}');
+INSERT INTO authz.roles (id, tenant_id, description) VALUES
+  ('sales_rep','t1','Sales representative'), ('hr_viewer','t1','HR read-only'),
+  ('platform_admin','t1','Platform admin'), ('auditor','t1','Audit read access')
+  ON CONFLICT DO NOTHING;
+INSERT INTO authz.subjects (id, tenant_id, display_name, dept_ids) VALUES
+  ('$ALICE','t1','alice','{sales}'), ('$BOB','t1','bob','{hr}'), ('$ADMIN','t1','admin','{it}')
+  ON CONFLICT DO NOTHING;
+INSERT INTO authz.subject_roles VALUES ('$ALICE','sales_rep'), ('$BOB','hr_viewer'), ('$ADMIN','platform_admin'), ('$ADMIN','auditor')
+  ON CONFLICT DO NOTHING;
+INSERT INTO authz.role_permissions (role_id, tool, action) VALUES
+  ('sales_rep','search_docs','read'), ('sales_rep','search_terms','read'), ('sales_rep','query_orders','read'), ('sales_rep','run_metric','read'), ('sales_rep','refund_order','write'),
+  ('hr_viewer','search_docs','read'), ('hr_viewer','search_terms','read'),
+  ('platform_admin','search_docs','read'), ('platform_admin','search_terms','read'), ('platform_admin','query_orders','read'), ('platform_admin','run_metric','read')
+  ON CONFLICT DO NOTHING;
+INSERT INTO authz.agent_tools (agent_id, tool) VALUES ('doc_assistant','search_docs'), ('doc_assistant','search_terms'), ('ops_assistant','query_orders'), ('ops_assistant','refund_order'), ('ops_assistant','search_terms'), ('ops_assistant','run_metric')
+  ON CONFLICT DO NOTHING;
+-- ontology: an entity node with two certified metrics over business.orders (RLS still applies when they run)
+INSERT INTO kb.concepts (tenant_id, id, parent_id, path, label, synonyms, description, kind, mapping, status, certified_by, certified_at) VALUES
+  ('t1','orders',NULL,'orders','訂單','{order,訂單資料}','業務訂單（business.orders）','entity','{"table":"business.orders"}','certified','system:seed-local',now()),
+  ('t1','orders_by_status','orders','orders.orders_by_status','各狀態訂單數與金額','{訂單統計,狀態分布}','依狀態彙總我看得到的訂單：筆數與總金額','metric',
+     '{"sql":"SELECT status, count(*) AS orders, sum(amount)::float8 AS amount FROM business.orders GROUP BY status ORDER BY status"}','certified','system:seed-local',now()),
+  ('t1','orders_total_by_status','orders','orders.orders_total_by_status','指定狀態的訂單總額','{總額,某狀態金額}','參數 status = open|paid|refunded|cancelled；回傳筆數與總金額','metric',
+     '{"sql":"SELECT count(*) AS orders, coalesce(sum(amount),0)::float8 AS amount FROM business.orders WHERE status = :status"}','certified','system:seed-local',now())
+  ON CONFLICT DO NOTHING;
+COMMIT;
+SQL
+# demo orders (business.orders has no INSERT grant for app roles → superuser with a system audit context)
+docker compose exec -T postgres psql -U postgres -d postgres -v ON_ERROR_STOP=1 -q <<SQL
+BEGIN;
+SELECT audit.set_context('{"actor_id":"system:seed-local","actor_type":"system","channel":"admin","request_id":"00000000-0000-0000-0000-00000000c0de"}');
+INSERT INTO business.orders (tenant_id, dept_id, owner_id, customer_id, amount, status, card_last4, card_token)
+SELECT 't1','sales','$ALICE','cust-'||g, 1000*g, (ARRAY['open','paid','paid','refunded'])[1+g%4], '4242', 'tok_secret_'||g FROM generate_series(1,6) g
+UNION ALL
+SELECT 't1','hr','$BOB','cust-hr-'||g, 500*g, 'paid', NULL, NULL FROM generate_series(1,3) g
+UNION ALL
+SELECT 't1','finance','someone-else','cust-fin-'||g, 9999, 'paid', NULL, NULL FROM generate_series(1,2) g;
+COMMIT;
+SQL
+echo "seeded: alice=$ALICE bob=$BOB admin=$ADMIN; orders: sales×6 hr×3 finance×2"

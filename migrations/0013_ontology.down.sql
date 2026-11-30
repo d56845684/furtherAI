@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS kb.doc_labels;
+DROP TABLE IF EXISTS kb.concepts;
+REVOKE USAGE ON SCHEMA kb FROM authz_svc;

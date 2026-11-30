@@ -1,0 +1,20 @@
+# Go
+/bin/
+*.test
+*.out
+coverage.*
+# Node
+node_modules/
+web/dist/
+# env / secrets
+.env
+.env.*
+*.pem
+*.key
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+!.env.example
+# client data (ontologies / manifests built from customer documents)
+deploy/ontology/

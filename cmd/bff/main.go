@@ -1,0 +1,186 @@
+// Command bff is the browser-facing service: OIDC login, cookie session,
+// ADK runner and the SSE chat API. It holds no data credentials.
+package main
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/valkey-io/valkey-go"
+	"google.golang.org/adk/model"
+	"google.golang.org/adk/session"
+	"google.golang.org/adk/telemetry"
+
+	"github.com/ikala/agent-platform/internal/audit"
+	"github.com/ikala/agent-platform/internal/auth"
+	"github.com/ikala/agent-platform/internal/bff"
+	"github.com/ikala/agent-platform/internal/httpx"
+	"github.com/ikala/agent-platform/internal/llm"
+	"github.com/ikala/agent-platform/internal/otelx"
+)
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(log)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	otelShutdown, err := otelx.Setup(ctx, "bff", version())
+	if err != nil {
+		fatal(log, "otel", err)
+	}
+	defer func() { _ = otelShutdown(context.Background()) }()
+	// adk-go records prompt/response text on generate_content spans only when its
+	// own telemetry package is told to. Hand it our provider; hide the OTLP env so
+	// it does not build a second exporter (fail-soft: tracing still works without it).
+	if os.Getenv("OTEL_CAPTURE_CONTENT") == "true" && otelx.Provider() != nil {
+		saved := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+		_ = os.Unsetenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+		if _, err := telemetry.New(ctx, telemetry.WithOtelToCloud(false), telemetry.WithTracerProvider(otelx.Provider()), telemetry.WithGenAICaptureMessageContent(true)); err != nil {
+			log.Warn("adk telemetry content capture not enabled", "err", err)
+		}
+		_ = os.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", saved)
+	}
+
+	// identity
+	providers, err := auth.ProvidersFromEnv()
+	if err != nil {
+		fatal(log, "oidc config", err)
+	}
+	var verifier *auth.MultiVerifier
+	if err := retry(ctx, 120*time.Second, func() (err error) { verifier, err = auth.NewMultiVerifier(ctx, providers); return }); err != nil {
+		fatal(log, "oidc discovery", err)
+	}
+
+	// session store
+	vk, err := valkey.NewClient(valkey.ClientOption{InitAddress: []string{mustEnv("VALKEY_ADDR")}, Password: os.Getenv("VALKEY_PASSWORD")})
+	if err != nil {
+		fatal(log, "valkey", err)
+	}
+	defer vk.Close()
+	sealer, err := bff.NewSealer(mustEnv("SESSION_ENC_KEYS")) // "v1:<base64 32B>[,v2:…]"; last = active
+	if err != nil {
+		fatal(log, "session keys", err)
+	}
+	store := &bff.Store{V: vk, TTL: 12 * time.Hour, Sealer: sealer} // absolute session lifetime (DESIGN §19.1)
+
+	// audit (login events) — bff_svc role, platform PG
+	var db *pgxpool.Pool
+	if u := os.Getenv("DATABASE_URL"); u != "" {
+		if db, err = pgxpool.New(ctx, u); err != nil {
+			fatal(log, "db", err)
+		}
+		defer db.Close()
+	}
+
+	// login provider = first configured provider (login picker for several comes with the web UI)
+	public := strings.TrimRight(envOr("PUBLIC_URL", "http://localhost:8080"), "/")
+	var oidcLogin *bff.OIDC
+	if err := retry(ctx, 60*time.Second, func() (err error) {
+		oidcLogin, err = bff.NewOIDC(ctx, providers[0], os.Getenv("OIDC_CLIENT_SECRET"), public, verifier, store)
+		return
+	}); err != nil {
+		fatal(log, "oidc login provider", err)
+	}
+	oidcLogin.Secure = strings.HasPrefix(public, "https://")
+	if o := os.Getenv("ALLOWED_NEXT_ORIGINS"); o != "" {
+		oidcLogin.AllowedNextOrigins = strings.Split(o, ",")
+	}
+	oidcLogin.DB, oidcLogin.Audit = db, audit.Logger{Service: "bff", Version: version()}
+
+	// model: fake for bring-up, LiteLLM otherwise (DESIGN §17)
+	var m model.LLM = llm.Fake{}
+	if envOr("LLM_PROVIDER", "litellm") == "litellm" {
+		m = llm.NewLiteLLM(llm.Config{BaseURL: mustEnv("LITELLM_URL"), APIKey: os.Getenv("LITELLM_API_KEY"), Model: envOr("LLM_MODEL", "agent-default")})
+	}
+	log.Info("model", "name", m.Name())
+
+	clients := bff.NewClients(mustEnv("GATEWAY_URL"), mustEnv("AUTHZ_URL"), os.Getenv("SERVICE_TOKEN"))
+	var sessions session.Service = session.InMemoryService() // tests / no DB
+	if db != nil {
+		sessions = bff.NewPGSessions(db) // chat schema: RLS-owned, append-only, audited
+	}
+	chat, err := bff.NewChat(m, clients, bff.DefaultAgents, sessions)
+	if err != nil {
+		fatal(log, "agents", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	oidcLogin.Routes(mux)
+	chat.Routes(mux, bff.RequireUser(verifier, oidcLogin))
+	bff.AdminProxy(mux, mustEnv("AUTHZ_URL"), bff.RequireUser(verifier, oidcLogin))
+	if dir := os.Getenv("WEB_DIR"); dir != "" {
+		mux.Handle("/", bff.SPA(dir)) // built React app; API/auth routes above take precedence
+	}
+
+	srv := &http.Server{Addr: envOr("ADDR", ":8080"), Handler: httpx.RequestID(otelx.Middleware("bff", mux)), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		log.Info("listening", "service", "bff", "addr", srv.Addr, "version", version(), "public_url", public)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			fatal(log, "server", err)
+		}
+	}()
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+
+func retry(ctx context.Context, max time.Duration, fn func() error) error {
+	deadline := time.Now().Add(max)
+	for {
+		err := fn()
+		if err == nil || time.Now().After(deadline) || ctx.Err() != nil {
+			return err
+		}
+		slog.Warn("retrying", "err", err)
+		select {
+		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func version() string {
+	if v := os.Getenv("SERVICE_VERSION"); v != "" {
+		return v
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if s.Key == "vcs.revision" && len(s.Value) >= 12 {
+				return s.Value[:12]
+			}
+		}
+	}
+	return "dev"
+}
+
+func fatal(log *slog.Logger, msg string, err error) {
+	log.Error(msg, "err", err)
+	os.Exit(1)
+}
+
+func mustEnv(k string) string {
+	v := os.Getenv(k)
+	if v == "" {
+		slog.Error("missing required env", "key", k)
+		os.Exit(2)
+	}
+	return v
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}

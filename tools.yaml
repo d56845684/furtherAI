@@ -1,0 +1,118 @@
+# Tool registry (DESIGN §10). gateway refuses to start if a tool here has no
+# Go handler, if a schema allows additionalProperties, or if any property name
+# is an identity field (user_id, dept, role, tenant, ... — identity comes from
+# the JWT only).
+- name: search_docs
+  description: 以語意搜尋公司內部文件，回傳最相關的段落與來源文件。只會搜尋目前使用者有權限的文件。
+  action: read
+  resource_type: document
+  risk: low
+  input_schema:
+    type: object
+    additionalProperties: false
+    properties:
+      query:
+        type: string
+        maxLength: 500
+        description: 要搜尋的問題或關鍵字
+      top_k:
+        type: integer
+        minimum: 1
+        maximum: 20
+        default: 8
+      concepts:
+        type: array
+        maxItems: 5
+        items:
+          type: string
+          pattern: "^[a-z][a-z0-9_]{0,63}$"
+        description: 只搜尋標了這些概念（含子概念）的文件；概念 id 先用 search_terms 查。不確定時省略
+    required: [query]
+
+- name: search_terms
+  description: 查詢公司知識庫的主題分類與指標（ontology）。回傳符合關鍵字的概念 id、名稱、同義詞、kind（topic 主題 / entity 實體 / metric 指標，含 params 參數名）與目前使用者看得到的文件數；query 留空或找不到時回傳整份清單（matched=false），請從清單裡挑最接近的。主題 id 給 search_docs 的 concepts，指標 id 給 run_metric。
+  action: read
+  resource_type: concept
+  risk: low
+  input_schema:
+    type: object
+    additionalProperties: false
+    properties:
+      query:
+        type: string
+        maxLength: 100
+        description: 關鍵字（比對 id / 名稱 / 同義詞 / 說明）；留空列出整棵分類樹
+
+- name: refund_order
+  description: 對一筆已付款訂單全額退款。這是高風險操作：呼叫後會回 confirmation_required，必須由使用者在畫面上確認才會執行；不要重複呼叫。
+  action: write
+  resource_type: order
+  risk: high
+  input_schema:
+    type: object
+    additionalProperties: false
+    properties:
+      order_id:
+        type: string
+        pattern: "^[0-9a-fA-F-]{36}$"
+        description: 訂單 ID（UUID），先用 query_orders 查到
+      amount:
+        type: number
+        exclusiveMinimum: 0
+        description: 退款金額，不得超過訂單金額
+      reason:
+        type: string
+        maxLength: 200
+    required: [order_id, amount]
+
+- name: query_orders
+  description: 查詢目前使用者可見的訂單（依客戶、狀態過濾）。回傳不含卡號等敏感欄位。
+  action: read
+  resource_type: order
+  risk: low
+  input_schema:
+    type: object
+    additionalProperties: false
+    properties:
+      customer_id:
+        type: string
+        maxLength: 64
+        description: 客戶代號；省略則不過濾
+      status:
+        type: string
+        enum: [open, paid, refunded, cancelled]
+      limit:
+        type: integer
+        minimum: 1
+        maximum: 50
+        default: 20
+
+- name: run_metric
+  description: 執行一個「已認證的指標」（由管理員事先寫好並審核的彙總 SQL，例如各狀態訂單數與金額）。只能選指標、填參數，不能自己寫 SQL；結果已依使用者權限過濾。指標 id 與需要的參數先用 search_terms 查（kind=metric）。
+  action: read
+  resource_type: metric
+  risk: low
+  input_schema:
+    type: object
+    additionalProperties: false
+    properties:
+      metric:
+        type: string
+        pattern: "^[a-z][a-z0-9_]{0,63}$"
+        description: 指標的概念 id
+      params:
+        type: array
+        maxItems: 10
+        description: 指標宣告的具名參數；全部都要給，值一律字串
+        items:
+          type: object
+          additionalProperties: false
+          properties:
+            name:
+              type: string
+              pattern: "^[a-z][a-z0-9_]{0,63}$"
+            value:
+              type: string
+              maxLength: 200
+          required: [name, value]
+    required: [metric]

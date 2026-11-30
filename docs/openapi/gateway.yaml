@@ -1,0 +1,593 @@
+openapi: 3.1.0
+info:
+  title: Agent Platform — 工具閘道 (gateway)
+  version: 1.0.0
+  summary: 唯一能接觸資料的服務；執行工具、簽發文件 URL
+  description: |
+    gateway 是**安全邊界**：每一次呼叫都自己驗 JWT、自己問 authz、在 RLS 之下執行，並在同一個 transaction 寫稽核（DESIGN §10、§12）。
+
+    固定處理順序：
+    1. 驗 JWT（JWKS、`exp`、`aud`）與呼叫方服務身分
+    2. JSON Schema 驗證工具參數（`additionalProperties: false`；出現身分欄位 → 400）
+    3. `POST authz /v1/authorize`（不快取，含停權檢查）
+    4. `risk: high` → 建立 nonce、回 `confirmation_required`，**不執行**
+    5. 執行：`WithAuditContext` → SQL / 向量查詢（RLS）；S3 走 `/v1/check` + presigned URL
+    6. 稽核（允許與拒絕都寫；寫入類與業務操作同一 transaction，稽核失敗＝操作失敗）
+    7. 結果 > 50 KB 截斷並標註 `truncated`
+    8. Rate limit（Valkey，每 sub × tool × 分鐘）
+
+    **工具呼叫的 body 永遠只有工具參數**；使用者身分來自 JWT，Agent / 對話 / 來源資訊來自服務間 header（`docs/02-api.md` §5）。
+
+servers:
+  - url: http://gateway.agent-platform.svc:8080
+    description: EKS 內部（NetworkPolicy 只允許 bff）
+
+tags:
+  - name: tools
+  - name: documents
+
+security:
+  - userToken: []
+    serviceToken: []
+
+paths:
+  /v1/tools:
+    get:
+      tags: [tools]
+      operationId: listToolDefinitions
+      summary: 已註冊的工具定義
+      description: |
+        回傳 `tools.yaml` 載入後的定義（啟動時驗證：`input_schema` 不得含身分欄位）。
+        bff 用它建立 ADK 的工具宣告；回傳**全部**定義，不依使用者過濾（過濾由 `authz /v1/tools/allowed` 負責）。
+        只需服務身分，不需要使用者 token。
+      security:
+        - serviceToken: []
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+      responses:
+        '200':
+          description: 工具定義
+          headers:
+            ETag:
+              description: '`tools.yaml` 內容的 SHA-256；bff 可用 `If-None-Match` 省流量'
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tools, registry_version]
+                properties:
+                  registry_version:
+                    type: string
+                    description: 部署的 git sha，寫入 `audit.events`（`tools.registry.deploy`）
+                    example: 9f3c2ab
+                  tools:
+                    type: array
+                    items: { $ref: '#/components/schemas/ToolDefinition' }
+        '304': { description: 未變更 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/tools/{name}:
+    post:
+      tags: [tools]
+      operationId: invokeTool
+      summary: 執行工具
+      description: |
+        - 讀取類工具：執行後回 `status=ok`，`resource_ids` 為實際回傳的資料識別（寫入 `audit.events.resource_ids`）。
+        - `risk: low` 的寫入類：直接執行，與業務寫入同 transaction 寫稽核。
+        - `risk: high` 的寫入類：**不執行**，回 `status=confirmation_required` 與 `nonce`（Valkey `SET confirm:{nonce} {sub}:{sha256(args)} NX EX 300`）。
+          使用者在前端確認後由 bff 呼叫 `/v1/tools/{name}/confirm`。
+
+        任何 4xx / 5xx 都會寫一筆 `audit.events`（`outcome=denied|failed`）。
+      parameters:
+        - $ref: '#/components/parameters/ToolName'
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/XChannel'
+        - $ref: '#/components/parameters/XAgentID'
+        - $ref: '#/components/parameters/XChatID'
+        - $ref: '#/components/parameters/XClientIP'
+        - $ref: '#/components/parameters/XClientUserAgent'
+      requestBody:
+        required: true
+        description: |
+          工具參數，必須符合該工具 `input_schema`。**禁止**出現 `user_id`、`subject_id`、`tenant`、`tenant_id`、`dept`、`dept_ids`、`role`、`roles`
+          → `400 validation.identity_field_forbidden`。
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ToolArgs' }
+            examples:
+              search_docs:
+                summary: 讀取類
+                value: { query: 第三季營收摘要 }
+              refund_order:
+                summary: 高風險寫入類
+                value: { order_id: o_1, amount: 1200 }
+      responses:
+        '200':
+          description: 已執行，或需要確認
+          headers:
+            RateLimit-Limit: { $ref: '#/components/headers/RateLimit-Limit' }
+            RateLimit-Remaining: { $ref: '#/components/headers/RateLimit-Remaining' }
+            RateLimit-Reset: { $ref: '#/components/headers/RateLimit-Reset' }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ToolResultOK'
+                  - $ref: '#/components/schemas/ToolConfirmationRequired'
+                discriminator:
+                  propertyName: status
+                  mapping:
+                    ok: '#/components/schemas/ToolResultOK'
+                    confirmation_required: '#/components/schemas/ToolConfirmationRequired'
+              examples:
+                ok:
+                  value:
+                    status: ok
+                    tool: search_docs
+                    result:
+                      chunks:
+                        - { doc_id: 7c9e6679-7425-40de-944b-e07fc1f90ae7, seq: 3, content: 第三季營收 …, distance: 0.12 }
+                    resource_ids: [7c9e6679-7425-40de-944b-e07fc1f90ae7]
+                    truncated: false
+                    request_id: 0193b2c4-7a1e-7c3d-9f1a-2b3c4d5e6f70
+                    duration_ms: 182
+                confirmation_required:
+                  value:
+                    status: confirmation_required
+                    tool: refund_order
+                    nonce: n_01JD7Y0M8K3Q9W2E5R7T1Y4U6I
+                    args: { order_id: o_1, amount: 1200 }
+                    summary: 對訂單 o_1 退款 NT$1,200
+                    expires_at: '2026-11-25T03:09:05.000000Z'
+                    request_id: 0193b2c4-7a1e-7c3d-9f1a-2b3c4d5e6f70
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: 工具未註冊（`authz.tool_unknown`）
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /v1/tools/{name}/confirm:
+    post:
+      tags: [tools]
+      operationId: confirmTool
+      summary: 以 nonce 執行或拒絕高風險工具
+      description: |
+        1. `GETDEL confirm:{nonce}`（一次性）；不存在／過期／已用 → `409 confirmation.nonce_invalid`
+        2. 比對 Valkey 中的 `sub` 與 token `sub`（不符 → `403 confirmation.actor_mismatch`）、`sha256(args)`（不符 → `409 confirmation.args_mismatch`）
+        3. `decision=reject` → 寫 `tool.confirm.rejected`，回 `status=rejected`
+        4. `decision=approve` → **重新** `POST authz /v1/authorize`（等待期間可能被撤權）
+        5. 更新 `gw.approvals`（`status: pending → confirmed`，`approval_id` = 該列 `id`），放入稽核上下文 `app.approval_id`，與業務寫入同 transaction 執行；成功後 `status → executed`，失敗 → `failed`
+
+        伺服器以 Valkey 中的參數雜湊為準；body 的 `args` 只用於比對，不採信。
+      parameters:
+        - $ref: '#/components/parameters/ToolName'
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/XChannel'
+        - $ref: '#/components/parameters/XAgentID'
+        - $ref: '#/components/parameters/XChatID'
+        - $ref: '#/components/parameters/XClientIP'
+        - $ref: '#/components/parameters/XClientUserAgent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ToolConfirmRequest' }
+      responses:
+        '200':
+          description: 已執行或已拒絕
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ToolResultOK'
+                  - $ref: '#/components/schemas/ToolRejected'
+                discriminator:
+                  propertyName: status
+                  mapping:
+                    ok: '#/components/schemas/ToolResultOK'
+                    rejected: '#/components/schemas/ToolRejected'
+              examples:
+                approved:
+                  value:
+                    status: ok
+                    tool: refund_order
+                    result: { refund_id: r_88, order_id: o_1, amount: 1200, state: refunded }
+                    resource_ids: [o_1]
+                    truncated: false
+                    approval_id: 0193b2c9-1111-7aaa-9bbb-2b3c4d5e6f70
+                    request_id: 0193b2c9-0000-7aaa-9bbb-2b3c4d5e6f70
+                    duration_ms: 240
+                rejected:
+                  value:
+                    status: rejected
+                    tool: refund_order
+                    reason_code: confirmation.rejected_by_user
+                    request_id: 0193b2c9-0000-7aaa-9bbb-2b3c4d5e6f70
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`confirmation.actor_mismatch` / `authz.no_permission`（重新授權失敗）/ `auth.subject_disabled`'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: '`confirmation.nonce_invalid` / `confirmation.args_mismatch`。已寫入 `audit.events`（`category=security`）'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              example:
+                type: https://agent.example.com/problems/confirmation.nonce_invalid
+                title: Confirmation expired or already used
+                status: 409
+                instance: /v1/tools/refund_order/confirm
+                reason_code: confirmation.nonce_invalid
+                request_id: 0193b2c9-0000-7aaa-9bbb-2b3c4d5e6f70
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /v1/documents/{doc_id}/url:
+    get:
+      tags: [documents]
+      operationId: getDocumentURL
+      summary: 取得原文短效下載 URL
+      description: |
+        `POST authz /v1/check {resource_type: document, resource_ids: [doc_id]}` 通過後，對 S3 簽發 **60 秒** presigned GET。
+        每次簽發寫入 `audit.events`（`category=access`, `action=document.download_url`, `resource_ids=[doc_id]`）。
+        拒絕時回 `404 not_found`（不區分「不存在」與「無權限」，避免列舉）。
+      parameters:
+        - $ref: '#/components/parameters/DocID'
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/XChannel'
+        - $ref: '#/components/parameters/XChatID'
+        - $ref: '#/components/parameters/XClientIP'
+        - $ref: '#/components/parameters/XClientUserAgent'
+      responses:
+        '200':
+          description: 短效 URL
+          headers:
+            Cache-Control:
+              schema: { type: string, const: 'no-store' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocumentURL' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503':
+          description: '`upstream.storage_unavailable` / `authz.unavailable`'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+components:
+  securitySchemes:
+    userToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 使用者 access token；gateway 自行驗證，不採信 bff
+    serviceToken:
+      type: apiKey
+      in: header
+      name: X-Service-Token
+      description: 呼叫方服務身分（P0）；mTLS 導入後移除
+
+  headers:
+    RateLimit-Limit:
+      schema: { type: integer }
+      example: 60
+    RateLimit-Remaining:
+      schema: { type: integer }
+      example: 57
+    RateLimit-Reset:
+      description: 距離重置的秒數
+      schema: { type: integer }
+      example: 23
+
+  parameters:
+    ToolName:
+      name: name
+      in: path
+      required: true
+      description: '`tools.yaml` 的工具名稱'
+      schema: { type: string, pattern: '^[a-z][a-z0-9_]{0,63}$' }
+      example: search_docs
+    DocID:
+      name: doc_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+      example: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+    XRequestID:
+      name: X-Request-ID
+      in: header
+      required: true
+      description: UUIDv7，由 bff 產生；缺少 → `400 request.id_required`
+      schema: { type: string, format: uuid }
+    XChannel:
+      name: X-Channel
+      in: header
+      required: true
+      description: 稽核上下文 `app.channel`
+      schema: { type: string, enum: [web, api, agent, admin] }
+      example: agent
+    XAgentID:
+      name: X-Agent-ID
+      in: header
+      required: false
+      description: '`X-Channel: agent` 時必填'
+      schema: { type: string }
+      example: doc_assistant
+    XChatID:
+      name: X-Chat-ID
+      in: header
+      required: false
+      description: '`X-Channel: agent` 時必填'
+      schema: { type: string }
+      example: c_789
+    XClientIP:
+      name: X-Client-IP
+      in: header
+      required: true
+      description: 使用者端 IP（bff 取 ALB `X-Forwarded-For` 最後一跳）
+      schema: { type: string }
+      example: 203.0.113.9
+    XClientUserAgent:
+      name: X-Client-User-Agent
+      in: header
+      required: false
+      schema: { type: string, maxLength: 512 }
+
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 問題細節，加上平台擴充欄位。`reason_code` 清單見 `docs/02-api.md` §8。
+      required: [type, title, status, reason_code, request_id]
+      properties:
+        type: { type: string, format: uri, example: 'https://agent.example.com/problems/validation.identity_field_forbidden' }
+        title: { type: string, example: Identity fields are not allowed in tool arguments }
+        status: { type: integer, example: 400 }
+        detail: { type: string }
+        instance: { type: string, example: /v1/tools/search_docs }
+        reason_code: { type: string, example: validation.identity_field_forbidden }
+        request_id: { type: string, format: uuid }
+        trace_id: { type: string }
+        errors:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: { type: string, example: user_id }
+              message: { type: string, example: forbidden field }
+      example:
+        type: https://agent.example.com/problems/validation.identity_field_forbidden
+        title: Identity fields are not allowed in tool arguments
+        status: 400
+        instance: /v1/tools/search_docs
+        reason_code: validation.identity_field_forbidden
+        request_id: 0193b2c4-7a1e-7c3d-9f1a-2b3c4d5e6f70
+        errors: [{ field: user_id, message: forbidden field }]
+
+    ToolDefinition:
+      type: object
+      description: 一筆 `tools.yaml` 定義
+      required: [name, description, action, resource_type, risk, input_schema]
+      properties:
+        name: { type: string, example: refund_order }
+        description: { type: string, description: 會原樣給 LLM 看, example: 對訂單退款 }
+        action: { type: string, enum: [read, write] }
+        resource_type: { type: string, example: order }
+        risk:
+          type: string
+          enum: [low, high]
+          description: '`high` → 必須走確認流程'
+        input_schema:
+          type: object
+          description: 'JSON Schema（draft 2020-12），`additionalProperties: false`，不含身分欄位'
+        output_schema:
+          type: object
+          description: 可選；結果的 JSON Schema，供前端渲染
+        timeout_ms: { type: integer, default: 10000 }
+      example:
+        name: refund_order
+        description: 對訂單退款
+        action: write
+        resource_type: order
+        risk: high
+        input_schema:
+          type: object
+          additionalProperties: false
+          properties:
+            order_id: { type: string }
+            amount: { type: number, minimum: 0 }
+          required: [order_id, amount]
+        timeout_ms: 10000
+
+    ToolArgs:
+      type: object
+      description: 工具參數本身（依工具的 `input_schema` 驗證）；禁止身分欄位
+      additionalProperties: true
+      example: { query: 第三季營收摘要 }
+
+    ToolResultOK:
+      type: object
+      required: [status, tool, result, resource_ids, truncated, request_id]
+      properties:
+        status: { type: string, const: ok }
+        tool: { type: string, example: search_docs }
+        result:
+          description: 工具回傳內容（依工具而異）；bff 原樣作為 function_response 給 LLM
+          type: [object, array, string, number, boolean, 'null']
+        resource_ids:
+          type: array
+          description: 本次實際回傳／異動的資源識別（也寫入 `audit.events.resource_ids`）
+          items: { type: string }
+        truncated:
+          type: boolean
+          description: '`result` 超過 50 KB 被截斷；`result` 末端另附 `{"_truncated": {"original_bytes": N}}`'
+        approval_id:
+          type: string
+          format: uuid
+          description: 只有經確認流程執行時才有
+        request_id: { type: string, format: uuid }
+        duration_ms: { type: integer }
+      example:
+        status: ok
+        tool: search_docs
+        result: { chunks: [{ doc_id: 7c9e6679-7425-40de-944b-e07fc1f90ae7, seq: 3, content: 第三季營收 …, distance: 0.12 }] }
+        resource_ids: [7c9e6679-7425-40de-944b-e07fc1f90ae7]
+        truncated: false
+        request_id: 0193b2c4-7a1e-7c3d-9f1a-2b3c4d5e6f70
+        duration_ms: 182
+
+    ToolConfirmationRequired:
+      type: object
+      required: [status, tool, nonce, args, summary, expires_at, request_id]
+      properties:
+        status: { type: string, const: confirmation_required }
+        tool: { type: string, example: refund_order }
+        nonce:
+          type: string
+          description: 一次性、綁定 `sub` + `sha256(args)`、5 分鐘到期；由 bff 以 SSE `confirmation.required` 轉給前端
+          example: n_01JD7Y0M8K3Q9W2E5R7T1Y4U6I
+        args:
+          type: object
+          description: 即將執行的參數（使用者本人會看到，用於確認卡片）
+          example: { order_id: o_1, amount: 1200 }
+        summary:
+          type: string
+          description: 人類可讀的操作摘要（由工具定義的範本產生，不是 LLM 產生）
+          example: 對訂單 o_1 退款 NT$1,200
+        expires_at: { type: string, format: date-time, example: '2026-11-25T03:09:05.000000Z' }
+        request_id: { type: string, format: uuid }
+      example:
+        status: confirmation_required
+        tool: refund_order
+        nonce: n_01JD7Y0M8K3Q9W2E5R7T1Y4U6I
+        args: { order_id: o_1, amount: 1200 }
+        summary: 對訂單 o_1 退款 NT$1,200
+        expires_at: '2026-11-25T03:09:05.000000Z'
+        request_id: 0193b2c4-7a1e-7c3d-9f1a-2b3c4d5e6f70
+
+    ToolConfirmRequest:
+      type: object
+      additionalProperties: false
+      required: [nonce, decision, args]
+      properties:
+        nonce: { type: string, example: n_01JD7Y0M8K3Q9W2E5R7T1Y4U6I }
+        decision: { type: string, enum: [approve, reject] }
+        args:
+          type: object
+          description: 前端回送的參數，只用於與 Valkey 中的雜湊比對
+          example: { order_id: o_1, amount: 1200 }
+        justification:
+          type: string
+          maxLength: 500
+          description: 使用者填寫的理由，寫入 `audit.events.justification`
+          example: 客戶來電申訴商品瑕疵，主管口頭同意
+      example:
+        nonce: n_01JD7Y0M8K3Q9W2E5R7T1Y4U6I
+        decision: approve
+        args: { order_id: o_1, amount: 1200 }
+        justification: 客戶來電申訴商品瑕疵，主管口頭同意
+
+    ToolRejected:
+      type: object
+      required: [status, tool, reason_code, request_id]
+      properties:
+        status: { type: string, const: rejected }
+        tool: { type: string, example: refund_order }
+        reason_code: { type: string, const: confirmation.rejected_by_user }
+        request_id: { type: string, format: uuid }
+      example:
+        status: rejected
+        tool: refund_order
+        reason_code: confirmation.rejected_by_user
+        request_id: 0193b2c9-0000-7aaa-9bbb-2b3c4d5e6f70
+
+    DocumentURL:
+      type: object
+      required: [doc_id, url, expires_at]
+      properties:
+        doc_id: { type: string, format: uuid }
+        url:
+          type: string
+          format: uri
+          description: S3 presigned GET，60 秒；不得被快取或記錄到 log
+          example: https://docs-bucket.s3.ap-northeast-1.amazonaws.com/t1/dept/sales/2026/q3-report.pdf?X-Amz-Algorithm=…
+        expires_at: { type: string, format: date-time, example: '2026-11-25T03:05:05.000000Z' }
+        filename: { type: string, example: q3-report.pdf }
+        content_type: { type: string, example: application/pdf }
+        size_bytes: { type: integer, example: 1048576 }
+      example:
+        doc_id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+        url: https://docs-bucket.s3.ap-northeast-1.amazonaws.com/t1/dept/sales/2026/q3-report.pdf?X-Amz-Algorithm=…
+        expires_at: '2026-11-25T03:05:05.000000Z'
+        filename: q3-report.pdf
+        content_type: application/pdf
+        size_bytes: 1048576
+
+  responses:
+    BadRequest:
+      description: '`validation.invalid_params` / `validation.unknown_field` / `validation.identity_field_forbidden` / `request.id_required`'
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: '`auth.unauthenticated` / `auth.token_invalid` / `auth.token_expired` / `auth.token_audience`'
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: '`authz.no_permission` / `authz.agent_not_allowed` / `auth.subject_disabled` / `auth.service_identity_required`。已寫入稽核。'
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: https://agent.example.com/problems/authz.no_permission
+            title: Permission denied
+            status: 403
+            instance: /v1/tools/refund_order
+            reason_code: authz.no_permission
+            request_id: 0193b2c4-7a1e-7c3d-9f1a-2b3c4d5e6f70
+    NotFound:
+      description: '`not_found`（不存在或無權知道其存在）'
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    RateLimited:
+      description: '`rate_limited`；已寫入 `audit.events`（`category=security`）'
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          example: 23
+        RateLimit-Limit: { $ref: '#/components/headers/RateLimit-Limit' }
+        RateLimit-Remaining: { $ref: '#/components/headers/RateLimit-Remaining' }
+        RateLimit-Reset: { $ref: '#/components/headers/RateLimit-Reset' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InternalError:
+      description: '`internal` / `audit_write_failed`（操作已回滾）'
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unavailable:
+      description: '`authz.unavailable` / `upstream.db_unavailable` / `upstream.llm_unavailable`（embedding）/ `upstream.cache_unavailable`（nonce）'
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }

@@ -1,0 +1,242 @@
+{
+  "realm": "agent-platform",
+  "enabled": true,
+  "roles": {
+    "realm": [
+      {
+        "name": "sales_rep"
+      },
+      {
+        "name": "hr_viewer"
+      },
+      {
+        "name": "platform_admin"
+      },
+      {
+        "name": "auditor"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "bff",
+      "secret": "bff-local-secret",
+      "publicClient": false,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "redirectUris": [
+        "http://localhost:20080/*",
+        "http://localhost:5173/*"
+      ],
+      "webOrigins": [
+        "http://localhost:5173"
+      ],
+      "protocolMappers": [
+        {
+          "name": "dept",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "dept",
+            "claim.name": "dept",
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "tenant",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "config": {
+            "claim.name": "tenant",
+            "claim.value": "t1",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "roles",
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        }
+      ],
+      "fullScopeAllowed": true
+    }
+  ],
+  "users": [
+    {
+      "username": "alice",
+      "enabled": true,
+      "email": "alice@example.com",
+      "firstName": "Alice",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "alice",
+          "temporary": false
+        }
+      ],
+      "attributes": {
+        "dept": [
+          "sales"
+        ]
+      },
+      "realmRoles": [
+        "sales_rep"
+      ],
+      "lastName": "Local",
+      "emailVerified": true
+    },
+    {
+      "username": "bob",
+      "enabled": true,
+      "email": "bob@example.com",
+      "firstName": "Bob",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "bob",
+          "temporary": false
+        }
+      ],
+      "attributes": {
+        "dept": [
+          "hr"
+        ]
+      },
+      "realmRoles": [
+        "hr_viewer"
+      ],
+      "lastName": "Local",
+      "emailVerified": true
+    },
+    {
+      "username": "admin",
+      "enabled": true,
+      "email": "admin@example.com",
+      "firstName": "Admin",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "admin",
+          "temporary": false
+        }
+      ],
+      "attributes": {
+        "dept": [
+          "it"
+        ]
+      },
+      "realmRoles": [
+        "platform_admin",
+        "auditor"
+      ],
+      "lastName": "Local",
+      "emailVerified": true
+    }
+  ],
+  "identityProviders": [
+    {
+      "alias": "google",
+      "providerId": "google",
+      "enabled": false,
+      "trustEmail": true,
+      "storeToken": false,
+      "firstBrokerLoginFlowAlias": "first broker login",
+      "config": {
+        "clientId": "${env.GOOGLE_CLIENT_ID:}",
+        "clientSecret": "${env.GOOGLE_CLIENT_SECRET:}",
+        "hostedDomain": "",
+        "syncMode": "IMPORT"
+      }
+    },
+    {
+      "alias": "microsoft",
+      "providerId": "microsoft",
+      "enabled": false,
+      "trustEmail": true,
+      "storeToken": false,
+      "firstBrokerLoginFlowAlias": "first broker login",
+      "config": {
+        "clientId": "${env.MICROSOFT_CLIENT_ID:}",
+        "clientSecret": "${env.MICROSOFT_CLIENT_SECRET:}",
+        "tenantId": "${env.MICROSOFT_TENANT_ID:}",
+        "syncMode": "IMPORT"
+      }
+    },
+    {
+      "alias": "okta",
+      "providerId": "oidc",
+      "enabled": false,
+      "trustEmail": true,
+      "firstBrokerLoginFlowAlias": "first broker login",
+      "config": {
+        "clientId": "",
+        "clientSecret": "",
+        "issuer": "https://<org>.okta.com/oauth2/default",
+        "useJwksUrl": "true",
+        "defaultScope": "openid profile email groups",
+        "syncMode": "IMPORT"
+      }
+    },
+    {
+      "alias": "aws-identity-center",
+      "providerId": "saml",
+      "enabled": false,
+      "trustEmail": true,
+      "firstBrokerLoginFlowAlias": "first broker login",
+      "config": {
+        "entityId": "http://localhost:20180/realms/agent-platform",
+        "singleSignOnServiceUrl": "https://portal.sso.<region>.amazonaws.com/saml/assertion/<id>",
+        "nameIDPolicyFormat": "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+        "principalType": "SUBJECT",
+        "syncMode": "IMPORT",
+        "postBindingResponse": "true",
+        "postBindingAuthnRequest": "true"
+      }
+    }
+  ],
+  "identityProviderMappers": [
+    {
+      "name": "microsoft-groups-to-dept",
+      "identityProviderAlias": "microsoft",
+      "identityProviderMapper": "oidc-user-attribute-idp-mapper",
+      "config": {
+        "claim": "groups",
+        "user.attribute": "dept",
+        "syncMode": "FORCE"
+      }
+    },
+    {
+      "name": "okta-groups-to-dept",
+      "identityProviderAlias": "okta",
+      "identityProviderMapper": "oidc-user-attribute-idp-mapper",
+      "config": {
+        "claim": "groups",
+        "user.attribute": "dept",
+        "syncMode": "FORCE"
+      }
+    },
+    {
+      "name": "saml-department-to-dept",
+      "identityProviderAlias": "aws-identity-center",
+      "identityProviderMapper": "saml-user-attribute-idp-mapper",
+      "config": {
+        "attribute.name": "department",
+        "user.attribute": "dept",
+        "syncMode": "FORCE"
+      }
+    }
+  ]
+}
