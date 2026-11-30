@@ -92,7 +92,7 @@ export default function Admin() {
       {tab === 'roles' && <Roles {...ctx} />}
       {tab === 'subjects' && <Subjects {...ctx} />}
       {tab === 'documents' && <Documents {...ctx} />}
-      {tab === 'concepts' && <Concepts guard={guard} />}
+      {tab === 'concepts' && <Concepts guard={guard} opts={opts} />}
       {tab === 'audit' && <Audit guard={guard} />}
     </Stack>
   )
@@ -487,7 +487,13 @@ function Documents({ guard, opts }: Ctx) {
 // Ontology: one concept tree per tenant. Machines suggest, admins certify;
 // only certified nodes reach users and agents. Re-parenting is not supported
 // (delete + recreate), matching the API.
-function Concepts({ guard }: { guard: Guard }) {
+function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
+  // actor ids are user:<sub> / service:<name>; show the person's name when we know it
+  const actorName = (a: string | null | undefined) => {
+    if (!a) return ''
+    const id = a.replace(/^user:/, '')
+    return opts.subjects.find((s) => s.id === id)?.display_name || (a.startsWith('user:') ? short(id, 10) : a)
+  }
   const [items, setItems] = useState<Concept[]>([])
   const [sel, setSel] = useState<Concept | null>(null)
   const load = () =>
@@ -703,7 +709,7 @@ function Concepts({ guard }: { guard: Guard }) {
             <Table withRowBorders={false} verticalSpacing={2} fz="sm">
               <Table.Tbody>
                 <Table.Tr>
-                  <Table.Th w={70} c="dimmed" fw={500}>
+                  <Table.Th w={88} c="dimmed" fw={500} style={{ whiteSpace: 'nowrap' }}>
                     類型
                   </Table.Th>
                   <Table.Td>{sel.kind}</Table.Td>
@@ -726,7 +732,7 @@ function Concepts({ guard }: { guard: Guard }) {
                   </Table.Th>
                   <Table.Td>
                     {sel.status === 'certified'
-                      ? `已認證 · ${sel.certified_by ?? ''} ${sel.certified_at ? when(sel.certified_at) : ''}`
+                      ? `已認證 · ${actorName(sel.certified_by)} · ${sel.certified_at ? when(sel.certified_at) : ''}`
                       : '建議中（使用者與 Agent 看不到）'}
                   </Table.Td>
                 </Table.Tr>
