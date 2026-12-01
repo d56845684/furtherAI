@@ -12,7 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
@@ -84,6 +87,7 @@ type mintClaims struct {
 	Username   string   `json:"preferred_username,omitempty"`
 	AuthMethod string   `json:"auth_method"`
 	AZP        string   `json:"azp"`
+	Scope      string   `json:"scope,omitempty"`
 }
 
 func (i *Issuer) Mint(c auth.Claims, authMethod string) (string, time.Time, error) {
@@ -100,6 +104,7 @@ func (i *Issuer) Mint(c auth.Claims, authMethod string) (string, time.Time, erro
 		Username:   c.Username,
 		AuthMethod: authMethod,
 		AZP:        "bff",
+		Scope:      strings.Join(c.Scopes, " "),
 	}
 	tok, err := jwt.Signed(sig).Claims(cl).Serialize()
 	return tok, exp, err
@@ -146,10 +151,11 @@ func (k *APIKeys) Authenticate(ctx context.Context, raw string, r *http.Request)
 	var stored []byte
 	var expires, revoked *time.Time
 	var username *string
+	var scopes, ipAllow []string
 	err = k.DB.QueryRow(ctx, `
-		SELECT k.tenant_id, k.subject_id, k.secret_sha256, k.expires_at, k.revoked_at, s.display_name
+		SELECT k.tenant_id, k.subject_id, k.secret_sha256, k.expires_at, k.revoked_at, s.display_name, k.scopes, k.ip_allow
 		  FROM authz.api_keys k JOIN authz.subjects s ON s.id = k.subject_id
-		 WHERE k.key_id = $1`, keyID).Scan(&tenant, &sub, &stored, &expires, &revoked, &username)
+		 WHERE k.key_id = $1`, keyID).Scan(&tenant, &sub, &stored, &expires, &revoked, &username, &scopes, &ipAllow)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return auth.Claims{}, "", ErrAPIKeyRejected
@@ -158,7 +164,10 @@ func (k *APIKeys) Authenticate(ctx context.Context, raw string, r *http.Request)
 	case subtle.ConstantTimeCompare(stored, hash) != 1, revoked != nil, expires != nil && expires.Before(time.Now()):
 		return auth.Claims{}, "", ErrAPIKeyRejected
 	}
-	c := auth.Claims{Subject: sub, Tenant: tenant, Provider: "apikey"}
+	if len(ipAllow) > 0 && !ipAllowed(r, ipAllow) {
+		return auth.Claims{}, "", ErrAPIKeyRejected
+	}
+	c := auth.Claims{Subject: sub, Tenant: tenant, Provider: "apikey", Scopes: scopes}
 	if username != nil {
 		c.Username = *username
 	}
@@ -178,4 +187,24 @@ func (k *APIKeys) Authenticate(ctx context.Context, raw string, r *http.Request)
 		return err
 	})
 	return c, tok, nil
+}
+
+// ipAllowed matches the direct peer address (bff is the edge; put a trusted
+// proxy's X-Forwarded-For handling here if one is ever in front).
+func ipAllowed(r *http.Request, cidrs []string) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	for _, c := range cidrs {
+		if p, err := netip.ParsePrefix(c); err == nil && p.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }

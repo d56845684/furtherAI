@@ -44,6 +44,7 @@ type Session struct {
 	// (JWT access tokens, e.g. Keycloak/Entra) or "id" (opaque access tokens, e.g. Google).
 	PlatformToken string    `json:"platform_token"`
 	CreatedAt     time.Time `json:"created_at"`
+	LastSeen      time.Time `json:"last_seen"` // idle timeout (IdleTTL); refreshed at most once a minute
 }
 
 func (s *Session) Token() string {
@@ -119,8 +120,9 @@ type loginState struct {
 
 // OIDC runs Authorization Code + PKCE for one login provider.
 type OIDC struct {
-	APIKeys    *APIKeys // optional: Bearer ak_… → minted JWT (apikey.go)
-	EndSession string   // OIDC end_session_endpoint; empty when the provider has none
+	APIKeys    *APIKeys      // optional: Bearer ak_… → minted JWT (apikey.go)
+	IdleTTL    time.Duration // 0 = only the absolute Store.TTL applies
+	EndSession string        // OIDC end_session_endpoint; empty when the provider has none
 	Name       string
 	OAuth      oauth2.Config
 	Verifier   auth.TokenVerifier
@@ -188,7 +190,7 @@ func (o *OIDC) callback(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteProblem(w, r, http.StatusUnauthorized, "auth.invalid_credentials", "code exchange failed")
 		return
 	}
-	s := &Session{ID: httpx.NewUUID(), Provider: o.Name, CreatedAt: time.Now()}
+	s := &Session{ID: httpx.NewUUID(), Provider: o.Name, CreatedAt: time.Now(), LastSeen: time.Now()}
 	claims, err := o.adopt(r.Context(), s, tok)
 	if err != nil {
 		o.auditLogin(r, "", "login.failure", audit.OutcomeFailed, auth.CodeTokenInvalid)
@@ -322,6 +324,16 @@ func RequireUser(v auth.TokenVerifier, o *OIDC) func(http.Handler) http.Handler 
 				http.SetCookie(w, o.cookie("", -1))
 				httpx.WriteProblem(w, r, http.StatusUnauthorized, "auth.session_expired", "session expired")
 				return
+			}
+			if o.IdleTTL > 0 && !s.LastSeen.IsZero() && time.Since(s.LastSeen) > o.IdleTTL {
+				_ = o.Store.Delete(r.Context(), s.ID)
+				http.SetCookie(w, o.cookie("", -1))
+				httpx.WriteProblem(w, r, http.StatusUnauthorized, "auth.session_idle", "session idle too long, please sign in again")
+				return
+			}
+			if time.Since(s.LastSeen) > time.Minute {
+				s.LastSeen = time.Now()
+				_ = o.Store.Save(r.Context(), s) // best effort; absolute TTL still bounds the session
 			}
 			if err := o.refresh(r.Context(), s); err != nil {
 				_ = o.Store.Delete(r.Context(), s.ID)

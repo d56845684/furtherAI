@@ -42,6 +42,20 @@ Keycloak realm `agent-platform`，密碼都和帳號相同；角色與部門存�
 
 `company` 部門是 onboarding 知識庫用的全員部門（`scripts/seed-kb.sh` 加的）。
 
+### SCIM 佈建（讓 IdP 當使用者與部門的真實來源）
+
+authz 提供 SCIM 2.0（`/scim/v2/Users`、`/Groups`、`ServiceProviderConfig`），Entra／Okta／Keycloak SCIM client 直接推：使用者 → `authz.subjects`（`externalId` 必須等於之後登入 token 的 `sub`；DELETE 或 `active=false` 都只是停權，不刪）、群組 → 部門（displayName 小寫化成 dept id，成員異動直接改 `dept_ids`）。本機 token `local-scim-token`，`SCIM_MANAGES_DEPTS=true` 時管理後台不能再改部門。
+
+```sh
+S="Authorization: Bearer local-scim-token"; J='Content-Type: application/scim+json'
+curl -s -H "$S" -H "$J" -d '{"externalId":"<keycloak-sub>","userName":"carol@example.com","displayName":"Carol","active":true}' localhost:20082/scim/v2/Users
+curl -s -H "$S" -H "$J" -d '{"displayName":"sales","members":[{"value":"<keycloak-sub>"}]}' localhost:20082/scim/v2/Groups
+curl -s -H "$S" "localhost:20082/scim/v2/Users?filter=userName%20eq%20%22carol@example.com%22"
+curl -s -H "$S" -H "$J" -X PATCH -d '{"Operations":[{"op":"replace","path":"active","value":false}]}' localhost:20082/scim/v2/Users/<keycloak-sub>
+```
+
+Session 有兩個期限：絕對 12 小時（`bff.Store.TTL`）與閒置 `SESSION_IDLE_TTL`（預設 2h）；閒置到期回 `auth.session_idle`。
+
 ## 2. 第一次對話
 
 側欄「新對話」選 **營運助理**，問「幫我查已付款的訂單，總共幾筆？」；要求退款會出現確認卡片，LLM 自己完成不了退款。對話可在側欄改名／刪除（軟刪除，稽核保留）；訊息本體 append-only。
@@ -120,7 +134,7 @@ curl -H "Authorization: Bearer $ADMIN" "localhost:20080/v1/audit/events?from=$(d
 
 ## 7. 機器調用：API 金鑰、MCP、Skill
 
-側欄「API 與整合」建立個人 API 金鑰（`ak_<key_id>_<secret>`，只顯示一次，最多 10 把、可設到期日）。金鑰等同本人：bff 驗證後**自己簽一張 5 分鐘的 JWT**（sub = 擁有者）交給下游，authz／gateway 仍只認 JWT、角色仍從 DB 讀；每次使用寫一筆 `apikey.use` 稽核事件，頁面上的「30 天呼叫」與「最近使用」就是從這裡算的。管理員在後台「API 金鑰」tab 看全租戶的金鑰並可撤銷（要理由）。
+側欄「API 與整合」建立個人 API 金鑰（`ak_<key_id>_<secret>`，只顯示一次，最多 10 把、可設到期日、可**限定工具 scope** 與**來源 IP CIDR**；scope 只會比擁有者的權限窄，authz 以 token 的 `scope` claim 再擋一次，`/v1/tools/allowed` 與 MCP 的工具清單也只列 scope 內的）。金鑰等同本人：bff 驗證後**自己簽一張 5 分鐘的 JWT**（sub = 擁有者）交給下游，authz／gateway 仍只認 JWT、角色仍從 DB 讀；每次使用寫一筆 `apikey.use` 稽核事件，頁面上的「30 天呼叫」與「最近使用」就是從這裡算的。管理員在後台「API 金鑰」tab 看全租戶的金鑰並可撤銷（要理由）。
 
 三種調用方式（頁面會把金鑰帶進範例）：
 

@@ -15,6 +15,15 @@ export default function Keys() {
   const [keys, setKeys] = useState<APIKey[]>([])
   const [error, setError] = useState<string | null>(null)
   const [fresh, setFresh] = useState<{ name: string; key: string } | null>(null)
+  const [tools, setTools] = useState<string[]>([])
+  useEffect(
+    () =>
+      void api
+        .agents()
+        .then((r) => setTools([...new Set(r.agents.flatMap((a) => a.tools))].sort()))
+        .catch(() => {}),
+    [],
+  )
   const load = () =>
     api
       .myKeys()
@@ -30,11 +39,23 @@ export default function Keys() {
       fields: [
         { name: 'name', label: '名稱', required: true, placeholder: 'Claude Code on my laptop', hint: '用途或裝置，方便之後辨認與撤銷' },
         { name: 'days', label: '有效天數', defaultValue: '90', pattern: /^\d{1,3}$/, hint: '0 = 不過期；最多 365' },
+        {
+          name: 'scopes',
+          label: '限定工具（scope）',
+          options: tools.map((t) => ({ value: t })),
+          hint: '不勾 = 等同你的全部權限；勾了就只能用這些工具（只會比你的權限窄）',
+        },
+        { name: 'ip', label: '來源 IP 允許清單', placeholder: '203.0.113.0/24, 198.51.100.7', hint: 'CIDR 或 IP，逗號分隔；留空不限' },
       ],
     })
     if (!v) return
     try {
-      const r = await api.createKey(v.name, Number(v.days))
+      const csv = (s: string) =>
+        s
+          .split(/[,\s]+/)
+          .map((x) => x.trim())
+          .filter(Boolean)
+      const r = await api.createKey(v.name, Number(v.days), csv(v.scopes), csv(v.ip))
       setFresh({ name: r.name, key: r.key })
       await load()
     } catch (e) {
@@ -96,6 +117,7 @@ export AGENT_PLATFORM_URL=${origin} AGENT_PLATFORM_KEY=${KEY}`
             <Table.Tr>
               <Table.Th>名稱</Table.Th>
               <Table.Th>key_id</Table.Th>
+              <Table.Th>限制</Table.Th>
               <Table.Th w={80} style={{ whiteSpace: 'nowrap' }}>
                 狀態
               </Table.Th>
@@ -112,6 +134,25 @@ export AGENT_PLATFORM_URL=${origin} AGENT_PLATFORM_KEY=${KEY}`
                 <Table.Td>{k.name}</Table.Td>
                 <Table.Td ff="monospace" fz="xs">
                   ak_{k.key_id}_…
+                </Table.Td>
+                <Table.Td>
+                  <Group gap={4}>
+                    {k.scopes.length === 0 && k.ip_allow.length === 0 && (
+                      <Text size="xs" c="dimmed">
+                        無
+                      </Text>
+                    )}
+                    {k.scopes.map((s) => (
+                      <Badge key={s} color="blue" size="xs">
+                        {s}
+                      </Badge>
+                    ))}
+                    {k.ip_allow.map((s) => (
+                      <Badge key={s} color="gray" size="xs">
+                        {s}
+                      </Badge>
+                    ))}
+                  </Group>
                 </Table.Td>
                 <Table.Td>{status(k)}</Table.Td>
                 <Table.Td>{when(k.created_at)}</Table.Td>

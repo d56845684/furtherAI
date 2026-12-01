@@ -110,6 +110,10 @@ services:
       <<: *go-env
       DATABASE_URL: postgres://authz_svc:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
       AUDIT_DATABASE_URL: postgres://auditor:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # /v1/audit/* read pool
+      SCIM_TOKEN: ${SCIM_TOKEN:-local-scim-token}      # IdP provisioning bearer (/scim/v2); empty disables SCIM
+      SCIM_TENANT: t1
+      SCIM_BASE_URL: http://localhost:${PORT_AUTHZ:-20082}/scim/v2
+      SCIM_MANAGES_DEPTS: ${SCIM_MANAGES_DEPTS:-false}  # true: admin UI cannot edit dept_ids (IdP is the source of truth)
       OIDC_PROVIDERS: >-
         [{"name":"keycloak","type":"keycloak","issuer":"http://localhost:${PORT_KEYCLOAK:-20180}/realms/agent-platform","discovery_url":"http://keycloak:8080/realms/agent-platform","client_id":"bff"},
          {"name":"bff","type":"generic","issuer":"http://localhost:${PORT_BFF:-20080}","discovery_url":"http://bff:8080","claims":{"tenant":"tenant","depts":"dept","username":"preferred_username"}}]
@@ -147,6 +151,7 @@ services:
       OIDC_CLIENT_SECRET: bff-local-secret
       PUBLIC_URL: http://localhost:${PORT_BFF:-20080}
       BFF_SIGNING_KEY_PEM: ${BFF_SIGNING_KEY_PEM:-}   # RSA PEM for API-key tokens; empty = ephemeral dev key
+      SESSION_IDLE_TTL: ${SESSION_IDLE_TTL:-2h}      # idle timeout on top of the 12h absolute session lifetime
       LLM_PROVIDER: ${LLM_PROVIDER:-litellm}          # fake | litellm
       WEB_DIR: /web                                    # built React app (Dockerfile web stage)
       ALLOWED_NEXT_ORIGINS: http://localhost:5173       # Vite dev server may receive post-login redirects

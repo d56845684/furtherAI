@@ -457,6 +457,9 @@ func (s *Service) patchSubject(w http.ResponseWriter, r *http.Request, sub Subje
 	if req.DeptIDs != nil && !allMatch(*req.DeptIDs, idRe, 50) {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "dept_ids: at most 50 ids of [a-zA-Z0-9_:@.-]")
 	}
+	if req.DeptIDs != nil && s.DeptsManagedByIdP {
+		return bad(http.StatusConflict, "subject.managed_by_idp", "departments are provisioned by the IdP (SCIM); change them there")
+	}
 	x, err := s.loadAdminSubject(r.Context(), tx, sub.TenantID, r.PathValue("subject_id"))
 	if err != nil {
 		return err

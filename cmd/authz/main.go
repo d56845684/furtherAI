@@ -50,7 +50,7 @@ func main() {
 		fatal(log, "oidc discovery", err)
 	}
 
-	svc := &authz.Service{DB: pool, Audit: audit.Logger{Service: "authz", Version: version()}}
+	svc := &authz.Service{DB: pool, Audit: audit.Logger{Service: "authz", Version: version()}, DeptsManagedByIdP: os.Getenv("SCIM_MANAGES_DEPTS") == "true"}
 	if u := os.Getenv("AUDIT_DATABASE_URL"); u != "" { // auditor role: the only one with SELECT on audit.*
 		if svc.AuditDB, err = pgxpool.New(ctx, u); err != nil {
 			fatal(log, "audit db", err)
@@ -61,6 +61,9 @@ func main() {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	svc.Routes(mux, auth.Require(verifier))
 	svc.AdminRoutes(mux, auth.Require(verifier))
+	if tok := os.Getenv("SCIM_TOKEN"); tok != "" { // IdP provisioning; authz is exposed to the IdP directly
+		(&authz.SCIM{Svc: svc, Token: tok, Tenant: envOr("SCIM_TENANT", "t1"), Base: envOr("SCIM_BASE_URL", "http://localhost:20082/scim/v2")}).Routes(mux)
+	}
 
 	srv := &http.Server{Addr: envOr("ADDR", ":8080"), Handler: httpx.RequestID(otelx.Middleware("authz", mux)), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
