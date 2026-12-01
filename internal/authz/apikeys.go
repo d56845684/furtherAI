@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -30,6 +31,8 @@ type APIKey struct {
 	ExpiresAt *time.Time `json:"expires_at"`
 	RevokedAt *time.Time `json:"revoked_at"`
 	RevokedBy *string    `json:"revoked_by"`
+	Scopes    []string   `json:"scopes"`   // tool names; empty = owner's full permissions
+	IPAllow   []string   `json:"ip_allow"` // CIDRs; empty = any
 	// usage, last 30 days (from audit.events; zero when the audit pool is not configured)
 	Calls30d   int64      `json:"calls_30d"`
 	LastUsedAt *time.Time `json:"last_used_at"`
@@ -49,12 +52,12 @@ func (s *Service) apiKeyRoutes(mux *http.ServeMux, requireUser func(http.Handler
 	mux.Handle("DELETE /v1/admin/api-keys/{id}", adm(s.revokeAnyKey))
 }
 
-const keyCols = `k.id::text, k.key_id, k.name, k.subject_id, s.display_name, k.created_at, k.created_by, k.expires_at, k.revoked_at, k.revoked_by
+const keyCols = `k.id::text, k.key_id, k.name, k.subject_id, s.display_name, k.created_at, k.created_by, k.expires_at, k.revoked_at, k.revoked_by, k.scopes, k.ip_allow
 	FROM authz.api_keys k JOIN authz.subjects s ON s.id = k.subject_id`
 
 func scanKey(row pgx.CollectableRow) (APIKey, error) {
 	var k APIKey
-	err := row.Scan(&k.ID, &k.KeyID, &k.Name, &k.SubjectID, &k.Owner, &k.CreatedAt, &k.CreatedBy, &k.ExpiresAt, &k.RevokedAt, &k.RevokedBy)
+	err := row.Scan(&k.ID, &k.KeyID, &k.Name, &k.SubjectID, &k.Owner, &k.CreatedAt, &k.CreatedBy, &k.ExpiresAt, &k.RevokedAt, &k.RevokedBy, &k.Scopes, &k.IPAllow)
 	return k, err
 }
 
@@ -111,8 +114,10 @@ func (s *Service) listAllKeys(w http.ResponseWriter, r *http.Request, sub Subjec
 
 func (s *Service) createKey(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
 	var req struct {
-		Name          string `json:"name"`
-		ExpiresInDays int    `json:"expires_in_days"`
+		Name          string   `json:"name"`
+		ExpiresInDays int      `json:"expires_in_days"`
+		Scopes        []string `json:"scopes"`
+		IPAllow       []string `json:"ip_allow"`
 	}
 	if err := httpx.DecodeJSON(r, &req); err != nil {
 		return bad(http.StatusBadRequest, "validation.invalid_params", err.Error())
@@ -121,6 +126,21 @@ func (s *Service) createKey(w http.ResponseWriter, r *http.Request, sub Subject,
 	if req.Name == "" || len(req.Name) > 80 || req.ExpiresInDays < 0 || req.ExpiresInDays > 365 {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "name (1..80) required; expires_in_days 0..365 (0 = no expiry)")
 	}
+	if !allMatch(req.Scopes, toolNameRe, 50) {
+		return bad(http.StatusBadRequest, "validation.invalid_params", "scopes: tool names")
+	}
+	for i, c := range req.IPAllow {
+		p, err := netip.ParsePrefix(c)
+		if err != nil {
+			if a, err2 := netip.ParseAddr(c); err2 == nil {
+				p = netip.PrefixFrom(a, a.BitLen())
+			} else {
+				return bad(http.StatusBadRequest, "validation.invalid_params", "ip_allow: CIDR or IP: "+c)
+			}
+		}
+		req.IPAllow[i] = p.String()
+	}
+	req.Scopes, req.IPAllow = dedupe(req.Scopes), dedupe(req.IPAllow)
 	var n int
 	if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM authz.api_keys WHERE subject_id = $1 AND revoked_at IS NULL`, sub.ID).Scan(&n); err != nil {
 		return err
@@ -138,17 +158,17 @@ func (s *Service) createKey(w http.ResponseWriter, r *http.Request, sub Subject,
 		expires = &t
 	}
 	var id string
-	if err := tx.QueryRow(r.Context(), `INSERT INTO authz.api_keys (tenant_id, subject_id, name, key_id, secret_sha256, expires_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text`,
-		sub.TenantID, sub.ID, req.Name, keyID, hash, expires).Scan(&id); err != nil {
+	if err := tx.QueryRow(r.Context(), `INSERT INTO authz.api_keys (tenant_id, subject_id, name, key_id, secret_sha256, expires_at, scopes, ip_allow) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id::text`,
+		sub.TenantID, sub.ID, req.Name, keyID, hash, expires, orEmpty(req.Scopes), orEmpty(req.IPAllow)).Scan(&id); err != nil {
 		return err
 	}
 	if _, err := s.Audit.Log(r.Context(), tx, audit.Event{Category: audit.CategoryAuth, Action: "apikey.create", Outcome: audit.OutcomeSuccess,
 		ResourceType: "api_key", ResourceIDs: []string{keyID}, TenantID: sub.TenantID, ActorRoles: sub.Roles, ActorDepts: sub.DeptIDs,
-		Details: map[string]any{"name": req.Name, "expires_at": expires}}); err != nil {
+		Details: map[string]any{"name": req.Name, "expires_at": expires, "scopes": req.Scopes, "ip_allow": req.IPAllow}}); err != nil {
 		return err
 	}
 	// the full key is returned exactly once
-	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"id": id, "key_id": keyID, "name": req.Name, "expires_at": expires, "key": full})
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"id": id, "key_id": keyID, "name": req.Name, "expires_at": expires, "scopes": orEmpty(req.Scopes), "ip_allow": orEmpty(req.IPAllow), "key": full})
 	return nil
 }
 

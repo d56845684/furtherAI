@@ -27,7 +27,9 @@ type Claims struct {
 	Username        string   `json:"preferred_username"`
 	Email           string   `json:"email"`
 	AuthorizedParty string   `json:"azp"`
-	Expiry          time.Time
+	// Scopes limits the tools a token may use (API keys with scopes); empty = no limit.
+	Scopes []string `json:"scope"`
+	Expiry time.Time
 	// Provider is the configured provider name the token came from ("" for single-issuer setups).
 	Provider string
 }

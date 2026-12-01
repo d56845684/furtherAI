@@ -251,6 +251,8 @@ window.fetch = async (input, init) => {
           revoked_by: null,
           calls_30d: 128,
           last_used_at: '2026-12-01T01:12:00Z',
+          scopes: ['search_docs', 'search_terms'],
+          ip_allow: ['203.0.113.0/24'],
         },
       ],
     })
@@ -273,6 +275,8 @@ window.fetch = async (input, init) => {
           revoked_by: null,
           calls_30d: 128,
           last_used_at: '2026-12-01T01:12:00Z',
+          scopes: [],
+          ip_allow: [],
         },
       ],
     })

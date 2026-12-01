@@ -90,6 +90,9 @@ func main() {
 		fatal(log, "oidc login provider", err)
 	}
 	oidcLogin.Secure = strings.HasPrefix(public, "https://")
+	if d, err := time.ParseDuration(envOr("SESSION_IDLE_TTL", "2h")); err == nil {
+		oidcLogin.IdleTTL = d
+	}
 	if o := os.Getenv("ALLOWED_NEXT_ORIGINS"); o != "" {
 		oidcLogin.AllowedNextOrigins = strings.Split(o, ",")
 	}

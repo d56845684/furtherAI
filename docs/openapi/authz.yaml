@@ -599,6 +599,36 @@ paths:
         '400': { description: 未認證或不存在的概念 }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  # ───────── SCIM 2.0（P13）：IdP 直接呼叫 authz，bearer = SCIM_TOKEN ─────────
+  /scim/v2/Users:
+    get:
+      tags: [scim]
+      operationId: scimListUsers
+      summary: 列使用者；filter 只支援 `userName|externalId|id|displayName|emails.value eq "…"`；startIndex / count
+      responses:
+        '200': { description: ListResponse }
+        '401': { description: token 錯誤（SCIM Error） }
+    post:
+      tags: [scim]
+      operationId: scimCreateUser
+      summary: 建立使用者；externalId = 登入 token 的 sub（省略則產生 uuid）；userName 租戶內唯一
+      responses:
+        '201': { description: User }
+        '409': { description: uniqueness }
+  /scim/v2/Users/{id}:
+    get: { tags: [scim], operationId: scimGetUser, summary: 取使用者, responses: { '200': { description: User }, '404': { description: not found } } }
+    put: { tags: [scim], operationId: scimReplaceUser, summary: 取代 userName / displayName / emails / active, responses: { '200': { description: User } } }
+    patch: { tags: [scim], operationId: scimPatchUser, summary: 'Operations: replace/add active | displayName | userName | emails', responses: { '200': { description: User } } }
+    delete: { tags: [scim], operationId: scimDeleteUser, summary: 停權（不刪除，稽核列保留 subject）, responses: { '204': { description: disabled } } }
+  /scim/v2/Groups:
+    get: { tags: [scim], operationId: scimListGroups, summary: 群組 = 部門（dept_ids 的 distinct）, responses: { '200': { description: ListResponse } } }
+    post: { tags: [scim], operationId: scimCreateGroup, summary: displayName → dept id（小寫、空白→_），members 加入該部門, responses: { '201': { description: Group } } }
+  /scim/v2/Groups/{id}:
+    get: { tags: [scim], operationId: scimGetGroup, summary: 群組與成員, responses: { '200': { description: Group } } }
+    put: { tags: [scim], operationId: scimReplaceGroup, summary: 成員整組取代, responses: { '200': { description: Group } } }
+    patch: { tags: [scim], operationId: scimPatchGroup, summary: 'Operations: add / remove（含 members[value eq "id"]）/ replace members', responses: { '200': { description: Group } } }
+    delete: { tags: [scim], operationId: scimDeleteGroup, summary: 從所有人移除該部門, responses: { '204': { description: removed } } }
+
 components:
   securitySchemes:
     userToken:

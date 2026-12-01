@@ -187,6 +187,11 @@ func claimsFor(tok *oidc.IDToken, p Provider, cm ClaimMap) (Claims, error) {
 	}
 	c.Depts = strs(lookup(raw, cm.Depts))
 	c.Roles = strs(lookup(raw, cm.Roles))
+	if sc, ok := lookup(raw, "scope").(string); ok && sc != "" {
+		c.Scopes = strings.Fields(sc)
+	} else {
+		c.Scopes = strs(lookup(raw, "scope"))
+	}
 	if c.Subject == "" {
 		return Claims{}, &Error{Code: CodeTokenInvalid, Err: errors.New("missing sub")}
 	}

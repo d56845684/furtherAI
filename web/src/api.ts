@@ -92,8 +92,13 @@ export const api = {
   logout: () => call<{ logout_url: string }>('POST', '/auth/logout'),
   // personal API keys (bff proxies to authz); the full key is returned once on create
   myKeys: () => call<{ items: APIKey[] }>('GET', '/v1/me/api-keys'),
-  createKey: (name: string, expires_in_days: number) =>
-    call<{ id: string; key_id: string; name: string; expires_at: string | null; key: string }>('POST', '/v1/me/api-keys', { name, expires_in_days }),
+  createKey: (name: string, expires_in_days: number, scopes: string[] = [], ip_allow: string[] = []) =>
+    call<{ id: string; key_id: string; name: string; expires_at: string | null; key: string }>('POST', '/v1/me/api-keys', {
+      name,
+      expires_in_days,
+      scopes,
+      ip_allow,
+    }),
   revokeKey: (id: string) => call<void>('DELETE', `/v1/me/api-keys/${id}`),
   // ontology (bff proxies to authz): certified concepts, my documents + labels
   concepts: () => call<{ items: Concept[] }>('GET', '/v1/concepts'),
@@ -194,6 +199,8 @@ export type APIKey = {
   revoked_by: string | null
   calls_30d: number
   last_used_at: string | null
+  scopes: string[]
+  ip_allow: string[]
 }
 export type AuditEvent = {
   event_id: string

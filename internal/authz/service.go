@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -25,6 +26,7 @@ const (
 	CodeTenantMismatch  = "authz.tenant_mismatch"
 	CodeNoPermission    = "authz.no_permission"
 	CodeAgentNotAllowed = "authz.agent_not_allowed"
+	CodeScopeDenied     = "authz.scope_denied"
 	CodeResourceDenied  = "authz.resource_denied"
 
 	actionDenied = "authz.denied" // audit.events.action for every deny
@@ -75,9 +77,11 @@ type Denied struct {
 func (d *Denied) Error() string { return d.Code + ": " + d.Detail }
 
 type Service struct {
-	DB      *pgxpool.Pool
-	AuditDB *pgxpool.Pool // auditor role, read-only; nil disables /v1/audit/*
-	Audit   audit.Logger
+	// DeptsManagedByIdP: SCIM owns dept_ids; the admin API refuses to edit them (DESIGN §19.2 #4).
+	DeptsManagedByIdP bool
+	DB                *pgxpool.Pool
+	AuditDB           *pgxpool.Pool // auditor role, read-only; nil disables /v1/audit/*
+	Audit             audit.Logger
 }
 
 // subjectOrDeny loads the subject and applies the checks every endpoint
@@ -126,6 +130,9 @@ func (s *Service) AllowedTools(ctx context.Context, c auth.Claims, ac audit.Cont
 			return s.logDeny(ctx, tx, sub, d, AuthorizeRequest{}, "", nil)
 		}
 		tools, err = allowedTools(ctx, tx, sub.ID)
+		if len(c.Scopes) > 0 {
+			tools = slices.DeleteFunc(tools, func(t string) bool { return !slices.Contains(c.Scopes, t) })
+		}
 		return err
 	})
 	if err != nil {
@@ -156,6 +163,9 @@ func (s *Service) Authorize(ctx context.Context, c auth.Claims, ac audit.Context
 			switch {
 			case role == "":
 				d = &Denied{CodeNoPermission, fmt.Sprintf("roles %v do not grant %s:%s", sub.Roles, req.Tool, req.Action), http.StatusForbidden}
+			case len(c.Scopes) > 0 && !slices.Contains(c.Scopes, req.Tool):
+				// API-key scope: narrower than the owner's roles, never wider
+				d = &Denied{CodeScopeDenied, fmt.Sprintf("token scope %v does not include %s", c.Scopes, req.Tool), http.StatusForbidden}
 			case req.AgentID != "":
 				ok, err := agentAllows(ctx, tx, req.AgentID, req.Tool)
 				if err != nil {

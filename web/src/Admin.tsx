@@ -826,7 +826,14 @@ function APIKeys({ guard }: { guard: Guard }) {
           {items.map((k) => (
             <Table.Tr key={k.id} c={k.revoked_at ? 'dimmed' : undefined}>
               <Table.Td title={k.subject_id}>{k.owner || short(k.subject_id, 10)}</Table.Td>
-              <Table.Td>{k.name}</Table.Td>
+              <Table.Td>
+                {k.name}
+                {k.scopes.length > 0 && (
+                  <Text size="xs" c="dimmed">
+                    scope: {k.scopes.join(', ')}
+                  </Text>
+                )}
+              </Table.Td>
               <Table.Td ff="monospace" fz="xs">
                 {k.key_id}
               </Table.Td>
