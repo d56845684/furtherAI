@@ -108,6 +108,7 @@ func (s *Service) AdminRoutes(mux *http.ServeMux, requireUser func(http.Handler)
 	mux.Handle("PATCH /v1/admin/documents/{doc_id}", h(s.patchDocument))
 	s.auditRoutes(mux, requireUser)
 	s.ontologyRoutes(mux, requireUser)
+	s.apiKeyRoutes(mux, requireUser)
 }
 
 // admin runs f inside one audited transaction after verifying the caller

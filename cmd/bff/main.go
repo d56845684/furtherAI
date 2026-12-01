@@ -114,8 +114,17 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	issuer, err := bff.NewIssuer(public, os.Getenv("BFF_SIGNING_KEY_PEM"), log)
+	if err != nil {
+		fatal(log, "signing key", err)
+	}
+	if db != nil { // API keys need the platform PG (authz.api_keys)
+		oidcLogin.APIKeys = &bff.APIKeys{DB: db, Issuer: issuer, Audit: audit.Logger{Service: "bff", Version: version()}}
+	}
+	issuer.Routes(mux)
 	oidcLogin.Routes(mux)
 	chat.Routes(mux, bff.RequireUser(verifier, oidcLogin))
+	(&bff.MCP{Chat: chat}).Routes(mux, bff.RequireUser(verifier, oidcLogin))
 	bff.AdminProxy(mux, mustEnv("AUTHZ_URL"), bff.RequireUser(verifier, oidcLogin))
 	if dir := os.Getenv("WEB_DIR"); dir != "" {
 		mux.Handle("/", bff.SPA(dir)) // built React app; API/auth routes above take precedence

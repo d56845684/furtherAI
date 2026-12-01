@@ -90,6 +90,11 @@ export const api = {
       approval_id?: string
     }>('POST', `/v1/chats/${id}/confirm`, { nonce, decision, tool }),
   logout: () => call<{ logout_url: string }>('POST', '/auth/logout'),
+  // personal API keys (bff proxies to authz); the full key is returned once on create
+  myKeys: () => call<{ items: APIKey[] }>('GET', '/v1/me/api-keys'),
+  createKey: (name: string, expires_in_days: number) =>
+    call<{ id: string; key_id: string; name: string; expires_at: string | null; key: string }>('POST', '/v1/me/api-keys', { name, expires_in_days }),
+  revokeKey: (id: string) => call<void>('DELETE', `/v1/me/api-keys/${id}`),
   // ontology (bff proxies to authz): certified concepts, my documents + labels
   concepts: () => call<{ items: Concept[] }>('GET', '/v1/concepts'),
   myDocuments: () => call<{ items: MyDocument[] }>('GET', '/v1/me/documents'),
@@ -175,6 +180,20 @@ export type MyDocument = {
   allow_users: string[]
   labels: Label[]
   updated_at: string
+}
+export type APIKey = {
+  id: string
+  key_id: string
+  name: string
+  subject_id: string
+  owner: string | null
+  created_at: string
+  created_by: string
+  expires_at: string | null
+  revoked_at: string | null
+  revoked_by: string | null
+  calls_30d: number
+  last_used_at: string | null
 }
 export type AuditEvent = {
   event_id: string

@@ -235,6 +235,47 @@ window.fetch = async (input, init) => {
     ])
   }
   if (/\/confirm$/.test(path)) return json({ status: 'ok', result: { refunded: 1000 }, resource_ids: ['3f2a1c4e'] })
+  if (path === '/v1/me/api-keys' && method === 'GET')
+    return json({
+      items: [
+        {
+          id: 'k1',
+          key_id: '3f9a1c2b4d',
+          name: 'Claude Code on my laptop',
+          subject_id: me.sub,
+          owner: 'alice',
+          created_at: '2026-11-30T05:00:00Z',
+          created_by: 'user:' + me.sub,
+          expires_at: '2027-02-28T05:00:00Z',
+          revoked_at: null,
+          revoked_by: null,
+          calls_30d: 128,
+          last_used_at: '2026-12-01T01:12:00Z',
+        },
+      ],
+    })
+  if (path === '/v1/me/api-keys' && method === 'POST')
+    return json({ id: 'k2', key_id: 'a1b2c3d4e5', name: JSON.parse(String(init?.body)).name, expires_at: null, key: 'ak_a1b2c3d4e5_' + 'x'.repeat(43) }, 201)
+  if (path.startsWith('/v1/me/api-keys/')) return new Response(null, { status: 204 })
+  if (path.startsWith('/v1/admin/api-keys'))
+    return json({
+      items: [
+        {
+          id: 'k1',
+          key_id: '3f9a1c2b4d',
+          name: 'Claude Code on my laptop',
+          subject_id: me.sub,
+          owner: 'alice',
+          created_at: '2026-11-30T05:00:00Z',
+          created_by: 'user:' + me.sub,
+          expires_at: null,
+          revoked_at: null,
+          revoked_by: null,
+          calls_30d: 128,
+          last_used_at: '2026-12-01T01:12:00Z',
+        },
+      ],
+    })
   if (path === '/v1/concepts') return json({ items: concepts.filter((c) => c.status === 'certified') })
   if (path === '/v1/me/documents') return json({ items: docs })
   if (/^\/v1\/me\/documents\/.+\/labels$/.test(path)) return json({ doc_id: 'x', concept_ids: [] })
