@@ -697,6 +697,58 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
 
+  # ───────── API 金鑰與 MCP（P12） ─────────
+  /v1/me/api-keys:
+    get:
+      tags: [api-keys]
+      operationId: listMyAPIKeys
+      summary: 我的 API 金鑰（含 30 天呼叫數與最近使用，來自 audit.events apikey.use）；bff 轉發到 authz
+      responses:
+        '200': { description: '{ items: APIKey[] }' }
+    post:
+      tags: [api-keys]
+      operationId: createAPIKey
+      summary: 建立金鑰（name, expires_in_days 0..365）；完整金鑰 `ak_<key_id>_<secret>` 只回傳這一次；每人最多 10 把有效
+      responses:
+        '201': { description: '{ id, key_id, name, expires_at, key }' }
+        '409': { description: apikey.limit }
+  /v1/me/api-keys/{id}:
+    delete:
+      tags: [api-keys]
+      operationId: revokeMyAPIKey
+      summary: 撤銷自己的金鑰（X-Change-Reason 可選）
+      responses:
+        '204': { description: 已撤銷 }
+  /v1/admin/api-keys:
+    get:
+      tags: [admin-api-keys]
+      operationId: listAllAPIKeys
+      summary: 租戶內所有金鑰（platform_admin）
+      responses:
+        '200': { description: '{ items: APIKey[] }' }
+  /v1/admin/api-keys/{id}:
+    delete:
+      tags: [admin-api-keys]
+      operationId: revokeAnyAPIKey
+      summary: 撤銷任何人的金鑰（X-Change-Reason 必填）
+      responses:
+        '204': { description: 已撤銷 }
+  /mcp:
+    post:
+      tags: [mcp]
+      operationId: mcp
+      summary: MCP 伺服器（Streamable HTTP，無狀態 JSON-RPC 2.0）。Bearer 可以是 API 金鑰或 session；方法 initialize / ping / tools/list / tools/call；工具 = 呼叫者被授權且 agent `mcp` 宣告的平台工具 + ask_agent
+      responses:
+        '200': { description: JSON-RPC response（通知回 202） }
+        '401': { description: 金鑰無效、過期或已撤銷（auth.apikey_rejected） }
+  /.well-known/openid-configuration:
+    get:
+      tags: [mcp]
+      operationId: bffDiscovery
+      summary: bff 作為 API 金鑰 token 的 issuer：discovery 與 /auth/jwks（RS256）
+      responses:
+        '200': { description: OIDC discovery document }
+
 components:
   securitySchemes:
     sessionCookie:

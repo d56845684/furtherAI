@@ -119,7 +119,8 @@ type loginState struct {
 
 // OIDC runs Authorization Code + PKCE for one login provider.
 type OIDC struct {
-	EndSession string // OIDC end_session_endpoint; empty when the provider has none
+	APIKeys    *APIKeys // optional: Bearer ak_… → minted JWT (apikey.go)
+	EndSession string   // OIDC end_session_endpoint; empty when the provider has none
 	Name       string
 	OAuth      oauth2.Config
 	Verifier   auth.TokenVerifier
@@ -298,6 +299,15 @@ func RequireUser(v auth.TokenVerifier, o *OIDC) func(http.Handler) http.Handler 
 			next.ServeHTTP(w, r.WithContext(withClient(r.Context(), ip, r.UserAgent())))
 		})
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && o != nil && o.APIKeys != nil && auth.IsAPIKey(raw) {
+				claims, tok, err := o.APIKeys.Authenticate(r.Context(), raw, r)
+				if err != nil {
+					httpx.WriteProblem(w, r, http.StatusUnauthorized, "auth.apikey_rejected", "api key unknown, expired or revoked")
+					return
+				}
+				withClient.ServeHTTP(w, r.WithContext(auth.WithClaims(r.Context(), claims, tok)))
+				return
+			}
 			if r.Header.Get("Authorization") != "" || o == nil {
 				bearer(withClient).ServeHTTP(w, r)
 				return

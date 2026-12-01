@@ -110,7 +110,14 @@ services:
       <<: *go-env
       DATABASE_URL: postgres://authz_svc:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
       AUDIT_DATABASE_URL: postgres://auditor:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # /v1/audit/* read pool
+      OIDC_PROVIDERS: >-
+        [{"name":"keycloak","type":"keycloak","issuer":"http://localhost:${PORT_KEYCLOAK:-20180}/realms/agent-platform","discovery_url":"http://keycloak:8080/realms/agent-platform","client_id":"bff"},
+         {"name":"bff","type":"generic","issuer":"http://localhost:${PORT_BFF:-20080}","discovery_url":"http://bff:8080","claims":{"tenant":"tenant","depts":"dept","username":"preferred_username"}}]
     ports: ["${PORT_AUTHZ:-20082}:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      valkey:   { condition: service_healthy }
+      bff:      { condition: service_started }   # discovery of bff-minted API-key tokens
 
   gateway:
     <<: *go-service
@@ -120,7 +127,14 @@ services:
       DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
       BUSINESS_DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # prod: the business PG
       AUTHZ_URL: http://authz:8080
+      OIDC_PROVIDERS: >-
+        [{"name":"keycloak","type":"keycloak","issuer":"http://localhost:${PORT_KEYCLOAK:-20180}/realms/agent-platform","discovery_url":"http://keycloak:8080/realms/agent-platform","client_id":"bff"},
+         {"name":"bff","type":"generic","issuer":"http://localhost:${PORT_BFF:-20080}","discovery_url":"http://bff:8080","claims":{"tenant":"tenant","depts":"dept","username":"preferred_username"}}]
     ports: ["${PORT_GATEWAY:-20081}:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      valkey:   { condition: service_healthy }
+      bff:      { condition: service_started }
 
   bff:
     <<: *go-service
@@ -132,6 +146,7 @@ services:
       GATEWAY_URL: http://gateway:8080
       OIDC_CLIENT_SECRET: bff-local-secret
       PUBLIC_URL: http://localhost:${PORT_BFF:-20080}
+      BFF_SIGNING_KEY_PEM: ${BFF_SIGNING_KEY_PEM:-}   # RSA PEM for API-key tokens; empty = ephemeral dev key
       LLM_PROVIDER: ${LLM_PROVIDER:-litellm}          # fake | litellm
       WEB_DIR: /web                                    # built React app (Dockerfile web stage)
       ALLOWED_NEXT_ORIGINS: http://localhost:5173       # Vite dev server may receive post-login redirects

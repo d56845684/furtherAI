@@ -1,7 +1,19 @@
 import { Fragment, useEffect, useState } from 'react'
 import { Alert, Badge as MBadge, Button, Code, Group, Modal, Paper, Pill, SegmentedControl, Stack, Table, Tabs, Text, TextInput, Title } from '@mantine/core'
-import { Compass, FileText, ScrollText, Shield, Users, type LucideIcon } from 'lucide-react'
-import { api, ApiError, type AuditChange, type AuditEvent, type Concept, type DocumentACL, type Page, type Permission, type Role, type Subject } from './api'
+import { Compass, FileText, KeyRound, ScrollText, Shield, Users, type LucideIcon } from 'lucide-react'
+import {
+  api,
+  ApiError,
+  type APIKey,
+  type AuditChange,
+  type AuditEvent,
+  type Concept,
+  type DocumentACL,
+  type Page,
+  type Permission,
+  type Role,
+  type Subject,
+} from './api'
 import { Badge, dialog } from './ui'
 
 // Admin console: roles / subjects / document ACL / concepts / audit. Every
@@ -10,12 +22,13 @@ import { Badge, dialog } from './ui'
 // else's change. Pickers are checkbox lists built from data the page already
 // has (roles, subjects, agents' tools); free text stays possible.
 
-type Tab = 'roles' | 'subjects' | 'documents' | 'concepts' | 'audit'
+type Tab = 'roles' | 'subjects' | 'documents' | 'concepts' | 'keys' | 'audit'
 const tabs: [Tab, string, LucideIcon][] = [
   ['roles', '角色', Shield],
   ['subjects', '使用者', Users],
   ['documents', '文件 ACL', FileText],
   ['concepts', '概念', Compass],
+  ['keys', 'API 金鑰', KeyRound],
   ['audit', '稽核', ScrollText],
 ]
 
@@ -93,6 +106,7 @@ export default function Admin() {
       {tab === 'subjects' && <Subjects {...ctx} />}
       {tab === 'documents' && <Documents {...ctx} />}
       {tab === 'concepts' && <Concepts guard={guard} opts={opts} />}
+      {tab === 'keys' && <APIKeys guard={guard} />}
       {tab === 'audit' && <Audit guard={guard} />}
     </Stack>
   )
@@ -763,6 +777,88 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
         )}
       </Modal>
     </>
+  )
+}
+
+// Every API key in the tenant with its usage; revoking needs a reason.
+function APIKeys({ guard }: { guard: Guard }) {
+  const [items, setItems] = useState<APIKey[]>([])
+  const load = () => guard(async () => setItems((await api.admin.get<{ items: APIKey[] }>('/v1/admin/api-keys')).items))
+  useEffect(() => void load(), [])
+  const revoke = (k: APIKey) =>
+    guard(async () => {
+      const v = await dialog.form({
+        title: `撤銷「${k.name}」`,
+        body: `${k.owner ?? k.subject_id} 的金鑰 ak_${k.key_id}_…；使用它的程式會立即收到 401。`,
+        danger: true,
+        withReason: true,
+        confirmText: '撤銷',
+        fields: [],
+      })
+      if (!v) return
+      await api.admin.del(`/v1/admin/api-keys/${k.id}`, v.reason)
+      await load()
+    })
+  const fmt = (s: string | null) => (s ? when(s) : '—')
+  return (
+    <Paper p="md">
+      <Group mb="sm">
+        <Text fw={600}>API 金鑰</Text>
+        <MBadge color="gray">{items.filter((k) => !k.revoked_at).length} 有效</MBadge>
+        <Text size="sm" c="dimmed">
+          使用次數來自稽核事件 apikey.use（30 天）；稽核 tab 以 actor 或 auth_method 可追到每一次呼叫
+        </Text>
+      </Group>
+      <Table highlightOnHover verticalSpacing="sm">
+        <Table.Thead>
+          <Table.Tr>
+            <Table.Th>擁有者</Table.Th>
+            <Table.Th>名稱</Table.Th>
+            <Table.Th>key_id</Table.Th>
+            <Table.Th w={90}>狀態</Table.Th>
+            <Table.Th>到期</Table.Th>
+            <Table.Th>最近使用</Table.Th>
+            <Table.Th ta="right">30 天呼叫</Table.Th>
+            <Table.Th></Table.Th>
+          </Table.Tr>
+        </Table.Thead>
+        <Table.Tbody>
+          {items.map((k) => (
+            <Table.Tr key={k.id} c={k.revoked_at ? 'dimmed' : undefined}>
+              <Table.Td title={k.subject_id}>{k.owner || short(k.subject_id, 10)}</Table.Td>
+              <Table.Td>{k.name}</Table.Td>
+              <Table.Td ff="monospace" fz="xs">
+                {k.key_id}
+              </Table.Td>
+              <Table.Td>
+                {k.revoked_at ? (
+                  <Badge tone="muted">已撤銷</Badge>
+                ) : k.expires_at && new Date(k.expires_at) < new Date() ? (
+                  <Badge tone="warn">已過期</Badge>
+                ) : (
+                  <Badge tone="ok">有效</Badge>
+                )}
+              </Table.Td>
+              <Table.Td>{k.expires_at ? when(k.expires_at) : '不過期'}</Table.Td>
+              <Table.Td>{fmt(k.last_used_at)}</Table.Td>
+              <Table.Td ta="right">{k.calls_30d}</Table.Td>
+              <Table.Td ta="right">
+                {!k.revoked_at && (
+                  <Button size="compact-xs" variant="subtle" color="red" onClick={() => revoke(k)}>
+                    撤銷
+                  </Button>
+                )}
+              </Table.Td>
+            </Table.Tr>
+          ))}
+        </Table.Tbody>
+      </Table>
+      {items.length === 0 && (
+        <Text size="sm" c="dimmed" ta="center" py="lg">
+          沒有任何金鑰
+        </Text>
+      )}
+    </Paper>
   )
 }
 
