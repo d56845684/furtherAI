@@ -127,6 +127,26 @@ NetworkPolicy 與 DB 角色見 DESIGN §14；任何新增連線都要更新該�
 
 密鑰輪替後必須：rollout restart 受影響服務 → 確認 `/healthz` → 在 `audit.events` 看到 `system.secret_rotated`（由輪替 pipeline 寫入）。
 
+### 3.3 服務間 TLS、密鑰檔與輪替（P14 實作）
+
+| 變數 | 作用 | 誰設 |
+|---|---|---|
+| `TLS_CERT_FILE` / `TLS_KEY_FILE` | 服務以此憑證提供 TLS；檔案 mtime 變了就重載（cert-manager / SPIRE 原地輪替，不用重啟） | 全部 |
+| `TLS_CLIENT_CA_FILE` | 只接受這個 CA 簽的 client 憑證（mTLS）；系統根憑證**不**在內，公開 CA 簽不出服務身分 | authz、gateway、ingest |
+| `TLS_CLIENT_AUTH=optional` | 有出示才驗；沒出示放行到應用層（bearer / cookie 仍要過） | bff（瀏覽器、ingress 沒憑證） |
+| `TLS_CA_FILE` | 對外呼叫額外信任的根（內部 CA），加在系統根之上 | 全部 |
+| `TLS_CLIENT_CERT_FILE` / `TLS_CLIENT_KEY_FILE` | 呼叫其他服務時出示的憑證 | bff、gateway、authz |
+
+- 憑證 **CN = 服務名**（`bff`、`authz`、`gateway`）；gateway 只在 `CN=bff` 時採信 `X-Channel`／`X-Agent-ID`／`X-Chat-ID`／`X-Client-*`，此時 `SERVICE_TOKEN` 留空。沒有 mTLS 的部署（compose）仍用 `SERVICE_TOKEN`。
+- bff 當 API 金鑰 token 的 issuer，authz／gateway 到 `discovery_url` 取 JWKS：mTLS 下 `OIDC_PROVIDERS` 的 bff provider 要指到 `https://bff:…`，否則 JWKS 走明文等於信任網路。
+- 本機演練：`scripts/gen-certs.sh` + `compose.mtls.yaml`；K8s 用 cert-manager 的 `Certificate`（`commonName` = 服務名、`dnsNames` = Service DNS、`usages` 含 client auth）掛成 volume，或 SPIRE agent 寫出 SVID。
+- 密鑰一律可用 `*_FILE`：程式只讀 env 或檔案，不接 KMS SDK。建議流程：Secrets Manager／Vault 存密文 → external-secrets 或 Vault agent 投影成檔案 → 服務讀 `*_FILE`。KMS 只在「產生／包裝 data key」那一層。
+- 輪替：
+  - `SESSION_ENC_KEYS`：加一把新 id（最後一把現用）→ rollout → 過 12h session TTL 後移除舊的。
+  - `BFF_SIGNING_KEY_PEM`：PEM 檔多塊；全部副本重佈後 5 分鐘（minted token 壽命）移除舊塊。多副本**必須**共用同一檔；`PUBLIC_URL` 為 https 而未設時 bff 拒絕啟動。
+  - 服務憑證：由簽發方原地覆寫檔案即可，10 秒內生效。
+  - `SERVICE_TOKEN`／`SCIM_TOKEN`／`INGEST_TOKEN`：改檔 → rollout（兩端同時）。
+
 ## 4. 部署流程
 
 ```mermaid

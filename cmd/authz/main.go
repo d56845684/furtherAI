@@ -26,6 +26,11 @@ func main() {
 	slog.SetDefault(log)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if t, err := httpx.Transport(); err != nil { // internal CA + client cert for every outbound call (mTLS, P14)
+		fatal(log, "tls", err)
+	} else {
+		http.DefaultTransport = t
+	}
 	otelShutdown, err := otelx.Setup(ctx, "authz", version())
 	if err != nil {
 		fatal(log, "otel", err)
@@ -50,8 +55,8 @@ func main() {
 		fatal(log, "oidc discovery", err)
 	}
 
-	svc := &authz.Service{DB: pool, Audit: audit.Logger{Service: "authz", Version: version()}, DeptsManagedByIdP: os.Getenv("SCIM_MANAGES_DEPTS") == "true"}
-	if u := os.Getenv("AUDIT_DATABASE_URL"); u != "" { // auditor role: the only one with SELECT on audit.*
+	svc := &authz.Service{DB: pool, Audit: audit.Logger{Service: "authz", Version: version()}, DeptsManagedByIdP: httpx.Getenv("SCIM_MANAGES_DEPTS") == "true"}
+	if u := httpx.Getenv("AUDIT_DATABASE_URL"); u != "" { // auditor role: the only one with SELECT on audit.*
 		if svc.AuditDB, err = pgxpool.New(ctx, u); err != nil {
 			fatal(log, "audit db", err)
 		}
@@ -61,14 +66,14 @@ func main() {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	svc.Routes(mux, auth.Require(verifier))
 	svc.AdminRoutes(mux, auth.Require(verifier))
-	if tok := os.Getenv("SCIM_TOKEN"); tok != "" { // IdP provisioning; authz is exposed to the IdP directly
+	if tok := httpx.Getenv("SCIM_TOKEN"); tok != "" { // IdP provisioning; authz is exposed to the IdP directly
 		(&authz.SCIM{Svc: svc, Token: tok, Tenant: envOr("SCIM_TENANT", "t1"), Base: envOr("SCIM_BASE_URL", "http://localhost:20082/scim/v2")}).Routes(mux)
 	}
 
 	srv := &http.Server{Addr: envOr("ADDR", ":8080"), Handler: httpx.RequestID(otelx.Middleware("authz", mux)), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Info("listening", "service", "authz", "addr", srv.Addr, "version", version())
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpx.ListenAndServe(srv); err != nil && err != http.ErrServerClosed {
 			fatal(log, "server", err)
 		}
 	}()
@@ -97,7 +102,7 @@ func retry(ctx context.Context, max time.Duration, fn func() error) error {
 }
 
 func version() string {
-	if v := os.Getenv("SERVICE_VERSION"); v != "" {
+	if v := httpx.Getenv("SERVICE_VERSION"); v != "" {
 		return v
 	}
 	if bi, ok := debug.ReadBuildInfo(); ok {
@@ -116,7 +121,7 @@ func fatal(log *slog.Logger, msg string, err error) {
 }
 
 func mustEnv(k string) string {
-	v := os.Getenv(k)
+	v := httpx.Getenv(k)
 	if v == "" {
 		slog.Error("missing required env", "key", k)
 		os.Exit(2)
@@ -125,7 +130,7 @@ func mustEnv(k string) string {
 }
 
 func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" {
+	if v := httpx.Getenv(k); v != "" {
 		return v
 	}
 	return def

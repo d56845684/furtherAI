@@ -18,7 +18,7 @@
 - **瀏覽器只跟 bff 講話。** 管理後台與稽核查詢也經由 bff；bff 把使用者的 access token 帶給 authz / gateway，由它們**各自重新驗證 JWT**，不採信 bff 宣稱的身分（DESIGN §4）。
 - **內部服務一律需要兩層身分**：
   1. **使用者**：`Authorization: Bearer <access token>`（驗 JWKS 簽章、`exp`、`aud=agent-platform`、`iss`）。沒有使用者的呼叫（例如 bff 取工具定義）用服務身分即可。
-  2. **呼叫方服務**：P0 用 `X-Service-Token`（短效 JWT，由 Secrets Manager 輪替，`sub=service:bff`）；導入 service mesh 後改為 mTLS（SPIFFE ID），header 移除。
+  2. **呼叫方服務**：mTLS client 憑證 `CN=bff`（P14；cert-manager／SPIRE 簽發，程式內 `TLS_*` env）；沒有 mTLS 的部署用共享 `X-Service-Token`。
 - 稽核上下文（§5）只接受來自**已驗證服務**的 header；直接帶這些 header 但沒有服務身分 → `403 auth.service_identity_required`。
 
 ---

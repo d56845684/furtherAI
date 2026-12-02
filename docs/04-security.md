@@ -148,7 +148,7 @@ flowchart LR
 ### 4.2 服務間認證
 | 路徑 | 機制 |
 |---|---|
-| BFF → gateway / authz | 使用者 JWT（下游自驗 JWKS）+ mTLS（cert-manager 簽發）或 service token；兩者都要 |
+| BFF → gateway / authz | 使用者 JWT（下游自驗 JWKS）+ mTLS client 憑證 `CN=bff`（P14），或無 mTLS 時的 service token |
 | gateway → authz | 同上 |
 | gateway → 業務 PG / 平台 PG | 各自 DB 角色，密碼在 Secrets Manager；建議 RDS IAM auth |
 | gateway / ingest → S3 | IRSA，bucket policy 僅允許這兩個 role 唯讀 |

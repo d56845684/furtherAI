@@ -164,6 +164,16 @@ Session：bff 存進 Valkey 的 token 以 AES-256-GCM 加密，key 為 cookie �
 
 登出：bff 刪掉自己的 session 後回傳 Keycloak 的 end-session URL（帶 `id_token_hint`），前端跳過去把 IdP 的 SSO session 也結束，下次登入才會重新問帳密；Keycloak client 要允許 `post.logout.redirect.uris`（`deploy/keycloak/realm.json` 已設；既有 realm 要在 Clients → bff → Logout settings 補上）。
 
+服務間 mTLS（正式環境）：四個 Go 服務都看同一組環境變數，不設就是明文 HTTP（本機預設）。`TLS_CERT_FILE`／`TLS_KEY_FILE` 讓服務以該憑證服務 TLS（檔案換了會自動重載）；`TLS_CLIENT_CA_FILE` 要求呼叫方出示這個 CA 簽的 client 憑證（`TLS_CLIENT_AUTH=optional` 只在有出示時驗，bff 用這個，因為瀏覽器和 ingress 沒憑證）；`TLS_CA_FILE` 與 `TLS_CLIENT_CERT_FILE`／`TLS_CLIENT_KEY_FILE` 是對外呼叫用的信任根與自己的憑證。憑證 CN 就是服務名：gateway 看到 `CN=bff` 的 client 憑證就採信 bff 的 `X-Channel`／`X-Agent-ID` 等上下文 header，`SERVICE_TOKEN` 可以拿掉。本機試跑：
+
+```sh
+scripts/gen-certs.sh                                                    # dev CA、每個服務一張憑證、host 用的 client.pem、bff 簽章金鑰
+docker compose -f compose.yaml -f compose.mtls.yaml up -d --force-recreate authz gateway bff
+curl --cacert deploy/certs/ca.pem --cert deploy/certs/client.pem --key deploy/certs/client-key.pem https://localhost:20082/healthz   # 沒帶 client 憑證會被拒
+```
+
+密鑰檔：每個密鑰環境變數都有 `*_FILE` 版本（`SESSION_ENC_KEYS_FILE`、`BFF_SIGNING_KEY_PEM_FILE`、`OIDC_CLIENT_SECRET_FILE`、`SCIM_TOKEN_FILE`、`DATABASE_URL_FILE`…），讀掛進容器的檔案；Kubernetes Secret、Docker secret、Vault agent、或部署流程用 KMS 解開 data key 後寫檔，程式不接 KMS。bff 簽章金鑰 `BFF_SIGNING_KEY_PEM` 可以放多個 PEM 區塊：全部發佈到 JWKS、最後一塊簽章，輪替 = 加一塊、全部副本重佈、5 分鐘後移除舊的；`PUBLIC_URL` 是 https 時沒設會啟動失敗（多副本必須共用同一把）。詳見 `docs/07-operations.md` §3.3。
+
 ## 9. 開發
 
 ```sh

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
@@ -32,6 +33,11 @@ func main() {
 	slog.SetDefault(log)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if t, err := httpx.Transport(); err != nil { // internal CA + client cert for every outbound call (mTLS, P14)
+		fatal(log, "tls", err)
+	} else {
+		http.DefaultTransport = t
+	}
 	otelShutdown, err := otelx.Setup(ctx, "bff", version())
 	if err != nil {
 		fatal(log, "otel", err)
@@ -40,8 +46,8 @@ func main() {
 	// adk-go records prompt/response text on generate_content spans only when its
 	// own telemetry package is told to. Hand it our provider; hide the OTLP env so
 	// it does not build a second exporter (fail-soft: tracing still works without it).
-	if os.Getenv("OTEL_CAPTURE_CONTENT") == "true" && otelx.Provider() != nil {
-		saved := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+	if httpx.Getenv("OTEL_CAPTURE_CONTENT") == "true" && otelx.Provider() != nil {
+		saved := httpx.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
 		_ = os.Unsetenv("OTEL_EXPORTER_OTLP_ENDPOINT")
 		if _, err := telemetry.New(ctx, telemetry.WithOtelToCloud(false), telemetry.WithTracerProvider(otelx.Provider()), telemetry.WithGenAICaptureMessageContent(true)); err != nil {
 			log.Warn("adk telemetry content capture not enabled", "err", err)
@@ -60,7 +66,7 @@ func main() {
 	}
 
 	// session store
-	vk, err := valkey.NewClient(valkey.ClientOption{InitAddress: []string{mustEnv("VALKEY_ADDR")}, Password: os.Getenv("VALKEY_PASSWORD")})
+	vk, err := valkey.NewClient(valkey.ClientOption{InitAddress: []string{mustEnv("VALKEY_ADDR")}, Password: httpx.Getenv("VALKEY_PASSWORD")})
 	if err != nil {
 		fatal(log, "valkey", err)
 	}
@@ -73,7 +79,7 @@ func main() {
 
 	// audit (login events) — bff_svc role, platform PG
 	var db *pgxpool.Pool
-	if u := os.Getenv("DATABASE_URL"); u != "" {
+	if u := httpx.Getenv("DATABASE_URL"); u != "" {
 		if db, err = pgxpool.New(ctx, u); err != nil {
 			fatal(log, "db", err)
 		}
@@ -84,7 +90,7 @@ func main() {
 	public := strings.TrimRight(envOr("PUBLIC_URL", "http://localhost:8080"), "/")
 	var oidcLogin *bff.OIDC
 	if err := retry(ctx, 60*time.Second, func() (err error) {
-		oidcLogin, err = bff.NewOIDC(ctx, providers[0], os.Getenv("OIDC_CLIENT_SECRET"), public, verifier, store)
+		oidcLogin, err = bff.NewOIDC(ctx, providers[0], httpx.Getenv("OIDC_CLIENT_SECRET"), public, verifier, store)
 		return
 	}); err != nil {
 		fatal(log, "oidc login provider", err)
@@ -93,7 +99,7 @@ func main() {
 	if d, err := time.ParseDuration(envOr("SESSION_IDLE_TTL", "2h")); err == nil {
 		oidcLogin.IdleTTL = d
 	}
-	if o := os.Getenv("ALLOWED_NEXT_ORIGINS"); o != "" {
+	if o := httpx.Getenv("ALLOWED_NEXT_ORIGINS"); o != "" {
 		oidcLogin.AllowedNextOrigins = strings.Split(o, ",")
 	}
 	oidcLogin.DB, oidcLogin.Audit = db, audit.Logger{Service: "bff", Version: version()}
@@ -101,11 +107,11 @@ func main() {
 	// model: fake for bring-up, LiteLLM otherwise (DESIGN §17)
 	var m model.LLM = llm.Fake{}
 	if envOr("LLM_PROVIDER", "litellm") == "litellm" {
-		m = llm.NewLiteLLM(llm.Config{BaseURL: mustEnv("LITELLM_URL"), APIKey: os.Getenv("LITELLM_API_KEY"), Model: envOr("LLM_MODEL", "agent-default")})
+		m = llm.NewLiteLLM(llm.Config{BaseURL: mustEnv("LITELLM_URL"), APIKey: httpx.Getenv("LITELLM_API_KEY"), Model: envOr("LLM_MODEL", "agent-default")})
 	}
 	log.Info("model", "name", m.Name())
 
-	clients := bff.NewClients(mustEnv("GATEWAY_URL"), mustEnv("AUTHZ_URL"), os.Getenv("SERVICE_TOKEN"))
+	clients := bff.NewClients(mustEnv("GATEWAY_URL"), mustEnv("AUTHZ_URL"), httpx.Getenv("SERVICE_TOKEN"))
 	var sessions session.Service = session.InMemoryService() // tests / no DB
 	if db != nil {
 		sessions = bff.NewPGSessions(db) // chat schema: RLS-owned, append-only, audited
@@ -117,7 +123,11 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	issuer, err := bff.NewIssuer(public, os.Getenv("BFF_SIGNING_KEY_PEM"), log)
+	signingPEM := httpx.Getenv("BFF_SIGNING_KEY_PEM") // or BFF_SIGNING_KEY_PEM_FILE; several PEM blocks = rotation
+	if signingPEM == "" && oidcLogin.Secure {
+		fatal(log, "signing key", errors.New("BFF_SIGNING_KEY_PEM required when PUBLIC_URL is https (replicas must share one key)"))
+	}
+	issuer, err := bff.NewIssuer(public, signingPEM, log)
 	if err != nil {
 		fatal(log, "signing key", err)
 	}
@@ -129,14 +139,14 @@ func main() {
 	chat.Routes(mux, bff.RequireUser(verifier, oidcLogin))
 	(&bff.MCP{Chat: chat}).Routes(mux, bff.RequireUser(verifier, oidcLogin))
 	bff.AdminProxy(mux, mustEnv("AUTHZ_URL"), bff.RequireUser(verifier, oidcLogin))
-	if dir := os.Getenv("WEB_DIR"); dir != "" {
+	if dir := httpx.Getenv("WEB_DIR"); dir != "" {
 		mux.Handle("/", bff.SPA(dir)) // built React app; API/auth routes above take precedence
 	}
 
 	srv := &http.Server{Addr: envOr("ADDR", ":8080"), Handler: httpx.RequestID(otelx.Middleware("bff", mux)), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Info("listening", "service", "bff", "addr", srv.Addr, "version", version(), "public_url", public)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpx.ListenAndServe(srv); err != nil && err != http.ErrServerClosed {
 			fatal(log, "server", err)
 		}
 	}()
@@ -163,7 +173,7 @@ func retry(ctx context.Context, max time.Duration, fn func() error) error {
 }
 
 func version() string {
-	if v := os.Getenv("SERVICE_VERSION"); v != "" {
+	if v := httpx.Getenv("SERVICE_VERSION"); v != "" {
 		return v
 	}
 	if bi, ok := debug.ReadBuildInfo(); ok {
@@ -182,7 +192,7 @@ func fatal(log *slog.Logger, msg string, err error) {
 }
 
 func mustEnv(k string) string {
-	v := os.Getenv(k)
+	v := httpx.Getenv(k)
 	if v == "" {
 		slog.Error("missing required env", "key", k)
 		os.Exit(2)
@@ -191,7 +201,7 @@ func mustEnv(k string) string {
 }
 
 func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" {
+	if v := httpx.Getenv(k); v != "" {
 		return v
 	}
 	return def

@@ -1,0 +1,55 @@
+# mTLS between the Go services, on top of compose.yaml:
+#   scripts/gen-certs.sh && docker compose -f compose.yaml -f compose.mtls.yaml up -d --force-recreate authz gateway bff
+# Every service serves TLS with its own cert (CN = service name) and presents it
+# to the others. authz / gateway require a client cert; bff verifies one
+# only when given (browsers and the ingress have none). ingest stays plain: SFTPGo
+# calls its hooks over http with INGEST_TOKEN and ingest makes no service calls.
+# Secrets come from files here (*_FILE) to show the mounted-secret path used in prod.
+# Host access needs the dev CA and, for authz / gateway, the client cert:
+#   curl --cacert deploy/certs/ca.pem --cert deploy/certs/client.pem --key deploy/certs/client-key.pem https://localhost:20082/healthz
+# Browser login over https://localhost:20080 additionally needs that redirect URI in the Keycloak client
+# (deploy/keycloak/realm.json has it for fresh realms) and the dev CA trusted by the browser.
+x-tls: &tls
+  TLS_CA_FILE: /certs/ca.pem           # trust the internal CA for outbound calls
+  TLS_CLIENT_CA_FILE: /certs/ca.pem    # accept client certs from it
+x-providers: &providers >-
+  [{"name":"keycloak","type":"keycloak","issuer":"http://localhost:${PORT_KEYCLOAK:-20180}/realms/agent-platform","discovery_url":"http://keycloak:8080/realms/agent-platform","client_id":"bff"},
+   {"name":"bff","type":"generic","issuer":"https://localhost:${PORT_BFF:-20080}","discovery_url":"https://bff:8080","claims":{"tenant":"tenant","depts":"dept","username":"preferred_username"}}]
+
+services:
+  authz:
+    volumes: ["./deploy/certs:/certs:ro"]
+    environment:
+      <<: *tls
+      TLS_CERT_FILE: /certs/authz.pem
+      TLS_KEY_FILE: /certs/authz-key.pem
+      TLS_CLIENT_CERT_FILE: /certs/authz.pem
+      TLS_CLIENT_KEY_FILE: /certs/authz-key.pem
+      OIDC_PROVIDERS: *providers
+      SCIM_BASE_URL: https://localhost:${PORT_AUTHZ:-20082}/scim/v2
+  gateway:
+    volumes: ["./deploy/certs:/certs:ro"]
+    environment:
+      <<: *tls
+      TLS_CERT_FILE: /certs/gateway.pem
+      TLS_KEY_FILE: /certs/gateway-key.pem
+      TLS_CLIENT_CERT_FILE: /certs/gateway.pem
+      TLS_CLIENT_KEY_FILE: /certs/gateway-key.pem
+      AUTHZ_URL: https://authz:8080
+      OIDC_PROVIDERS: *providers
+      SERVICE_TOKEN: ""                  # bff is identified by its client cert
+  bff:
+    volumes: ["./deploy/certs:/certs:ro"]
+    environment:
+      <<: *tls
+      TLS_CERT_FILE: /certs/bff.pem
+      TLS_KEY_FILE: /certs/bff-key.pem
+      TLS_CLIENT_CERT_FILE: /certs/bff.pem
+      TLS_CLIENT_KEY_FILE: /certs/bff-key.pem
+      TLS_CLIENT_AUTH: optional
+      AUTHZ_URL: https://authz:8080
+      GATEWAY_URL: https://gateway:8080
+      PUBLIC_URL: https://localhost:${PORT_BFF:-20080}
+      SERVICE_TOKEN: ""
+      BFF_SIGNING_KEY_PEM: ""
+      BFF_SIGNING_KEY_PEM_FILE: /certs/signing-key.pem   # shared by every replica; several PEM blocks = rotation

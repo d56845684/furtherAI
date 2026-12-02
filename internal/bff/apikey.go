@@ -41,43 +41,60 @@ const (
 )
 
 type Issuer struct {
-	iss string
+	iss  string
+	keys []signingKey // all published in JWKS; the last one signs
+}
+
+type signingKey struct {
 	key *rsa.PrivateKey
 	kid string
 }
 
-// NewIssuer loads an RSA private key from PEM (PKCS1 or PKCS8); with an empty
-// PEM a key is generated for this process (dev only: tokens stop verifying
-// after a restart, and replicas would not share it).
+// NewIssuer loads RSA private keys from PEM (PKCS1 or PKCS8, one or more
+// blocks). Every key is published so tokens signed by the previous key keep
+// verifying; the last block signs — rotation is appending a key, redeploying
+// all replicas, and dropping the old block after `minted` has passed. With an
+// empty PEM a key is generated for this process (dev only: tokens stop
+// verifying after a restart, and replicas would not share it).
 func NewIssuer(iss, pemText string, log *slog.Logger) (*Issuer, error) {
-	var key *rsa.PrivateKey
+	i := &Issuer{iss: iss}
 	if pemText == "" {
 		k, err := rsa.GenerateKey(rand.Reader, 2048)
 		if err != nil {
 			return nil, err
 		}
-		key = k
 		log.Warn("BFF_SIGNING_KEY_PEM not set: generated an ephemeral signing key (dev only)")
-	} else {
-		block, _ := pem.Decode([]byte(pemText))
-		if block == nil {
-			return nil, errors.New("BFF_SIGNING_KEY_PEM: not PEM")
+		return i.add(k), nil
+	}
+	rest := []byte(pemText)
+	for {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			break
 		}
 		if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
-			key = k
+			i.add(k)
 		} else if any, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
 			rk, ok := any.(*rsa.PrivateKey)
 			if !ok {
 				return nil, errors.New("BFF_SIGNING_KEY_PEM: not an RSA key")
 			}
-			key = rk
+			i.add(rk)
 		} else {
 			return nil, fmt.Errorf("BFF_SIGNING_KEY_PEM: %w", err)
 		}
 	}
-	pub, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if len(i.keys) == 0 {
+		return nil, errors.New("BFF_SIGNING_KEY_PEM: no PEM private key")
+	}
+	return i, nil
+}
+
+func (i *Issuer) add(k *rsa.PrivateKey) *Issuer {
+	pub, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 	sum := sha256.Sum256(pub)
-	return &Issuer{iss: iss, key: key, kid: hex.EncodeToString(sum[:6])}, nil
+	i.keys = append(i.keys, signingKey{key: k, kid: hex.EncodeToString(sum[:6])})
+	return i
 }
 
 type mintClaims struct {
@@ -91,7 +108,8 @@ type mintClaims struct {
 }
 
 func (i *Issuer) Mint(c auth.Claims, authMethod string) (string, time.Time, error) {
-	sig, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: i.key}, (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", i.kid))
+	active := i.keys[len(i.keys)-1]
+	sig, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: active.key}, (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", active.kid))
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -127,7 +145,11 @@ func (i *Issuer) Routes(mux *http.ServeMux) {
 		})
 	})
 	mux.HandleFunc("GET /auth/jwks", func(w http.ResponseWriter, r *http.Request) {
-		httpx.WriteJSON(w, 200, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &i.key.PublicKey, KeyID: i.kid, Algorithm: "RS256", Use: "sig"}}})
+		set := jose.JSONWebKeySet{}
+		for _, k := range i.keys {
+			set.Keys = append(set.Keys, jose.JSONWebKey{Key: &k.key.PublicKey, KeyID: k.kid, Algorithm: "RS256", Use: "sig"})
+		}
+		httpx.WriteJSON(w, 200, set)
 	})
 }
 

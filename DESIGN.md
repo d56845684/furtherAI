@@ -751,6 +751,7 @@ Secrets           : AWS Secrets Manager + IRSA（每個 Pod 各自的 IAM role�
 | P10 | Ontology：租戶概念樹（ltree）+ 文件標籤，機器建議／人認證，`search_terms` 工具與 `search_docs.concepts` 縮小檢索，YAML 匯出入 | 使用者只看得到認證過的概念；標了主題的文件在該主題下被優先檢索；改 ACL 後標籤不影響可見性 |
 | P12 | 個人 API 金鑰 + bff 自簽 JWT、MCP 伺服器（`/mcp`）、Claude Code skill、前端「API 與整合」頁與後台金鑰監控 | 用金鑰呼叫的結果與登入者相同；撤銷後下一次呼叫 401；每次使用都有 `apikey.use` 事件 |
 | P13 | 企業問卷第一頁：SCIM 2.0 佈建（使用者／群組→部門）、API 金鑰 scope 與 IP 允許清單、session 閒置逾時 | IdP 停用使用者後下一次請求 403；scope 外的工具 `authz.scope_denied`；閒置超過 2h 回 401 |
+| P14 | 正式環境可部署：服務間 mTLS（env 驅動、憑證熱重載、gateway 以 `CN=bff` 取代 service token）、密鑰 `*_FILE`（secret store／KMS 解開後掛檔）、bff 簽章金鑰多塊 PEM 輪替且多副本共用（https 未設即啟動失敗） | 沒帶 client 憑證連不上 authz／gateway；`SERVICE_TOKEN` 留空時 gateway 仍採信 bff 的上下文 header；bff 重啟後 JWKS kid 不變 |
 | P11 | Ontology Metric：`kind=metric` 概念帶一段認證過的 SELECT（`mapping.sql`，具名參數 `:name`），ops_assistant 用 `run_metric` 執行；LLM 只能選指標、填參數 | 同一個指標不同部門的人跑出不同數字（RLS）；含 DELETE / `;` / 註解的 SQL 無法建立；交易 READ ONLY |
 | 之後 | 多 Agent（ADK sub-agents）、ReBAC（OpenFGA）、混合檢索（pgvector + 全文搜尋）、SQS 佇列、評測 | 依需求 |
 
@@ -966,7 +967,7 @@ Langfuse 裡的 prompt 與工具結果是**經過 RLS 過濾後的真實業務�
 | 主題 | 決策 | 文件 |
 |---|---|---|
 | 工具定義來源 | gateway 提供 `GET /v1/tools`（從 `tools.yaml` 載入）；bff 由此取得 input_schema 宣告給 ADK，避免兩邊版本不一致 | 02-api、openapi/gateway.yaml |
-| bff → gateway 稽核上下文 | 服務間 header：`X-Request-ID`、`X-Channel`、`X-Agent-ID`、`X-Chat-ID`、`X-Client-IP`、`X-Client-User-Agent`；gateway 只在呼叫方通過 `X-Service-Token`（P0）/ mTLS（之後）驗證時採信；使用者身分仍只來自 JWT | 02-api §5 |
+| bff → gateway 稽核上下文 | 服務間 header：`X-Request-ID`、`X-Channel`、`X-Agent-ID`、`X-Chat-ID`、`X-Client-IP`、`X-Client-User-Agent`；gateway 只在呼叫方通過 `X-Service-Token`（無 mTLS 的部署）或 client 憑證 `CN=bff`（mTLS，P14）驗證時採信；使用者身分仍只來自 JWT | 02-api §5 |
 | Agent 工具白名單的強制點 | `/v1/authorize` 接受可選 `agent_id`，authz 以 `authz.agent_tools`（Agent ↔ 工具白名單，由 `tools.yaml` 同步）檢查，回 `authz.agent_not_allowed`；白名單不再只存在 bff | openapi/authz.yaml、migrations |
 | 高風險確認紀錄 | 持久化於 `gw.approvals`（`approval_id` = 該列 `id`；狀態 pending → confirmed → executed / rejected / expired / failed）；Valkey `confirm:{nonce}` 只是一次性消耗閘門；頁面重新整理後以 `GET /v1/chats/{id}` 的 `pending_confirmation` 續接 | 03-data-model、02-api §6 |
 | 確認後的續接 | `POST /v1/chats/{id}/confirm` 回 SSE，Agent 回合恢復，工具結果回到 LLM | openapi/bff.yaml |

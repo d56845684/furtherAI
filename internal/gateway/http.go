@@ -33,7 +33,8 @@ const (
 
 type HTTP struct {
 	Svc *Service
-	// ServiceToken authenticates bff. ponytail: shared secret for P0; mTLS later.
+	// ServiceToken authenticates bff when there is no mTLS (compose). With
+	// mTLS the client cert CN=bff is the proof and the token may be unset.
 	ServiceToken string
 	// Presign issues document download URLs (nil → endpoint returns 501).
 	Presign Presigner
@@ -58,7 +59,7 @@ func (h *HTTP) meta(r *http.Request) CallMeta {
 		m.ClientIP = host
 	}
 	m.UserAgent = r.UserAgent()
-	if h.ServiceToken == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get(HeaderServiceToken)), []byte(h.ServiceToken)) != 1 {
+	if !h.trusted(r) {
 		return m // untrusted caller: ignore the X-* context headers
 	}
 	if v := r.Header.Get(HeaderChannel); v != "" {
@@ -73,6 +74,14 @@ func (h *HTTP) meta(r *http.Request) CallMeta {
 		m.UserAgent = v
 	}
 	return m
+}
+
+// trusted: the caller proved it is bff, by client certificate or shared token.
+func (h *HTTP) trusted(r *http.Request) bool {
+	if httpx.PeerService(r) == "bff" {
+		return true
+	}
+	return h.ServiceToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get(HeaderServiceToken)), []byte(h.ServiceToken)) == 1
 }
 
 func (h *HTTP) invoke(w http.ResponseWriter, r *http.Request) {

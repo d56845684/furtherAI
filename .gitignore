@@ -18,3 +18,5 @@ web/dist/
 !.env.example
 # client data (ontologies / manifests built from customer documents)
 deploy/ontology/
+# dev CA + service certs (scripts/gen-certs.sh)
+deploy/certs/
