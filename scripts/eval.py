@@ -194,7 +194,7 @@ def main():
         regressed = [r["id"] for r in results if not r["passed"] and any(b["id"] == r["id"] and b["passed"] for b in baseline["results"])]
         drop = baseline["summary"]["mean_score"] - summary["mean_score"]
         if drop > a.tolerance or regressed:
-            print(f"REGRESSION: mean score {drop:+.1f} vs baseline (tolerance {a.tolerance}); newly failing: {regressed}")
+            print(f"REGRESSION: mean score {-drop:+.1f} vs baseline (tolerance {a.tolerance}); newly failing: {regressed}")
             return 2
         print(f"ok vs baseline (mean {-drop:+.1f})")
     return 0

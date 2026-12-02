@@ -174,7 +174,7 @@ curl --cacert deploy/certs/ca.pem --cert deploy/certs/client.pem --key deploy/ce
 
 密鑰檔：每個密鑰環境變數都有 `*_FILE` 版本（`SESSION_ENC_KEYS_FILE`、`BFF_SIGNING_KEY_PEM_FILE`、`OIDC_CLIENT_SECRET_FILE`、`SCIM_TOKEN_FILE`、`DATABASE_URL_FILE`…），讀掛進容器的檔案；Kubernetes Secret、Docker secret、Vault agent、或部署流程用 KMS 解開 data key 後寫檔，程式不接 KMS。bff 簽章金鑰 `BFF_SIGNING_KEY_PEM` 可以放多個 PEM 區塊：全部發佈到 JWKS、最後一塊簽章，輪替 = 加一塊、全部副本重佈、5 分鐘後移除舊的；`PUBLIC_URL` 是 https 時沒設會啟動失敗（多副本必須共用同一把）。詳見 `docs/07-operations.md` §3.3。
 
-回答品質回歸（評測集）：`scripts/eval.py` 把一份 CSV 的問題逐題送進真實的對話 API（`doc_assistant`），用 LLM 評審（走 LiteLLM，`EVAL_JUDGE_MODEL`，預設 `agent-default`）依參考答案打 0–100 分，並檢查參考答案標註的來源文件（`[文件名 | PDF]`）有沒有真的被引用，輸出 `report.md`／`report.json`；有 baseline 就比較，平均分掉超過 `--tolerance`（預設 5）或原本通過的題目變失敗就以 exit 2 結束，可直接放進 CI。CSV 接受兩種欄位：`question,答案`（交付測試集）或客戶評審格式 `CASE_ID,TITLE,EXPECTED_ANSWER,THRESHOLD,SCORING_CRITERIA`（後者的評分標準直接當評審 rubric）。客戶的題庫與 baseline 放 `deploy/eval/`（已 gitignore）；`scripts/eval-sample.csv` 是對 demo 文件的公開範例。
+回答品質回歸（評測集）：`scripts/eval.py` 把一份 CSV 的問題逐題送進真實的對話 API（`doc_assistant`），用 LLM 評審（走 LiteLLM，`EVAL_JUDGE_MODEL`，預設 `agent-default`）依參考答案打 0–100 分，並檢查參考答案標註的來源文件（`[文件名 | PDF]`）有沒有真的被引用，輸出 `report.md`／`report.json`；有 baseline 就比較，平均分掉超過 `--tolerance`（預設 5）或原本通過的題目變失敗就以 exit 2 結束，可直接放進 CI。CSV 接受兩種欄位：`question,答案`（交付測試集）或客戶評審格式 `CASE_ID,TITLE,EXPECTED_ANSWER,THRESHOLD,SCORING_CRITERIA`（後者的評分標準直接當評審 rubric）。檢索與 LLM 評審都有隨機性，同一版本重跑平均分約有 ±5 的浮動，單題更大；比較兩個版本時看平均分與通過率，不要盯單題，必要時 `--tolerance 10` 或多跑幾次。客戶的題庫與 baseline 放 `deploy/eval/`（已 gitignore）；`scripts/eval-sample.csv` 是對 demo 文件的公開範例。
 
 ```sh
 python3 scripts/eval.py scripts/eval-sample.csv --out deploy/eval/out --save-baseline     # 第一次：建基準線
