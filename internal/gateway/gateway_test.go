@@ -7,6 +7,9 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -202,6 +205,19 @@ func TestMetaHeadersRequireServiceToken(t *testing.T) {
 	req.Header.Set(HeaderServiceToken, "s3cret")
 	if m := h.meta(req); m.Channel != "agent" || m.AgentID != "doc_assistant" {
 		t.Fatalf("trusted headers ignored: %+v", m)
+	}
+	// mTLS: a verified client cert with CN=bff is proof too; other services are not
+	req.Header.Del(HeaderServiceToken)
+	peer := func(cn string) *tls.ConnectionState {
+		return &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{{Subject: pkix.Name{CommonName: cn}}}}}
+	}
+	req.TLS = peer("gateway")
+	if m := h.meta(req); m.AgentID != "" {
+		t.Fatalf("non-bff peer trusted: %+v", m)
+	}
+	req.TLS = peer("bff")
+	if m := h.meta(req); m.Channel != "agent" || m.AgentID != "doc_assistant" {
+		t.Fatalf("bff peer cert not trusted: %+v", m)
 	}
 	if traceIDFrom("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") != "4bf92f3577b34da6a3ce929d0e0e4736" {
 		t.Fatal("traceparent parse")

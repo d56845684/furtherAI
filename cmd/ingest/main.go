@@ -27,6 +27,11 @@ func main() {
 	slog.SetDefault(log)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if t, err := httpx.Transport(); err != nil { // internal CA + client cert for every outbound call (mTLS, P14)
+		fatal(log, "tls", err)
+	} else {
+		http.DefaultTransport = t
+	}
 	otelShutdown, err := otelx.Setup(ctx, "ingest", version())
 	if err != nil {
 		fatal(log, "otel", err)
@@ -50,7 +55,7 @@ func main() {
 	var emb llm.Embedder = llm.FakeEmbedder{D: dim}
 	var m model.LLM = llm.Fake{}
 	if envOr("LLM_PROVIDER", "litellm") == "litellm" {
-		cfg := llm.Config{BaseURL: mustEnv("LITELLM_URL"), APIKey: os.Getenv("LITELLM_API_KEY")}
+		cfg := llm.Config{BaseURL: mustEnv("LITELLM_URL"), APIKey: httpx.Getenv("LITELLM_API_KEY")}
 		cfg.Model = envOr("EMBED_MODEL", "embedding")
 		emb = llm.NewLiteLLMEmbedder(cfg, dim)
 		cfg.Model = envOr("LLM_MODEL", "agent-default")
@@ -70,7 +75,7 @@ func main() {
 	srv := &http.Server{Addr: envOr("ADDR", ":8080"), Handler: httpx.RequestID(otelx.Middleware("ingest", mux)), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Info("listening", "service", "ingest", "addr", srv.Addr, "version", version(), "embedder", emb.Dim())
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpx.ListenAndServe(srv); err != nil && err != http.ErrServerClosed {
 			fatal(log, "server", err)
 		}
 	}()
@@ -97,7 +102,7 @@ func retry(ctx context.Context, max time.Duration, fn func() error) error {
 }
 
 func version() string {
-	if v := os.Getenv("SERVICE_VERSION"); v != "" {
+	if v := httpx.Getenv("SERVICE_VERSION"); v != "" {
 		return v
 	}
 	if bi, ok := debug.ReadBuildInfo(); ok {
@@ -116,7 +121,7 @@ func fatal(log *slog.Logger, msg string, err error) {
 }
 
 func mustEnv(k string) string {
-	v := os.Getenv(k)
+	v := httpx.Getenv(k)
 	if v == "" {
 		slog.Error("missing required env", "key", k)
 		os.Exit(2)
@@ -125,7 +130,7 @@ func mustEnv(k string) string {
 }
 
 func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" {
+	if v := httpx.Getenv(k); v != "" {
 		return v
 	}
 	return def
