@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -64,19 +65,25 @@ type Chat struct {
 	MaxTurns int
 }
 
+type toolBudgetKey struct{}
+
+// withToolBudget starts a fresh per-invocation tool-call counter.
+func withToolBudget(ctx context.Context) context.Context {
+	return context.WithValue(ctx, toolBudgetKey{}, new(atomic.Int32))
+}
+
 func NewChat(m model.LLM, clients *Clients, agents []AgentDef, sessions session.Service) (*Chat, error) {
 	c := &Chat{Agents: agents, Sessions: sessions, Clients: clients, runners: map[string]*runner.Runner{}, MaxTurns: 20}
 	for _, def := range agents {
 		def := def
-		calls := 0
 		a, err := llmagent.New(llmagent.Config{
 			Name: def.ID, Description: def.Description, Model: m, Instruction: def.Instruction,
 			Toolsets: []tool.Toolset{&userToolset{c: clients, agentID: def.ID, allow: def.Tools}},
-			// guardrail: cap tool calls per invocation (DESIGN §5). ponytail: counter per agent,
-			// not per invocation — fine while one bff handles one chat at a time; move to state later.
+			// guardrail: cap tool calls per invocation (DESIGN §5). The counter travels in the
+			// context given to run.Run (withToolBudget); a run started without one gets no tools.
 			BeforeToolCallbacks: []llmagent.BeforeToolCallback{func(ctx agent.ToolContext, t tool.Tool, args map[string]any) (map[string]any, error) {
-				calls++
-				if calls > c.MaxTurns {
+				n, ok := ctx.Value(toolBudgetKey{}).(*atomic.Int32)
+				if !ok || int(n.Add(1)) > c.MaxTurns {
 					return map[string]any{"status": "failed", "reason_code": "tool.call_limit"}, nil
 				}
 				return nil, nil
@@ -364,7 +371,7 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 	var usageIn, usageOut int32
 	finish := "stop"
 	var output strings.Builder
-	for ev, err := range run.Run(ctx, cl.Subject, s.ID(), genai.NewContentFromText(req.Text, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeNone}) {
+	for ev, err := range run.Run(withToolBudget(ctx), cl.Subject, s.ID(), genai.NewContentFromText(req.Text, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeNone}) {
 		if err != nil {
 			finish = "error"
 			span.RecordError(err)

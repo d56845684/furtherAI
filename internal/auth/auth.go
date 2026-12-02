@@ -27,8 +27,9 @@ type Claims struct {
 	Username        string   `json:"preferred_username"`
 	Email           string   `json:"email"`
 	AuthorizedParty string   `json:"azp"`
-	// Scopes limits the tools a token may use (API keys with scopes); empty = no limit.
-	Scopes []string `json:"scope"`
+	// Scopes limits the tools a token may use (API keys with scopes); empty = no
+	// limit. Carried as the `tool_scope` claim, never the OIDC `scope`.
+	Scopes []string `json:"tool_scope"`
 	Expiry time.Time
 	// Provider is the configured provider name the token came from ("" for single-issuer setups).
 	Provider string

@@ -187,10 +187,13 @@ func claimsFor(tok *oidc.IDToken, p Provider, cm ClaimMap) (Claims, error) {
 	}
 	c.Depts = strs(lookup(raw, cm.Depts))
 	c.Roles = strs(lookup(raw, cm.Roles))
-	if sc, ok := lookup(raw, "scope").(string); ok && sc != "" {
+	// tool_scope is bff's own claim on API-key tokens. Deliberately not the
+	// OIDC `scope` claim: Keycloak puts "profile email" there and that must not
+	// read as "no tool allowed".
+	if sc, ok := lookup(raw, "tool_scope").(string); ok && sc != "" {
 		c.Scopes = strings.Fields(sc)
 	} else {
-		c.Scopes = strs(lookup(raw, "scope"))
+		c.Scopes = strs(lookup(raw, "tool_scope"))
 	}
 	if c.Subject == "" {
 		return Claims{}, &Error{Code: CodeTokenInvalid, Err: errors.New("missing sub")}

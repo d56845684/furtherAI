@@ -6,6 +6,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -63,6 +64,9 @@ type oaToolCall struct {
 	ID       string     `json:"id"`
 	Type     string     `json:"type"`
 	Function oaFunction `json:"function"`
+	// Gemini (via LiteLLM) returns a thought_signature here and rejects the
+	// follow-up turn unless the call is echoed back with it. Kept opaque.
+	Extra map[string]any `json:"provider_specific_fields,omitempty"`
 }
 
 type oaFunction struct {
@@ -190,7 +194,11 @@ func toMessages(contents []*genai.Content) []oaMessage {
 				}
 				lastCallID[p.FunctionCall.Name] = id
 				args, _ := json.Marshal(p.FunctionCall.Args)
-				calls = append(calls, oaToolCall{ID: id, Type: "function", Function: oaFunction{Name: p.FunctionCall.Name, Arguments: string(args)}})
+				tc := oaToolCall{ID: id, Type: "function", Function: oaFunction{Name: p.FunctionCall.Name, Arguments: string(args)}}
+				if len(p.ThoughtSignature) > 0 {
+					tc.Extra = map[string]any{"thought_signature": base64.StdEncoding.EncodeToString(p.ThoughtSignature)}
+				}
+				calls = append(calls, tc)
 			case p.FunctionResponse != nil:
 				id := p.FunctionResponse.ID
 				if id == "" {
@@ -229,7 +237,15 @@ func fromChoice(out oaResponse) *model.LLMResponse {
 		if tc.Function.Arguments != "" {
 			_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 		}
-		content.Parts = append(content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: tc.ID, Name: tc.Function.Name, Args: args}})
+		part := &genai.Part{FunctionCall: &genai.FunctionCall{ID: tc.ID, Name: tc.Function.Name, Args: args}}
+		if sig, ok := tc.Extra["thought_signature"].(string); ok && sig != "" {
+			if b, err := base64.StdEncoding.DecodeString(sig); err == nil {
+				part.ThoughtSignature = b // round-trips through the ADK session as bytes
+			} else {
+				part.ThoughtSignature = []byte(sig)
+			}
+		}
+		content.Parts = append(content.Parts, part)
 	}
 	fr := genai.FinishReasonStop
 	if ch.FinishReason == "length" {

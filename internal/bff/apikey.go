@@ -104,7 +104,7 @@ type mintClaims struct {
 	Username   string   `json:"preferred_username,omitempty"`
 	AuthMethod string   `json:"auth_method"`
 	AZP        string   `json:"azp"`
-	Scope      string   `json:"scope,omitempty"`
+	Scope      string   `json:"tool_scope,omitempty"` // not OIDC `scope`: IdP tokens carry "profile email" there
 }
 
 func (i *Issuer) Mint(c auth.Claims, authMethod string) (string, time.Time, error) {

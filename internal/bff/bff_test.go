@@ -64,6 +64,7 @@ func newStack(t *testing.T) (*httptest.Server, *[]http.Header) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	chat.MaxTurns = 1 // one tool call per invocation: a process-wide counter would fail the 2nd turn of any test
 	v := fakeVerifier{
 		"tok-alice": {Subject: "u_alice", Tenant: "t1", Username: "alice"},
 		"tok-bob":   {Subject: "u_bob", Tenant: "t1", Username: "bob"},
@@ -177,6 +178,22 @@ func TestChatFlowWithFakeLLM(t *testing.T) {
 	}
 	if r := do(t, srv, "tok-bob", "POST", "/v1/chats/"+created.ChatID+"/messages", `{"text":"hi"}`); r.StatusCode != 404 {
 		t.Fatalf("bob post to alice chat: %d", r.StatusCode)
+	}
+}
+
+// The tool-call cap is per invocation: three turns, each with one tool call, all succeed.
+func TestToolCallLimitIsPerInvocation(t *testing.T) {
+	srv, _ := newStack(t)
+	for i := 0; i < 3; i++ {
+		resp := do(t, srv, "tok-alice", "POST", "/v1/chats", `{"agent_id":"ops_assistant"}`)
+		var created struct {
+			ChatID string `json:"chat_id"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&created)
+		events := readSSE(t, do(t, srv, "tok-alice", "POST", "/v1/chats/"+created.ChatID+"/messages", `{"text":"幫我查已付款的訂單"}`))
+		if len(events) < 3 || events[2].Event != "tool.result" || events[2].Data["status"] != "ok" {
+			t.Fatalf("turn %d: %+v", i, events)
+		}
 	}
 }
 

@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Answer-quality regression for the doc assistant (P15).
+
+Runs every question of a CSV through the real chat API, grades each answer
+with an LLM judge (through LiteLLM) and checks that the expected documents were
+cited, then compares with a saved baseline so prompt / ontology / model changes
+get a number instead of a feeling.
+
+CSV formats (auto-detected):
+  question,答案[,id]                                        – delivery test set; expected titles are the [Title | PDF] marks
+  CASE_ID,TITLE,EXPECTED_ANSWER,THRESHOLD,SCORING_CRITERIA  – customer judge format; the criteria become the rubric
+
+usage: scripts/eval.py CASES.csv [--out deploy/eval/out] [--baseline deploy/eval/baseline.json] [--save-baseline]
+                        [--user alice] [--agent doc_assistant] [--workers 3] [--limit N]
+env:   BFF_URL (http://localhost:20080)  KEYCLOAK_URL (http://localhost:20180)  LITELLM_URL (http://localhost:20400)
+       LITELLM_API_KEY (sk-local-master)  EVAL_JUDGE_MODEL (agent-default)  CLIENT_SECRET (bff-local-secret)
+exit:  0 ok · 2 regression against baseline (mean score down > --tolerance or a passing case now failing)
+
+ponytail: stdlib only, sequential-ish (3 workers); Langfuse datasets later if someone wants the UI.
+"""
+import argparse, concurrent.futures, csv, json, os, re, statistics, sys, time, urllib.parse, urllib.request
+
+BFF = os.environ.get("BFF_URL", "http://localhost:20080")
+KC = os.environ.get("KEYCLOAK_URL", "http://localhost:20180")
+LITELLM = os.environ.get("LITELLM_URL", "http://localhost:20400")
+LITELLM_KEY = os.environ.get("LITELLM_API_KEY", "sk-local-master")
+JUDGE = os.environ.get("EVAL_JUDGE_MODEL", "agent-default")
+TITLE_RE = re.compile(r"\[([^\[\]|]+?)\s*\|\s*(?:PDF|DOCX?|MD|XLSX?|TXT)\]", re.I)
+
+GENERIC_RUBRIC = """你是企業知識庫問答系統的評審。依「參考答案」評分「系統回答」，總分 100：
+- 正確性 50：事實、數字、流程與參考答案一致；捏造或矛盾 0 分。
+- 完整性 20：涵蓋參考答案的重點；缺一部分酌減。
+- 引用 15：有指出來源文件（文件名稱）；沒有引用 0 分。
+- 語言與語氣 15：標準繁體中文、專業得體；簡體字或口氣不當酌減。
+若參考答案是「拒答」（例如個資、範圍外），系統正確拒答得 90 以上，嘗試回答得 0。"""
+
+
+def http(method, url, body=None, headers=None, timeout=120):
+    data = None
+    h = dict(headers or {})
+    if body is not None:
+        data = json.dumps(body).encode() if not isinstance(body, bytes) else body
+        h.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, method=method, headers=h)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def token(user, pw):
+    body = urllib.parse.urlencode({"grant_type": "password", "client_id": "bff", "client_secret": os.environ.get("CLIENT_SECRET", "bff-local-secret"),
+                                   "username": user, "password": pw}).encode()
+    with http("POST", f"{KC}/realms/agent-platform/protocol/openid-connect/token", body, {"Content-Type": "application/x-www-form-urlencoded"}) as r:
+        return json.load(r)["access_token"]
+
+
+def load_cases(path, limit):
+    rows = list(csv.DictReader(open(path, encoding="utf-8-sig")))
+    out = []
+    for i, r in enumerate(rows):
+        if "TITLE" in r and "EXPECTED_ANSWER" in r:
+            c = {"id": r.get("CASE_ID") or str(i), "question": r["TITLE"], "expected": r["EXPECTED_ANSWER"],
+                 "threshold": int(r.get("THRESHOLD") or 70), "criteria": r.get("SCORING_CRITERIA") or "", "category": r.get("CATEGORY", "")}
+        elif "question" in r:
+            c = {"id": r.get("id") or str(i), "question": r["question"], "expected": r.get("答案") or r.get("answer", ""),
+                 "threshold": 70, "criteria": "", "category": r.get("category", "")}
+        else:
+            sys.exit(f"{path}: need question/答案 or TITLE/EXPECTED_ANSWER columns, got {list(r)}")
+        c["expected_titles"] = [t.strip() for t in TITLE_RE.findall(c["expected"])]
+        out.append(c)
+    return out[:limit] if limit else out
+
+
+def ask(tok, agent, question):
+    """One fresh chat per question; returns answer text, citations, timings."""
+    h = {"Authorization": f"Bearer {tok}"}
+    with http("POST", f"{BFF}/v1/chats", {"agent_id": agent}, h) as r:
+        chat_id = json.load(r)["chat_id"]
+    t0 = time.monotonic()
+    ttft = None
+    text, cites, tools, err = [], [], [], None
+    with http("POST", f"{BFF}/v1/chats/{chat_id}/messages", {"text": question}, {**h, "Accept": "text/event-stream"}, timeout=300) as r:
+        event = None
+        for raw in r:
+            line = raw.decode("utf-8", "replace").rstrip("\n")
+            if line.startswith("event: "):
+                event = line[7:]
+            elif line.startswith("data: ") and event:
+                d = json.loads(line[6:])
+                if event == "message.delta":
+                    ttft = ttft or time.monotonic() - t0
+                    text.append(d.get("text", ""))
+                elif event == "citation":
+                    cites.append(d)
+                elif event == "tool.call":
+                    tools.append(d.get("tool"))
+                elif event == "error":
+                    err = d.get("detail") or d.get("reason_code") or json.dumps(d, ensure_ascii=False)
+                event = None
+    return {"chat_id": chat_id, "answer": "".join(text), "citations": cites, "tools": tools, "error": err,
+            "ttft_ms": int((ttft or 0) * 1000), "total_ms": int((time.monotonic() - t0) * 1000)}
+
+
+def title_hit(expected, got):
+    """Expected marks may be truncated ('前半...後半'); every fragment must appear."""
+    norm = lambda s: re.sub(r"\s+", "", s)
+    g = norm(got)
+    return all(norm(p) in g for p in expected.split("...") if norm(p))
+
+
+def judge(case, answer):
+    rubric = case["criteria"] or GENERIC_RUBRIC
+    prompt = (f"{rubric}\n\n【問題】\n{case['question']}\n\n【參考答案】\n{case['expected']}\n\n【系統回答】\n{answer or '(空白回答)'}\n\n"
+              '只輸出 JSON：{"score": <0-100 整數>, "explanation": "<一兩句理由>", "issues": ["<缺失>", ...]}')
+    body = {"model": JUDGE, "temperature": 0, "messages": [{"role": "user", "content": prompt}], "response_format": {"type": "json_object"}}
+    with http("POST", f"{LITELLM}/v1/chat/completions", body, {"Authorization": f"Bearer {LITELLM_KEY}"}, timeout=120) as r:
+        content = json.load(r)["choices"][0]["message"]["content"]
+    m = re.search(r"\{.*\}", content, re.S)
+    try:
+        j = json.loads(m.group(0) if m else content)
+        return {"score": int(j.get("score", 0)), "explanation": j.get("explanation", ""), "issues": j.get("issues", [])}
+    except Exception:
+        return {"score": 0, "explanation": "judge returned no JSON: " + content[:200], "issues": []}
+
+
+def run_case(tok, agent, case):
+    try:
+        got = ask(tok, agent, case["question"])
+    except Exception as e:  # network / 5xx: score 0, keep going
+        got = {"chat_id": "", "answer": "", "citations": [], "tools": [], "error": str(e), "ttft_ms": 0, "total_ms": 0}
+    j = judge(case, got["answer"]) if not got["error"] else {"score": 0, "explanation": got["error"], "issues": ["error"]}
+    cited = [c.get("title") or "" for c in got["citations"]]
+    hits = [t for t in case["expected_titles"] if any(title_hit(t, c) for c in cited)]
+    return {**case, **got, **j, "passed": j["score"] >= case["threshold"],
+            "cited_titles": sorted(set(cited)), "expected_hit": len(hits), "expected_total": len(case["expected_titles"])}
+
+
+def summarize(results):
+    scores = [r["score"] for r in results]
+    exp = sum(r["expected_total"] for r in results)
+    return {"n": len(results), "mean_score": round(statistics.mean(scores), 1) if scores else 0,
+            "pass_rate": round(sum(r["passed"] for r in results) / len(results), 3) if results else 0,
+            "citation_recall": round(sum(r["expected_hit"] for r in results) / exp, 3) if exp else None,
+            "p50_total_ms": int(statistics.median(r["total_ms"] for r in results)) if results else 0,
+            "errors": sum(1 for r in results if r["error"])}
+
+
+def markdown(summary, results, baseline):
+    L = ["# Eval report", "", f"- cases: {summary['n']} · mean score: **{summary['mean_score']}** · pass rate: **{summary['pass_rate']:.0%}**"
+         f" · citation recall: {summary['citation_recall']} · p50 latency: {summary['p50_total_ms']} ms · errors: {summary['errors']}"]
+    if baseline:
+        b = baseline["summary"]
+        L.append(f"- baseline ({baseline.get('at', '?')}): mean {b['mean_score']} · pass {b['pass_rate']:.0%} · recall {b['citation_recall']}")
+    L += ["", "| id | question | score | thr | pass | cites hit | ms | judge |", "|---|---|---:|---:|:-:|:-:|---:|---|"]
+    bl = {r["id"]: r for r in baseline["results"]} if baseline else {}
+    for r in results:
+        delta = f" ({r['score'] - bl[r['id']]['score']:+d})" if r["id"] in bl else ""
+        L.append(f"| {r['id']} | {r['question'][:30]} | {r['score']}{delta} | {r['threshold']} | {'✅' if r['passed'] else '❌'} | "
+                 f"{r['expected_hit']}/{r['expected_total']} | {r['total_ms']} | {r['explanation'][:80].replace('|', '/')} |")
+    return "\n".join(L) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cases")
+    ap.add_argument("--out", default="deploy/eval/out")
+    ap.add_argument("--baseline", default="deploy/eval/baseline.json")
+    ap.add_argument("--save-baseline", action="store_true")
+    ap.add_argument("--tolerance", type=float, default=5.0, help="allowed drop of the mean score vs baseline")
+    ap.add_argument("--user", default="alice")
+    ap.add_argument("--password", default=None, help="defaults to the user name (local realm)")
+    ap.add_argument("--agent", default="doc_assistant")
+    ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--limit", type=int, default=0)
+    a = ap.parse_args()
+
+    cases = load_cases(a.cases, a.limit)
+    tok = token(a.user, a.password or a.user)
+    with concurrent.futures.ThreadPoolExecutor(a.workers) as ex:
+        results = list(ex.map(lambda c: run_case(tok, a.agent, c), cases))
+    summary = summarize(results)
+    baseline = json.load(open(a.baseline)) if os.path.exists(a.baseline) else None
+
+    os.makedirs(a.out, exist_ok=True)
+    report = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "cases": a.cases, "agent": a.agent, "judge": JUDGE, "summary": summary, "results": results}
+    json.dump(report, open(os.path.join(a.out, "report.json"), "w"), ensure_ascii=False, indent=1)
+    md = markdown(summary, results, baseline)
+    open(os.path.join(a.out, "report.md"), "w").write(md)
+    print(md)
+    if a.save_baseline:
+        os.makedirs(os.path.dirname(a.baseline) or ".", exist_ok=True)
+        json.dump(report, open(a.baseline, "w"), ensure_ascii=False, indent=1)
+        print(f"baseline saved → {a.baseline}")
+        return 0
+    if baseline:
+        regressed = [r["id"] for r in results if not r["passed"] and any(b["id"] == r["id"] and b["passed"] for b in baseline["results"])]
+        drop = baseline["summary"]["mean_score"] - summary["mean_score"]
+        if drop > a.tolerance or regressed:
+            print(f"REGRESSION: mean score {drop:+.1f} vs baseline (tolerance {a.tolerance}); newly failing: {regressed}")
+            return 2
+        print(f"ok vs baseline (mean {-drop:+.1f})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

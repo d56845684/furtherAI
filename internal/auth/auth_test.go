@@ -157,6 +157,15 @@ func TestMultiVerifierRoutesByIssuerAndMapsClaims(t *testing.T) {
 	if err != nil || c.Provider != "corp-keycloak" || c.Tenant != "t1" || c.Depts[0] != "sales" {
 		t.Fatalf("keycloak token: %+v %v", c, err)
 	}
+	// OIDC `scope` ("profile email") is not a tool scope; only bff's `tool_scope` is
+	c, _ = mv.Verify(context.Background(), kc.token(t, map[string]any{"scope": "openid profile email"}))
+	if len(c.Scopes) != 0 {
+		t.Fatalf("oidc scope read as tool scope: %v", c.Scopes)
+	}
+	c, _ = mv.Verify(context.Background(), kc.token(t, map[string]any{"tool_scope": "search_terms run_metric"}))
+	if len(c.Scopes) != 2 || c.Scopes[1] != "run_metric" {
+		t.Fatalf("tool_scope: %v", c.Scopes)
+	}
 
 	raw := entra.token(t, map[string]any{
 		"tid": "11111111-2222-3333-4444-555555555555", "groups": []string{"g-sales", "g-apac"}, "roles": []string{"Agent.User"},
