@@ -72,7 +72,8 @@ func TestLiteLLMConversion(t *testing.T) {
 			"model": "gemini-x",
 			"choices": []any{map[string]any{"finish_reason": "tool_calls", "message": map[string]any{
 				"role": "assistant", "content": nil,
-				"tool_calls": []any{map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "query_orders", "arguments": `{"status":"paid"}`}}},
+				"tool_calls": []any{map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "query_orders", "arguments": `{"status":"paid"}`},
+					"provider_specific_fields": map[string]any{"thought_signature": "c2lnLTE="}}},
 			}}},
 			"usage": map[string]any{"prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49},
 		})
@@ -83,7 +84,7 @@ func TestLiteLLMConversion(t *testing.T) {
 	ctx := auth.WithClaims(context.Background(), auth.Claims{Subject: "u_alice"}, "tok")
 	req := declaredReq(
 		genai.NewContentFromText("查訂單", genai.RoleUser),
-		&genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call_0", Name: "query_orders", Args: map[string]any{}}}}},
+		&genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call_0", Name: "query_orders", Args: map[string]any{}}, ThoughtSignature: []byte("sig-0")}}},
 		&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call_0", Name: "query_orders", Response: map[string]any{"status": "ok"}}}}},
 	)
 	var resp *model.LLMResponse
@@ -108,10 +109,17 @@ func TestLiteLLMConversion(t *testing.T) {
 	if got.Messages[2].ToolCalls[0].ID != "call_0" || got.Messages[3].ToolCallID != "call_0" || got.Messages[3].Content != `{"status":"ok"}` {
 		t.Fatalf("tool call linkage: %+v / %+v", got.Messages[2], got.Messages[3])
 	}
+	// Gemini thought_signature echoed back base64 on the assistant tool call
+	if got.Messages[2].ToolCalls[0].Extra["thought_signature"] != "c2lnLTA=" {
+		t.Fatalf("thought_signature not echoed: %+v", got.Messages[2].ToolCalls[0])
+	}
 	// response side
 	fc := resp.Content.Parts[0].FunctionCall
 	if fc == nil || fc.ID != "call_1" || fc.Args["status"] != "paid" || resp.UsageMetadata.PromptTokenCount != 42 || !resp.TurnComplete {
 		t.Fatalf("response: %+v", resp)
+	}
+	if string(resp.Content.Parts[0].ThoughtSignature) != "sig-1" {
+		t.Fatalf("thought_signature not kept: %q", resp.Content.Parts[0].ThoughtSignature)
 	}
 }
 

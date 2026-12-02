@@ -134,7 +134,7 @@ curl -H "Authorization: Bearer $ADMIN" "localhost:20080/v1/audit/events?from=$(d
 
 ## 7. 機器調用：API 金鑰、MCP、Skill
 
-側欄「API 與整合」建立個人 API 金鑰（`ak_<key_id>_<secret>`，只顯示一次，最多 10 把、可設到期日、可**限定工具 scope** 與**來源 IP CIDR**；scope 只會比擁有者的權限窄，authz 以 token 的 `scope` claim 再擋一次，`/v1/tools/allowed` 與 MCP 的工具清單也只列 scope 內的）。金鑰等同本人：bff 驗證後**自己簽一張 5 分鐘的 JWT**（sub = 擁有者）交給下游，authz／gateway 仍只認 JWT、角色仍從 DB 讀；每次使用寫一筆 `apikey.use` 稽核事件，頁面上的「30 天呼叫」與「最近使用」就是從這裡算的。管理員在後台「API 金鑰」tab 看全租戶的金鑰並可撤銷（要理由）。
+側欄「API 與整合」建立個人 API 金鑰（`ak_<key_id>_<secret>`，只顯示一次，最多 10 把、可設到期日、可**限定工具 scope** 與**來源 IP CIDR**；scope 只會比擁有者的權限窄，authz 以 token 的 `tool_scope` claim 再擋一次，`/v1/tools/allowed` 與 MCP 的工具清單也只列 scope 內的）。金鑰等同本人：bff 驗證後**自己簽一張 5 分鐘的 JWT**（sub = 擁有者）交給下游，authz／gateway 仍只認 JWT、角色仍從 DB 讀；每次使用寫一筆 `apikey.use` 稽核事件，頁面上的「30 天呼叫」與「最近使用」就是從這裡算的。管理員在後台「API 金鑰」tab 看全租戶的金鑰並可撤銷（要理由）。
 
 三種調用方式（頁面會把金鑰帶進範例）：
 
@@ -173,6 +173,13 @@ curl --cacert deploy/certs/ca.pem --cert deploy/certs/client.pem --key deploy/ce
 ```
 
 密鑰檔：每個密鑰環境變數都有 `*_FILE` 版本（`SESSION_ENC_KEYS_FILE`、`BFF_SIGNING_KEY_PEM_FILE`、`OIDC_CLIENT_SECRET_FILE`、`SCIM_TOKEN_FILE`、`DATABASE_URL_FILE`…），讀掛進容器的檔案；Kubernetes Secret、Docker secret、Vault agent、或部署流程用 KMS 解開 data key 後寫檔，程式不接 KMS。bff 簽章金鑰 `BFF_SIGNING_KEY_PEM` 可以放多個 PEM 區塊：全部發佈到 JWKS、最後一塊簽章，輪替 = 加一塊、全部副本重佈、5 分鐘後移除舊的；`PUBLIC_URL` 是 https 時沒設會啟動失敗（多副本必須共用同一把）。詳見 `docs/07-operations.md` §3.3。
+
+回答品質回歸（評測集）：`scripts/eval.py` 把一份 CSV 的問題逐題送進真實的對話 API（`doc_assistant`），用 LLM 評審（走 LiteLLM，`EVAL_JUDGE_MODEL`，預設 `agent-default`）依參考答案打 0–100 分，並檢查參考答案標註的來源文件（`[文件名 | PDF]`）有沒有真的被引用，輸出 `report.md`／`report.json`；有 baseline 就比較，平均分掉超過 `--tolerance`（預設 5）或原本通過的題目變失敗就以 exit 2 結束，可直接放進 CI。CSV 接受兩種欄位：`question,答案`（交付測試集）或客戶評審格式 `CASE_ID,TITLE,EXPECTED_ANSWER,THRESHOLD,SCORING_CRITERIA`（後者的評分標準直接當評審 rubric）。客戶的題庫與 baseline 放 `deploy/eval/`（已 gitignore）；`scripts/eval-sample.csv` 是對 demo 文件的公開範例。
+
+```sh
+python3 scripts/eval.py scripts/eval-sample.csv --out deploy/eval/out --save-baseline     # 第一次：建基準線
+python3 scripts/eval.py scripts/eval-sample.csv --out deploy/eval/out                     # 之後每次改 prompt／ontology／模型後跑，看 report.md 的分數變化
+```
 
 ## 9. 開發
 

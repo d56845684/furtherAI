@@ -209,7 +209,7 @@ func (m *MCP) askAgent(ctx context.Context, args map[string]any) (any, *rpcErr) 
 	var cites []map[string]any
 	var tools []map[string]any
 	var confirm map[string]any
-	for ev, err := range run.Run(ctx, cl.Subject, sess.ID(), genai.NewContentFromText(text, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeNone}) {
+	for ev, err := range run.Run(withToolBudget(ctx), cl.Subject, sess.ID(), genai.NewContentFromText(text, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeNone}) {
 		if err != nil {
 			return nil, &rpcErr{-32603, "agent failed: " + publicError(err)}
 		}

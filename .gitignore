@@ -20,3 +20,5 @@ web/dist/
 deploy/ontology/
 # dev CA + service certs (scripts/gen-certs.sh)
 deploy/certs/
+# customer eval sets, baselines and reports
+deploy/eval/
