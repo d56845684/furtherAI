@@ -25,8 +25,14 @@ func TestACLFromKey(t *testing.T) {
 		t.Fatalf("%+v %v", a, err)
 	}
 	a, err = ACLFromKey("/t1/users/u_1/notes.txt")
-	if err != nil || a.Users[0] != "u_1" || len(a.Depts) != 0 {
+	if err != nil || a.Users[0] != "u_1" || len(a.Depts) != 0 || a.Class != "internal" {
 		t.Fatalf("%+v %v", a, err)
+	}
+	if a, _ = ACLFromKey("t1/dept/hr/Restricted/salary.xlsx"); a.Class != "restricted" {
+		t.Fatalf("folder level: %+v", a)
+	}
+	if a, _ = ACLFromKey("t1/dept/hr/restricted.md"); a.Class != "internal" { // file name is not a folder
+		t.Fatalf("file name treated as level: %+v", a)
 	}
 	for _, bad := range []string{"t1/sales/x.md", "t1/dept/x.md", "x.md", "t1/other/sales/x.md"} {
 		if _, err := ACLFromKey(bad); !errors.Is(err, ErrBadKey) {

@@ -275,6 +275,20 @@ sequenceDiagram
 
 ---
 
+### 6.2 資料分級與 DLP（P17）
+
+`authz.document_acl.classification` 決定 `search_docs` 回傳的每一段內容能不能送給模型（ACL 仍決定誰能讀）。gateway 在把結果交給 bff／模型**之前**處理，所有讀取類工具都先過基礎遮罩。
+
+| 分級 | `search_docs` 段落內容 | 其他讀取工具 |
+|---|---|---|
+| `public` / `internal` | 原文；身分證字號、通過 Luhn 的卡號 → `***` | 同左（基礎遮罩） |
+| `confidential` | 另遮手機（09xx）、Email | — |
+| `restricted` | 內容換成固定提示「（限閱文件：內容不提供給模型…）」，`title`／`doc_id` 照回，引用仍可點開原文 | — |
+
+- 每段多一個欄位 `classification`；`citation` SSE 事件也帶它，前端把限閱來源畫成鎖頭。
+- 稽核：`tool.invoke.details.dlp = {"masked": n, "withheld": n}`（只在有動作時出現）。
+- 設定：ingest 看路徑中是否有名為 `public` / `confidential` / `restricted` 的資料夾（如 `t1/dept/hr/restricted/salary.xlsx`），否則 `internal`；之後 `PATCH /v1/admin/documents/{doc_id}` 帶 `classification` 改，需 `reason`，事件 `acl.update` 的 details 有前後值。
+
 ## 7. SSE 事件格式（bff → 前端）
 
 `POST /v1/chats/{chat_id}/messages` 與 `/confirm` 回 `Content-Type: text/event-stream`。每個事件：
@@ -297,7 +311,7 @@ data: {"tool_call_id":"tc_01","tool":"search_docs","summary":"搜尋：第三季
 | `tool.call` | `tool_call_id`, `tool`, `summary` | Agent 呼叫工具；**不含完整參數**（參數可能含敏感內容），只給摘要 |
 | `tool.result` | `tool_call_id`, `status` (`ok`/`denied`/`failed`), `reason_code?`, `truncated`, `resource_ids?` | 工具結果摘要 |
 | `confirmation.required` | `nonce`, `tool`, `args`, `summary`, `expires_at` | 顯示確認卡片；`args` 是使用者本人即將執行的參數，可顯示。超過 `second_approver_above` 時 `summary` 會註明還需第二人核准，`/confirm` 回 `awaiting_approver` |
-| `citation` | `doc_id`, `title`, `seq` | 引用來源；前端點擊時再呼叫 `GET /v1/documents/{doc_id}/url` |
+| `citation` | `doc_id`, `title`, `seq`, `classification` | 引用來源；前端點擊時再呼叫 `GET /v1/documents/{doc_id}/url`；`restricted` 顯示鎖頭 |
 | `message.done` | `message_id`, `finish_reason`, `usage` (`input_tokens`, `output_tokens`) | 回合結束 |
 | `error` | Problem（§2.3） | 發生錯誤；之後串流關閉 |
 

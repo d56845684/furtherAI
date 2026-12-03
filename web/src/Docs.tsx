@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { Alert, Badge, Button, Group, Paper, Pill, Stack, Switch, Table, Text, TextInput, Title, TreeSelect, type TreeNodeData } from '@mantine/core'
+import { Alert, Badge, Button, Group, Paper, Pill, Stack, Switch, Table, Text, TextInput, Title, Tooltip, TreeSelect, type TreeNodeData } from '@mantine/core'
 import { Check, X } from 'lucide-react'
 import { api, ApiError, type Concept, type MyDocument } from './api'
-import { dialog } from './ui'
+import { Badge as Tone, classification, dialog } from './ui'
 
 // 我的文件: every document the user can read, with its ontology labels.
 // Manual labels narrow the agent's search; suggested ones (dashed) came from
@@ -170,7 +170,16 @@ export default function Docs() {
             {shown.map((d) => (
               <Table.Tr key={d.doc_id}>
                 <Table.Td title={d.doc_id}>
-                  <div>{d.title || '—'}</div>
+                  <Group gap={6} wrap="nowrap">
+                    <div>{d.title || '—'}</div>
+                    {d.classification !== 'internal' && (
+                      <Tooltip label={classification[d.classification].hint} withArrow>
+                        <span>
+                          <Tone tone={classification[d.classification].tone}>{classification[d.classification].label}</Tone>
+                        </span>
+                      </Tooltip>
+                    )}
+                  </Group>
                   <Text size="xs" ff="monospace" c="dimmed">
                     {d.s3_key}
                   </Text>

@@ -258,6 +258,13 @@ function Choices({ field, value, onChange }: { field: Field; value: string; onCh
 
 // Status badge used by tool rows, admin tables and audit outcomes.
 const tones = { ok: 'teal', bad: 'red', warn: 'orange', muted: 'gray', info: 'blue' } as const
+// P17 文件分級：誰能讀由 ACL 決定，分級決定內容能不能送給模型
+export const classification = {
+  public: { label: '公開', tone: 'muted', hint: '內容照送模型' },
+  internal: { label: '內部', tone: 'info', hint: '內容照送模型；身分證、卡號遮罩' },
+  confidential: { label: '機密', tone: 'warn', hint: '另遮罩手機、Email' },
+  restricted: { label: '限閱', tone: 'bad', hint: '內容不送模型，只給標題與連結' },
+} as const satisfies Record<string, { label: string; tone: keyof typeof tones; hint: string }>
 export function Badge({ tone, children }: { tone: keyof typeof tones; children: ReactNode }) {
   return <MBadge color={tones[tone]}>{children}</MBadge>
 }

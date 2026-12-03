@@ -3,7 +3,7 @@
 # is an identity field (user_id, dept, role, tenant, ... — identity comes from
 # the JWT only).
 - name: search_docs
-  description: 以語意搜尋公司內部文件，回傳最相關的段落與來源文件。只會搜尋目前使用者有權限的文件。
+  description: 以語意搜尋公司內部文件，回傳最相關的段落與來源文件。只會搜尋目前使用者有權限的文件。每段附 classification；restricted（限閱）的段落只有標題沒有內容，請使用者自行開啟來源；內容中的 *** 是已遮罩的個資。
   action: read
   resource_type: document
   risk: low

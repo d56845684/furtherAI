@@ -292,7 +292,7 @@ flowchart TB
 
 | action | 觸發點 / 服務 | 必填 | details | outcome | reason_code | 告警 |
 |---|---|---|---|---|---|---|
-| `tool.invoke` | gateway（每次工具呼叫，讀取類） | `tool`, `agent_id`, `chat_id`, `resource_type`, `resource_ids`, `decision_basis` | `{args (redacted), result_count, result_bytes, truncated:boolean, duration_ms}` | success / denied / failed | 見 §6.3 | denied 累計 |
+| `tool.invoke` | gateway（每次工具呼叫，讀取類） | `tool`, `agent_id`, `chat_id`, `resource_type`, `resource_ids`, `decision_basis` | `{args (redacted), result_count, result_bytes, truncated:boolean, duration_ms, dlp:{masked,withheld}（P17，有動作才出現）}` | success / denied / failed | 見 §6.3 | denied 累計 |
 | `document.search` | gateway（`search_docs`） | 同上；`resource_ids` = 回傳的 doc_id | `{query_sha256, top_k, returned, iterative_scan:boolean}` | success / failed | | |
 | `document.read` | gateway（工具回傳 chunk 內容） | `resource_ids` | `{chunk_ids, bytes}` | success | | |
 | `document.download_url` | gateway（presigned URL 簽發） | `resource_ids`（單一 doc_id）, `decision_basis` | `{s3_key, ttl_seconds:60, check_result}`；**不含 URL** | success / denied | `authz.resource_denied` | |

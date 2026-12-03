@@ -68,6 +68,7 @@ erDiagram
         text title
         text_arr allow_depts "GIN"
         text_arr allow_users "GIN"
+        text classification "P17 分級"
         bigint row_version "＋標準欄位"
     }
 
@@ -337,6 +338,7 @@ DDL 上這五個欄位仍寫 `DEFAULT`，只是為了讓 INSERT 語法不必列�
 | `doc_id` PK | 文件 ID；`kb.chunks.doc_id`、`audit.events.resource_ids` 用它 |
 | `s3_key` UK | S3 物件鍵；ingest 冪等鍵的一部分 |
 | `allow_depts text[]` / `allow_users text[]` | ACL；由路徑慣例給初值，之後以此表為準；GIN 索引 |
+| `classification` | P17 資料分級 `public / internal / confidential / restricted`（CHECK）；ingest 由路徑中的資料夾名給初值（預設 `internal`），只決定內容能否送模型，不影響可見性（migrations/0017） |
 
 ### 4.2 `kb` — 知識庫（audit：`chunks` 遮罩 `content`、排除 `embedding`）
 

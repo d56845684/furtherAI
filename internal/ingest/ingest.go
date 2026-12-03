@@ -21,6 +21,7 @@ import (
 	"google.golang.org/adk/model"
 
 	"github.com/ikala/agent-platform/internal/audit"
+	"github.com/ikala/agent-platform/internal/dlp"
 	"github.com/ikala/agent-platform/internal/httpx"
 	"github.com/ikala/agent-platform/internal/llm"
 )
@@ -29,11 +30,15 @@ import (
 //
 //	{tenant}/dept/{dept_id}/...  → allow_depts = [dept_id]
 //	{tenant}/users/{sub}/...     → allow_users = [sub]
+//
+// A folder named public / confidential / restricted anywhere below that sets
+// the initial classification (P17); otherwise internal. Admin edits win later.
 type ACL struct {
 	Tenant string
 	Depts  []string
 	Users  []string
 	Title  string
+	Class  string
 }
 
 var ErrBadKey = errors.New("key does not follow {tenant}/dept/{dept}/... or {tenant}/users/{sub}/...")
@@ -43,7 +48,12 @@ func ACLFromKey(key string) (ACL, error) {
 	if len(parts) < 4 || parts[0] == "" || parts[2] == "" {
 		return ACL{}, ErrBadKey
 	}
-	a := ACL{Tenant: parts[0], Title: parts[len(parts)-1], Depts: []string{}, Users: []string{}} // non-nil: columns are NOT NULL
+	a := ACL{Tenant: parts[0], Title: parts[len(parts)-1], Depts: []string{}, Users: []string{}, Class: dlp.Internal} // non-nil: columns are NOT NULL
+	for _, seg := range parts[3 : len(parts)-1] {
+		if l := strings.ToLower(seg); dlp.ValidLevel(l) {
+			a.Class = l
+		}
+	}
 	switch parts[1] {
 	case "dept":
 		a.Depts = []string{parts[2]}
@@ -212,13 +222,13 @@ func (s *Service) Ingest(ctx context.Context, ev Event) (docID string, err error
 	err = audit.WithContext(ctx, s.DB, ac, func(tx pgx.Tx) error {
 		// ACL only on first sight; later edits in the admin UI win (DESIGN §7)
 		if err := tx.QueryRow(ctx, `
-			INSERT INTO authz.document_acl (tenant_id, s3_key, title, allow_depts, allow_users, etag, size_bytes, content_type, ingested_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp())
+			INSERT INTO authz.document_acl (tenant_id, s3_key, title, allow_depts, allow_users, etag, size_bytes, content_type, ingested_at, classification)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp(), $9)
 			ON CONFLICT (s3_key) DO UPDATE
 			   SET etag = EXCLUDED.etag, size_bytes = EXCLUDED.size_bytes, content_type = EXCLUDED.content_type,
 			       ingested_at = EXCLUDED.ingested_at, title = coalesce(authz.document_acl.title, EXCLUDED.title)
 			RETURNING doc_id::text`,
-			acl.Tenant, key, acl.Title, acl.Depts, acl.Users, nullIfEmpty(meta.ETag), meta.Size, nullIfEmpty(meta.ContentType),
+			acl.Tenant, key, acl.Title, acl.Depts, acl.Users, nullIfEmpty(meta.ETag), meta.Size, nullIfEmpty(meta.ContentType), acl.Class,
 		).Scan(&docID); err != nil {
 			return fmt.Errorf("document_acl: %w", err)
 		}

@@ -14,7 +14,7 @@ import {
   type Role,
   type Subject,
 } from './api'
-import { Badge, dialog } from './ui'
+import { Badge, classification, dialog } from './ui'
 
 // Admin console: roles / subjects / document ACL / concepts / audit. Every
 // write goes through dialog.form({withReason}) so the audit reason is never
@@ -422,6 +422,33 @@ function Documents({ guard, opts }: Ctx) {
   const load = () =>
     guard(async () => setItems((await api.admin.get<Page<DocumentACL>>(`/v1/admin/documents?limit=200&prefix=${encodeURIComponent(prefix)}`)).items))
   useEffect(() => void load(), [prefix])
+  const classify = (d: DocumentACL) =>
+    guard(async () => {
+      const v = await dialog.form({
+        title: '文件分級',
+        body: (
+          <>
+            <div>{d.title || d.s3_key}</div>
+            <Mono>{d.s3_key}</Mono>
+          </>
+        ),
+        withReason: true,
+        confirmText: '儲存',
+        fields: [
+          {
+            name: 'level',
+            label: '分級（選一個）',
+            defaultValue: d.classification,
+            options: Object.entries(classification).map(([value, c]) => ({ value, label: c.label, hint: c.hint })),
+            pattern: /^(public|internal|confidential|restricted)$/,
+            hint: '限閱文件的內容不會送給模型；下一次檢索立即生效',
+          },
+        ],
+      })
+      if (!v) return
+      await api.admin.send('PATCH', `/v1/admin/documents/${d.doc_id}`, { classification: v.level, reason: v.reason })
+      await load()
+    })
   const edit = (d: DocumentACL, field: 'allow_depts' | 'allow_users') =>
     guard(async () => {
       const v = await dialog.form({
@@ -471,6 +498,7 @@ function Documents({ guard, opts }: Ctx) {
         <Table.Thead>
           <Table.Tr>
             <Table.Th w={70}>文件</Table.Th>
+            <Table.Th w={90}>分級</Table.Th>
             <Table.Th>部門</Table.Th>
             <Table.Th>使用者</Table.Th>
             <Table.Th>更新</Table.Th>
@@ -482,6 +510,11 @@ function Documents({ guard, opts }: Ctx) {
               <Table.Td title={d.doc_id}>
                 <div>{d.title || '—'}</div>
                 <Mono>{d.s3_key}</Mono>
+              </Table.Td>
+              <Table.Td>
+                <Link onClick={() => classify(d)}>
+                  <Badge tone={classification[d.classification].tone}>{classification[d.classification].label}</Badge>
+                </Link>
               </Table.Td>
               <Table.Td>
                 <Link onClick={() => edit(d, 'allow_depts')}>{d.allow_depts.join(', ') || '— 設定'}</Link>

@@ -201,6 +201,7 @@ flowchart LR
 - 回給前端的錯誤訊息不含 SQL、堆疊、內部主機名。
 - 日誌與 trace：遮罩 `Authorization`、cookie、presigned URL、PII（身分證、手機、Email regex）；LiteLLM callback 前執行 PII 遮罩。
 - Presigned URL 只在點擊時簽發、60 秒、不寫入任何 log。
+- DLP（P17）：gateway 在結果送往 bff／LiteLLM 之前遮罩——所有讀取工具遮身分證與卡號；`search_docs` 依 `document_acl.classification` 對 confidential 另遮手機／Email、對 restricted 整段抽掉只留標題。這一層讓外部模型（Gemini）拿不到原值，與下一條「遮罩 log 副本」目的不同。
 
 ### 4.7 高風險操作
 - `risk: high` 工具：閘道回 `confirmation_required` + nonce → 前端顯示工具名、完整參數、金額 → 使用者確認 → 前端帶 nonce 呼叫 BFF → 閘道 `GETDEL` 比對 `sub + args_sha256` → 執行。
@@ -258,7 +259,7 @@ flowchart LR
 | 資料 | 分類 | 傳輸加密 | 靜態加密 | 保留 | 刪除流程 |
 |---|---|---|---|---|---|
 | 對話紀錄（`chat`） | 機密 | TLS 1.2+ | RDS KMS | 依租戶政策，預設 1 年 | 使用者刪除請求 → 標記刪除 → 批次實體刪除；異動留在 `record_changes`（受稽核保存義務） |
-| 文件原文（S3） | 依文件 ACL；預設機密 | TLS | SSE-KMS，versioning | 由文件擁有者管理 | SFTPGo 刪除 → ingest 刪 `document_acl` → chunks cascade；S3 版本依 lifecycle 30 天後清除 |
+| 文件原文（S3） | 依 `document_acl.classification`（預設 internal；restricted 內容不送模型） | TLS | SSE-KMS，versioning | 由文件擁有者管理 | SFTPGo 刪除 → ingest 刪 `document_acl` → chunks cascade；S3 版本依 lifecycle 30 天後清除 |
 | Chunks / embedding | 同文件 | TLS | RDS KMS | 同文件 | 隨 `document_acl` cascade |
 | 權限資料（`authz`） | 機密 | TLS | RDS KMS | 永久（現況）；歷史在 `record_changes` | 人員離職 → `disabled = true`，不刪列 |
 | 稽核（`audit.*`） | 機密、完整性最高 | TLS | RDS KMS；S3 Object Lock + SSE-KMS | PG 13 個月；S3 7 年（法務確認） | **不可刪**；期限屆滿由 lifecycle 銷毀；個資刪除請求不適用（法定保存） |

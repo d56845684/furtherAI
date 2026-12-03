@@ -14,6 +14,7 @@ import (
 
 	"github.com/ikala/agent-platform/internal/audit"
 	"github.com/ikala/agent-platform/internal/auth"
+	"github.com/ikala/agent-platform/internal/dlp"
 	"github.com/ikala/agent-platform/internal/httpx"
 )
 
@@ -79,6 +80,7 @@ type DocumentACL struct {
 	Title      *string  `json:"title"`
 	AllowDepts []string `json:"allow_depts"`
 	AllowUsers []string `json:"allow_users"`
+	Class      string   `json:"classification"` // P17: public | internal | confidential | restricted
 	Stamp
 }
 
@@ -559,11 +561,11 @@ func (s *Service) putSubjectRoles(w http.ResponseWriter, r *http.Request, sub Su
 
 // ───────────────────────── documents ─────────────────────────
 
-const docCols = `doc_id::text, tenant_id, s3_key, title, allow_depts, allow_users, created_at, created_by, updated_at, updated_by, row_version`
+const docCols = `doc_id::text, tenant_id, s3_key, title, allow_depts, allow_users, classification, created_at, created_by, updated_at, updated_by, row_version`
 
 func scanDoc(row pgx.CollectableRow) (DocumentACL, error) {
 	var x DocumentACL
-	err := row.Scan(&x.DocID, &x.TenantID, &x.S3Key, &x.Title, &x.AllowDepts, &x.AllowUsers, &x.CreatedAt, &x.CreatedBy, &x.UpdatedAt, &x.UpdatedBy, &x.RowVersion)
+	err := row.Scan(&x.DocID, &x.TenantID, &x.S3Key, &x.Title, &x.AllowDepts, &x.AllowUsers, &x.Class, &x.CreatedAt, &x.CreatedBy, &x.UpdatedAt, &x.UpdatedBy, &x.RowVersion)
 	return x, err
 }
 
@@ -613,13 +615,17 @@ func (s *Service) patchDocument(w http.ResponseWriter, r *http.Request, sub Subj
 	var req struct {
 		AllowDepts *[]string `json:"allow_depts"`
 		AllowUsers *[]string `json:"allow_users"`
+		Class      *string   `json:"classification"`
 		Reason     string    `json:"reason"`
 	}
 	if err := httpx.DecodeJSON(r, &req); err != nil {
 		return bad(http.StatusBadRequest, "validation.invalid_params", err.Error())
 	}
-	if req.AllowDepts == nil && req.AllowUsers == nil {
+	if req.AllowDepts == nil && req.AllowUsers == nil && req.Class == nil {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "nothing to change")
+	}
+	if req.Class != nil && !dlp.ValidLevel(*req.Class) {
+		return bad(http.StatusBadRequest, "validation.invalid_params", "classification: "+strings.Join(dlp.Levels, " | "))
 	}
 	if (req.AllowDepts != nil && !allMatch(*req.AllowDepts, idRe, 200)) || (req.AllowUsers != nil && !allMatch(*req.AllowUsers, idRe, 1000)) {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "allow_depts (≤200) / allow_users (≤1000): ids of [a-zA-Z0-9_:@.-]")
@@ -634,8 +640,8 @@ func (s *Service) patchDocument(w http.ResponseWriter, r *http.Request, sub Subj
 	if err := reason(r.Context(), tx, req.Reason); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(r.Context(), `UPDATE authz.document_acl SET allow_depts = coalesce($3, allow_depts), allow_users = coalesce($4, allow_users) WHERE tenant_id = $1 AND doc_id = $2`,
-		sub.TenantID, x.DocID, req.AllowDepts, req.AllowUsers); err != nil {
+	if _, err := tx.Exec(r.Context(), `UPDATE authz.document_acl SET allow_depts = coalesce($3, allow_depts), allow_users = coalesce($4, allow_users), classification = coalesce($5, classification) WHERE tenant_id = $1 AND doc_id = $2`,
+		sub.TenantID, x.DocID, req.AllowDepts, req.AllowUsers, req.Class); err != nil {
 		return err
 	}
 	after, err := s.loadDoc(r.Context(), tx, sub.TenantID, x.DocID)
@@ -645,6 +651,7 @@ func (s *Service) patchDocument(w http.ResponseWriter, r *http.Request, sub Subj
 	if err := s.event(r.Context(), tx, sub, "acl.update", "document", []string{x.DocID}, map[string]any{
 		"allow_depts_before": x.AllowDepts, "allow_depts_after": after.AllowDepts,
 		"allow_users_before": x.AllowUsers, "allow_users_after": after.AllowUsers,
+		"classification_before": x.Class, "classification_after": after.Class,
 	}, req.Reason); err != nil {
 		return err
 	}

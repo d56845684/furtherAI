@@ -183,7 +183,9 @@ export type DocumentACL = Stamp & {
   title: string | null
   allow_depts: string[]
   allow_users: string[]
+  classification: Classification
 }
+export type Classification = 'public' | 'internal' | 'confidential' | 'restricted'
 export type Concept = Stamp & {
   id: string
   parent_id: string | null
@@ -205,6 +207,7 @@ export type MyDocument = {
   s3_key: string
   allow_depts: string[]
   allow_users: string[]
+  classification: Classification
   labels: Label[]
   updated_at: string
 }

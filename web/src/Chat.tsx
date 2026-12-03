@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ActionIcon, Button, Group, Loader, Paper, Text, Title, Tooltip } from '@mantine/core'
-import { ArrowUp, BarChart3, Check, Compass, Copy, FileText, Menu, Receipt, Search, Square, Undo2, Wrench } from 'lucide-react'
+import { ArrowUp, BarChart3, Check, Compass, Copy, FileText, Lock, Menu, Receipt, Search, Square, Undo2, Wrench } from 'lucide-react'
 import {
   ActionBarPrimitive,
   AssistantRuntimeProvider,
@@ -51,7 +51,8 @@ const agentLabel: Record<string, string> = { ops_assistant: '營運助理', doc_
 let seq = 0
 const nid = () => `m${++seq}`
 
-type ToolResult = { status?: string; reason_code?: string; resource_ids?: string[]; truncated?: boolean; citations?: { doc_id: string; title: string }[] }
+type Citation = { doc_id: string; title: string; classification?: string }
+type ToolResult = { status?: string; reason_code?: string; resource_ids?: string[]; truncated?: boolean; citations?: Citation[] }
 
 function fromHistory(m: HistoryMessage): Msg {
   if (m.author === 'user') return { id: m.id, role: 'user', content: [{ type: 'text', text: m.text }] }
@@ -180,7 +181,16 @@ export default function Chat({ chatId, onTurnDone, onMenu }: { chatId: string; o
                   const r = (p.result ?? {}) as ToolResult
                   const cites = r.citations ?? []
                   if (!cites.some((c) => c.doc_id === d.doc_id))
-                    parts[i] = { ...p, result: { ...r, citations: [...cites, { doc_id: String(d.doc_id), title: String(d.title ?? d.doc_id) }] } }
+                    parts[i] = {
+                      ...p,
+                      result: {
+                        ...r,
+                        citations: [
+                          ...cites,
+                          { doc_id: String(d.doc_id), title: String(d.title ?? d.doc_id), classification: d.classification as string | undefined },
+                        ],
+                      },
+                    }
                   break
                 }
               }
@@ -447,8 +457,14 @@ function SearchDocsTool(props: ToolCallMessagePartProps) {
             來源
           </Text>
           {cites.map((d) => (
-            <Tooltip key={d.doc_id} label={d.doc_id} withArrow>
-              <Button size="compact-xs" variant="default" leftSection={<FileText size={12} />} onClick={() => openDoc(d.doc_id)}>
+            <Tooltip key={d.doc_id} label={d.classification === 'restricted' ? '限閱文件：內容未提供給模型，請開啟原文' : d.doc_id} withArrow>
+              <Button
+                size="compact-xs"
+                variant="default"
+                color={d.classification === 'restricted' ? 'red' : undefined}
+                leftSection={d.classification === 'restricted' ? <Lock size={12} /> : <FileText size={12} />}
+                onClick={() => openDoc(d.doc_id)}
+              >
                 {d.title}
               </Button>
             </Tooltip>

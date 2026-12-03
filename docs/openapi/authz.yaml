@@ -1003,6 +1003,7 @@ components:
             s3_key: { type: string, example: t1/dept/sales/2026/q3-report.pdf }
             allow_depts: { type: array, items: { type: string }, example: [sales] }
             allow_users: { type: array, items: { type: string }, example: [] }
+            classification: { $ref: '#/components/schemas/Classification' }
         - $ref: '#/components/schemas/AuditStamp'
       example:
         doc_id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
@@ -1024,10 +1025,17 @@ components:
       properties:
         allow_depts: { type: array, items: { type: string }, maxItems: 200 }
         allow_users: { type: array, items: { type: string }, maxItems: 1000 }
+        classification: { $ref: '#/components/schemas/Classification' }
         reason: { $ref: '#/components/schemas/Reason' }
       example:
         allow_depts: [sales, finance]
         reason: 財務部需讀取 Q3 報告（主管核准信件 2026-11-24）
+
+    Classification:
+      type: string
+      enum: [public, internal, confidential, restricted]
+      description: P17 資料分級。只決定 search_docs 的內容能否送給模型（restricted 只留標題），誰能讀仍由 ACL 決定。
+      example: internal
 
     Reason:
       type: string

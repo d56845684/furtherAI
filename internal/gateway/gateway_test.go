@@ -325,3 +325,103 @@ func TestIntegrationSearchDocsRLS(t *testing.T) {
 		t.Fatalf("revocation not immediate: %v", r.ResourceIDs)
 	}
 }
+
+// P17: classification drives what the model may see. Same reader, three
+// documents: internal keeps the phone but loses the national id, confidential
+// loses both, restricted loses the content entirely — and the audit row counts it.
+func TestIntegrationDLP(t *testing.T) {
+	gwURL, adminURL := os.Getenv("TEST_GATEWAY_DATABASE_URL"), os.Getenv("TEST_ADMIN_DATABASE_URL")
+	if gwURL == "" || adminURL == "" {
+		t.Skip("TEST_GATEWAY_DATABASE_URL / TEST_ADMIN_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, gwURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	admin, err := pgx.Connect(ctx, adminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Close(context.Background()) })
+
+	run := httpx.NewUUID()[:8]
+	tenant, alice := "t_"+run, "alice_"+run
+	emb := llm.FakeEmbedder{D: 1024}
+	seed := audit.ForService("test", httpx.NewUUID())
+	docs := []struct{ key, class, text string }{
+		{tenant + "/dept/hr/contacts.md", "internal", "薪資窗口 王小明 0912-345-678 身分證 A123456789"},
+		{tenant + "/dept/hr/confidential/payroll.md", "confidential", "員工 李四 0987-654-321 li@example.com 卡號 4111 1111 1111 1111"},
+		{tenant + "/dept/hr/restricted/board.md", "restricted", "董事會 併購 代號 鳳凰 機密"},
+	}
+	ids := map[string]string{}
+	err = audit.WithContext(ctx, admin, seed, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO authz.subjects (id, tenant_id, dept_ids) VALUES ($1, $2, '{hr}')`, alice, tenant); err != nil {
+			return err
+		}
+		for _, d := range docs {
+			var id string
+			if err := tx.QueryRow(ctx, `INSERT INTO authz.document_acl (tenant_id, s3_key, title, allow_depts, classification) VALUES ($1, $2, $2, '{hr}', $3) RETURNING doc_id::text`,
+				tenant, d.key, d.class).Scan(&id); err != nil {
+				return err
+			}
+			ids[d.class] = id
+			v, _ := emb.Embed(ctx, []string{d.text})
+			if _, err := tx.Exec(ctx, `INSERT INTO kb.chunks (doc_id, tenant_id, seq, content, embedding) VALUES ($1, $2, 0, $3, $4::vector)`, id, tenant, d.text, pgvector.NewVector(v[0])); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = audit.WithContext(context.Background(), admin, seed, func(tx pgx.Tx) error {
+			_, _ = tx.Exec(context.Background(), `DELETE FROM authz.document_acl WHERE tenant_id = $1`, tenant)
+			_, _ = tx.Exec(context.Background(), `DELETE FROM authz.subjects WHERE tenant_id = $1`, tenant)
+			return nil
+		})
+	})
+	if _, err := admin.Exec(ctx, `INSERT INTO authz.document_acl (tenant_id, s3_key, allow_depts, classification) VALUES ($1, $1 || '/dept/hr/x.md', '{hr}', 'secret')`, tenant); err == nil {
+		t.Fatal("unknown classification accepted")
+	}
+
+	reg, _ := tools.Load("../../tools.yaml")
+	fa := &fakeAuthz{subjects: map[string]authz.Subject{"tok": {ID: alice, TenantID: tenant, DeptIDs: []string{"hr"}}}}
+	svc := &Service{DB: pool, BizDB: pool, Tools: reg, Authz: fa, Audit: audit.Logger{Service: "gateway", Version: "test"}}
+	svc.RegisterPlatform("search_docs", SearchDocs(emb))
+
+	rid := httpx.NewUUID()
+	resp, err := svc.Invoke(ctx, auth.Claims{}, "tok", rid, CallMeta{Channel: "agent"}, "search_docs", map[string]any{"query": "窗口 電話", "top_k": float64(5)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byDoc := map[string]map[string]any{}
+	for _, h := range resp.Result.([]any) {
+		m := h.(map[string]any)
+		byDoc[m["doc_id"].(string)] = m
+	}
+	if len(byDoc) != 3 || len(resp.ResourceIDs) != 3 {
+		t.Fatalf("expected all three documents (ACL allows), got %v", resp.ResourceIDs)
+	}
+	internal, conf, restr := byDoc[ids["internal"]]["content"].(string), byDoc[ids["confidential"]]["content"].(string), byDoc[ids["restricted"]]["content"].(string)
+	if internal != "薪資窗口 王小明 0912-345-678 身分證 ***" {
+		t.Errorf("internal: %q", internal)
+	}
+	if conf != "員工 李四 *** *** 卡號 ***" {
+		t.Errorf("confidential: %q", conf)
+	}
+	if restr != withheldNote || byDoc[ids["restricted"]]["classification"] != "restricted" || byDoc[ids["restricted"]]["title"] == "" {
+		t.Errorf("restricted: %v", byDoc[ids["restricted"]])
+	}
+	var masked, withheld int
+	if err := admin.QueryRow(ctx, `SELECT (details->'dlp'->>'masked')::int, (details->'dlp'->>'withheld')::int FROM audit.events WHERE action='tool.invoke' AND request_id=$1::uuid`, rid).Scan(&masked, &withheld); err != nil {
+		t.Fatalf("audit dlp details: %v", err)
+	}
+	if masked != 4 || withheld != 1 {
+		t.Fatalf("audit dlp: masked=%d withheld=%d", masked, withheld)
+	}
+}

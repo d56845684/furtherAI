@@ -110,6 +110,14 @@ python3 scripts/kb-import.py --manifest deploy/ontology/<kb>-manifest.csv --sftp
 
 xls / xlsx / pptx / 圖片不會被 ingest（沒有文字層），manifest 會列出跳過的檔案。
 
+## 4b. 文件分級與 DLP
+
+把檔案放進名為 `confidential/` 或 `restricted/` 的子資料夾（例如 `t1/dept/hr/restricted/salary.xlsx`）ingest 就會帶上分級，其他預設 `internal`；後台「文件 ACL」可改（需理由）。效果：所有工具結果的身分證、卡號一律 `***`；confidential 文件再遮手機與 Email；restricted 文件只回標題與來源，內容不送模型，對話裡的引用是鎖頭，點開仍可下載原文。稽核 `tool.invoke.details.dlp` 記遮了幾個、抽了幾段。
+
+```sh
+curl -X PATCH -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d '{"classification":"restricted","reason":"董事會文件 SEC-3"}' localhost:20080/v1/admin/documents/<doc_id>
+```
+
 ## 5. 加入資料：訂單工具與指標
 
 `query_orders` 是固定 SQL + RLS（不同部門看到不同訂單）。指標是 `kind=metric` 的概念，帶一段認證過的 SELECT（`mapping.sql`，具名參數 `:name`）；對營運助理問「各狀態的訂單各有幾筆、總金額多少」會走 `search_terms` → `run_metric`。Agent 不能自己寫 SQL：含 `DELETE`／`;`／註解的指標建不起來，執行時交易是 READ ONLY。

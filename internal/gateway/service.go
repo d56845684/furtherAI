@@ -19,6 +19,7 @@ import (
 	"github.com/ikala/agent-platform/internal/audit"
 	"github.com/ikala/agent-platform/internal/auth"
 	"github.com/ikala/agent-platform/internal/authz"
+	"github.com/ikala/agent-platform/internal/dlp"
 	"github.com/ikala/agent-platform/internal/tools"
 )
 
@@ -47,6 +48,8 @@ type Invocation struct {
 type Result struct {
 	Data        any
 	ResourceIDs []string
+	Masked      int // P17: tokens the handler already masked (per-document levels)
+	Withheld    int // P17: items whose content the handler withheld (restricted documents)
 }
 
 type Handler func(ctx context.Context, tx pgx.Tx, in Invocation) (Result, error)
@@ -180,6 +183,15 @@ func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID st
 		return err
 	})
 
+	// 4b. DLP (P17): the model never needs national IDs or card numbers, so every
+	// read result gets the base mask; per-document levels are applied by the
+	// handler (search_docs) and the count lands in the audit event.
+	if runErr == nil {
+		var n int
+		res.Data, n = dlp.MaskAny(res.Data, dlp.Internal)
+		res.Masked += n
+	}
+
 	// 6. audit (platform PG). Written in its own transaction because BizDB may
 	// be another instance; for read tools a lost result is harmless, and a
 	// failed audit write still fails the call (fail closed).
@@ -194,6 +206,9 @@ func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID st
 	if runErr != nil {
 		ev.Outcome, ev.ReasonCode = audit.OutcomeFailed, CodeToolFailed
 		ev.Details["error"] = runErr.Error()
+	}
+	if res.Masked > 0 || res.Withheld > 0 {
+		ev.Details["dlp"] = map[string]any{"masked": res.Masked, "withheld": res.Withheld}
 	}
 	if err := audit.WithContext(ctx, s.DB, ac, func(tx pgx.Tx) error {
 		_, err := s.Audit.Log(ctx, tx, ev)

@@ -405,6 +405,7 @@ type MyDocument struct {
 	S3Key      string   `json:"s3_key"`
 	AllowDepts []string `json:"allow_depts"`
 	AllowUsers []string `json:"allow_users"`
+	Class      string   `json:"classification"`
 	Labels     []Label  `json:"labels"`
 	UpdatedAt  string   `json:"updated_at"`
 }
@@ -417,7 +418,7 @@ const readable = `($2 = ANY (a.allow_users) OR a.allow_depts && $3::text[])`
 // myDocuments: what the caller can read, with labels.
 func (s *Service) myDocuments(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
 	rows, _ := tx.Query(r.Context(), `
-		SELECT a.doc_id::text, a.title, a.s3_key, a.allow_depts, a.allow_users, a.updated_at::text,
+		SELECT a.doc_id::text, a.title, a.s3_key, a.allow_depts, a.allow_users, a.classification, a.updated_at::text,
 		       coalesce((SELECT json_agg(json_build_object('concept_id', l.concept_id, 'source', l.source) ORDER BY l.source, l.concept_id)
 		                   FROM kb.doc_labels l WHERE l.doc_id = a.doc_id), '[]'::json)
 		  FROM authz.document_acl a
@@ -426,7 +427,7 @@ func (s *Service) myDocuments(w http.ResponseWriter, r *http.Request, sub Subjec
 	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (MyDocument, error) {
 		var x MyDocument
 		var labels []byte
-		err := row.Scan(&x.DocID, &x.Title, &x.S3Key, &x.AllowDepts, &x.AllowUsers, &x.UpdatedAt, &labels)
+		err := row.Scan(&x.DocID, &x.Title, &x.S3Key, &x.AllowDepts, &x.AllowUsers, &x.Class, &x.UpdatedAt, &labels)
 		if err == nil {
 			err = json.Unmarshal(labels, &x.Labels)
 		}
