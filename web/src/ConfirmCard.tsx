@@ -9,7 +9,7 @@ export type Confirmation = {
   args: Record<string, unknown>
   summary?: string
   expires_at?: string
-  decided?: 'approve' | 'reject'
+  decided?: 'approve' | 'reject' | 'awaiting'
 }
 
 export default function ConfirmCard({ c, onDecide }: { c: Confirmation; onDecide: (nonce: string, d: 'approve' | 'reject', tool: string) => void }) {
@@ -41,7 +41,7 @@ export default function ConfirmCard({ c, onDecide }: { c: Confirmation; onDecide
       </Table>
       {c.decided ? (
         <Text size="sm" c="dimmed">
-          {c.decided === 'approve' ? '已確認執行' : '已拒絕'}
+          {c.decided === 'approve' ? '已確認執行' : c.decided === 'awaiting' ? '已確認，等待第二人核准（結果見「待核准」頁）' : '已拒絕'}
         </Text>
       ) : expired ? (
         <Text size="sm" c="dimmed">

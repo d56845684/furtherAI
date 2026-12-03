@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -183,5 +184,208 @@ func TestIntegrationApprovals(t *testing.T) {
 	var d *authz.Denied
 	if !errors.As(err, &d) {
 		t.Fatalf("revoked grant: %v", err)
+	}
+}
+
+// P16: amount caps and the second approver, against real PG. alice (sales)
+// requests refunds; boss holds platform_admin (tools.yaml approver_roles for
+// refund_order); bob is a bystander.
+func TestIntegrationSecondApprover(t *testing.T) {
+	gwURL, adminURL := os.Getenv("TEST_GATEWAY_DATABASE_URL"), os.Getenv("TEST_ADMIN_DATABASE_URL")
+	if gwURL == "" || adminURL == "" {
+		t.Skip("TEST_GATEWAY_DATABASE_URL / TEST_ADMIN_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, gwURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	admin, err := pgx.Connect(ctx, adminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Close(context.Background()) })
+
+	run := httpx.NewUUID()[:8]
+	tenant, alice, boss, bob, refunder := "t_"+run, "alice_"+run, "boss_"+run, "bob_"+run, "refunder_"+run
+	seed := audit.ForService("test", httpx.NewUUID())
+	orders := map[string]string{} // name → id
+	if err := audit.WithContext(ctx, admin, seed, func(tx pgx.Tx) error {
+		for _, q := range []struct {
+			sql  string
+			args []any
+		}{
+			{`INSERT INTO authz.subjects (id, tenant_id, dept_ids) VALUES ($1, $4, '{sales}'), ($2, $4, '{it}'), ($3, $4, '{hr}')`, []any{alice, boss, bob, tenant}},
+			{`INSERT INTO authz.roles (id, tenant_id) VALUES ($1, $2), ('platform_admin', $2) ON CONFLICT DO NOTHING`, []any{refunder, tenant}},
+			{`INSERT INTO authz.role_permissions (role_id, tool, action) VALUES ($1, 'refund_order', 'write')`, []any{refunder}},
+			{`INSERT INTO authz.subject_roles (subject_id, role_id) VALUES ($1, $3), ($1, 'platform_admin'), ($2, 'platform_admin')`, []any{alice, boss, refunder}}, // alice is an approver too: four eyes still bars her own call
+		} {
+			if _, err := tx.Exec(ctx, q.sql, q.args...); err != nil {
+				return err
+			}
+		}
+		for name, amount := range map[string]int{"big": 95000, "huge": 150000, "big2": 95000, "big3": 95000, "cap": 95000, "small": 1200, "rev": 20000} {
+			var id string
+			if err := tx.QueryRow(ctx, `INSERT INTO business.orders (tenant_id, dept_id, owner_id, customer_id, amount, status) VALUES ($1,'sales',$2,$3,$4,'paid') RETURNING id::text`, tenant, alice, name, amount).Scan(&id); err != nil {
+				return err
+			}
+			orders[name] = id
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = audit.WithContext(context.Background(), admin, seed, func(tx pgx.Tx) error {
+			_, _ = tx.Exec(context.Background(), `DELETE FROM business.orders WHERE tenant_id = $1`, tenant)
+			_, _ = tx.Exec(context.Background(), `DELETE FROM gw.approvals WHERE tenant_id = $1`, tenant)
+			_, _ = tx.Exec(context.Background(), `DELETE FROM authz.subjects WHERE tenant_id = $1`, tenant)
+			_, _ = tx.Exec(context.Background(), `DELETE FROM authz.roles WHERE id = $1`, refunder)
+			return nil
+		})
+	})
+
+	reg, _ := tools.Load("../../tools.yaml")
+	fa := &fakeAuthz{subjects: map[string]authz.Subject{"tok-alice": {ID: alice, TenantID: tenant, DeptIDs: []string{"sales"}, Roles: []string{refunder}}}, deny: map[string]*authz.Denied{}}
+	svc := &Service{DB: pool, BizDB: pool, Tools: reg, Authz: fa, Audit: audit.Logger{Service: "gateway", Version: "test"}}
+	svc.Register("refund_order", RefundOrder)
+	meta := CallMeta{Channel: "agent", AgentID: "ops_assistant", ChatID: httpx.NewUUID()}
+	claims := map[string]auth.Claims{alice: {Subject: alice, Tenant: tenant, Depts: []string{"sales"}}, boss: {Subject: boss, Tenant: tenant}, bob: {Subject: bob, Tenant: tenant}}
+	expectFailure := func(name string, err error, code string) {
+		t.Helper()
+		var f *Failure
+		if !errors.As(err, &f) || f.Code != code {
+			t.Fatalf("%s: want %s, got %v", name, code, err)
+		}
+	}
+	request := func(order string, amount float64) (*InvokeResponse, error) {
+		return svc.Invoke(ctx, claims[alice], "tok-alice", httpx.NewUUID(), meta, "refund_order", map[string]any{"order_id": orders[order], "amount": amount})
+	}
+	confirm := func(nonce string) (*InvokeResponse, error) {
+		return svc.Confirm(ctx, claims[alice], "tok-alice", httpx.NewUUID(), CallMeta{Channel: "web"}, "refund_order", ConfirmRequest{Nonce: nonce, Decision: "approve"})
+	}
+	decide := func(who, id, decision, why string) (*InvokeResponse, error) {
+		return svc.Decide(ctx, claims[who], httpx.NewUUID(), CallMeta{Channel: "web", ClientIP: "10.0.0.9"}, id, DecideRequest{Decision: decision, Justification: why})
+	}
+	orderStatus := func(name string) string {
+		var s string
+		_ = admin.QueryRow(ctx, `SELECT status FROM business.orders WHERE id = $1`, orders[name]).Scan(&s)
+		return s
+	}
+	approvalStatus := func(id string) string {
+		var s string
+		_ = admin.QueryRow(ctx, `SELECT status FROM gw.approvals WHERE id = $1`, id).Scan(&s)
+		return s
+	}
+
+	// 1. per-call cap: refused before any card, audited as a denial
+	_, err = request("huge", 150000)
+	expectFailure("per-call", err, CodeLimitPerCall)
+	var limitEvents int
+	_ = admin.QueryRow(ctx, `SELECT count(*) FROM audit.events WHERE action='tool.limit' AND outcome='denied' AND reason_code=$1 AND actor_id=$2`, CodeLimitPerCall, "user:"+alice).Scan(&limitEvents)
+	if limitEvents != 1 {
+		t.Fatalf("tool.limit events: %d", limitEvents)
+	}
+
+	// 2. above the threshold: the requester's confirmation parks the row, nothing executes
+	big, err := request("big", 95000)
+	if err != nil || big.Status != "confirmation_required" || !strings.Contains(big.Summary, "第二人") {
+		t.Fatalf("request big: %+v %v", big, err)
+	}
+	parked, err := confirm(big.Nonce)
+	if err != nil || parked.Status != "awaiting_approver" || parked.ExpiresAt == nil || time.Until(*parked.ExpiresAt) < time.Hour {
+		t.Fatalf("confirm big: %+v %v", parked, err)
+	}
+	if orderStatus("big") != "paid" || approvalStatus(big.ApprovalID) != "awaiting_approver" {
+		t.Fatalf("executed without approver: order=%s approval=%s", orderStatus("big"), approvalStatus(big.ApprovalID))
+	}
+
+	// 3. inbox: requester sees it but cannot decide; boss can; bob sees nothing
+	find := func(items []Approval, id string) *Approval {
+		for i := range items {
+			if items[i].ID == id {
+				return &items[i]
+			}
+		}
+		return nil
+	}
+	mine, _ := svc.ListApprovals(ctx, claims[alice])
+	theirs, _ := svc.ListApprovals(ctx, claims[boss])
+	none, _ := svc.ListApprovals(ctx, claims[bob])
+	if a := find(mine, big.ApprovalID); a == nil || a.CanDecide || a.Amount == nil || *a.Amount != 95000 {
+		t.Fatalf("alice's view: %+v", a)
+	}
+	if a := find(theirs, big.ApprovalID); a == nil || !a.CanDecide || a.SubjectID != alice {
+		t.Fatalf("boss's view: %+v", a)
+	}
+	if find(none, big.ApprovalID) != nil {
+		t.Fatal("bob sees an approval he cannot decide")
+	}
+
+	// 4. who may decide
+	_, err = decide(alice, big.ApprovalID, "approve", "me")
+	expectFailure("self approval", err, CodeSelfApproval)
+	_, err = decide(bob, big.ApprovalID, "approve", "why not")
+	expectFailure("not approver", err, CodeNotApprover)
+	_, err = decide(boss, big.ApprovalID, "approve", "")
+	expectFailure("no justification", err, "validation.invalid_params")
+	_, err = decide(boss, httpx.NewUUID(), "approve", "x")
+	expectFailure("unknown id", err, CodeApprovalNotFound)
+
+	// 5. boss approves → executed as alice (RLS), actor boss (audit)
+	ok, err := decide(boss, big.ApprovalID, "approve", "FIN-42 customer churn")
+	if err != nil || ok.Status != "ok" || ok.ApprovalID != big.ApprovalID {
+		t.Fatalf("approve: %+v %v", ok, err)
+	}
+	if m, _ := ok.Result.(map[string]any); m["refunded"] != true {
+		t.Fatalf("result: %+v", ok.Result)
+	}
+	if orderStatus("big") != "refunded" || approvalStatus(big.ApprovalID) != "executed" {
+		t.Fatalf("after approve: order=%s approval=%s", orderStatus("big"), approvalStatus(big.ApprovalID))
+	}
+	var approverID, changeApproval string
+	var decided, invoked int
+	_ = admin.QueryRow(ctx, `SELECT approver_id FROM gw.approvals WHERE id = $1`, big.ApprovalID).Scan(&approverID)
+	_ = admin.QueryRow(ctx, `SELECT count(*) FILTER (WHERE action='tool.approval.approved' AND justification='FIN-42 customer churn'),
+	                                count(*) FILTER (WHERE action='tool.invoke' AND details->>'on_behalf_of'=$2 AND details->>'approval_id'=$3)
+	                           FROM audit.events WHERE actor_id = $1`, "user:"+boss, alice, big.ApprovalID).Scan(&decided, &invoked)
+	_ = admin.QueryRow(ctx, `SELECT approval_id::text FROM audit.record_changes WHERE table_name='business.orders' AND new_row->>'id'=$1 AND op='UPDATE' ORDER BY id DESC LIMIT 1`, orders["big"]).Scan(&changeApproval)
+	if approverID != boss || decided != 1 || invoked != 1 || changeApproval != big.ApprovalID {
+		t.Fatalf("audit: approver=%s decided=%d invoked=%d change.approval_id=%s", approverID, decided, invoked, changeApproval)
+	}
+	_, err = decide(boss, big.ApprovalID, "approve", "again")
+	expectFailure("decide twice", err, CodeNotAwaiting)
+
+	// 6. rolling daily cap counts executed AND still-awaiting rows (95000 ×3 = 285000; a 4th would pass 300000)
+	big2, _ := request("big2", 95000)
+	_, _ = confirm(big2.Nonce)
+	big3, _ := request("big3", 95000)
+	_, _ = confirm(big3.Nonce)
+	_, err = request("cap", 95000)
+	expectFailure("daily cap", err, CodeLimitPerDay)
+
+	// 7. approver rejects → nothing runs, row rejected with the approver's reason, and it no longer counts toward the cap
+	r, err := decide(boss, big2.ApprovalID, "reject", "duplicate claim")
+	if err != nil || r.Status != "rejected" || orderStatus("big2") != "paid" || approvalStatus(big2.ApprovalID) != "rejected" {
+		t.Fatalf("reject: %+v %v order=%s", r, err, orderStatus("big2"))
+	}
+	small, _ := request("small", 1200) // below the threshold: runs directly on the requester's confirmation
+	if direct, err := confirm(small.Nonce); err != nil || direct.Status != "ok" || orderStatus("small") != "refunded" {
+		t.Fatalf("small refund: %+v %v", direct, err)
+	}
+
+	// 8. requester lost the grant between confirm and approval → refused, row failed
+	rev, _ := request("rev", 20000)
+	_, _ = confirm(rev.Nonce)
+	_ = audit.WithContext(ctx, admin, seed, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM authz.subject_roles WHERE subject_id = $1`, alice)
+		return err
+	})
+	_, err = decide(boss, rev.ApprovalID, "approve", "late")
+	expectFailure("revoked requester", err, CodeDeniedOnApprove)
+	if orderStatus("rev") != "paid" || approvalStatus(rev.ApprovalID) != "failed" {
+		t.Fatalf("revoked: order=%s approval=%s", orderStatus("rev"), approvalStatus(rev.ApprovalID))
 	}
 }

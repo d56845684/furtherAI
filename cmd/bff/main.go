@@ -139,6 +139,7 @@ func main() {
 	chat.Routes(mux, bff.RequireUser(verifier, oidcLogin))
 	(&bff.MCP{Chat: chat}).Routes(mux, bff.RequireUser(verifier, oidcLogin))
 	bff.AdminProxy(mux, mustEnv("AUTHZ_URL"), bff.RequireUser(verifier, oidcLogin))
+	bff.GatewayProxy(mux, mustEnv("GATEWAY_URL"), httpx.Getenv("SERVICE_TOKEN"), bff.RequireUser(verifier, oidcLogin))
 	if dir := httpx.Getenv("WEB_DIR"); dir != "" {
 		mux.Handle("/", bff.SPA(dir)) // built React app; API/auth routes above take precedence
 	}

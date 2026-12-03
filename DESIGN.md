@@ -753,6 +753,7 @@ Secrets           : AWS Secrets Manager + IRSA（每個 Pod 各自的 IAM role�
 | P13 | 企業問卷第一頁：SCIM 2.0 佈建（使用者／群組→部門）、API 金鑰 scope 與 IP 允許清單、session 閒置逾時 | IdP 停用使用者後下一次請求 403；scope 外的工具 `authz.scope_denied`；閒置超過 2h 回 401 |
 | P14 | 正式環境可部署：服務間 mTLS（env 驅動、憑證熱重載、gateway 以 `CN=bff` 取代 service token）、密鑰 `*_FILE`（secret store／KMS 解開後掛檔）、bff 簽章金鑰多塊 PEM 輪替且多副本共用（https 未設即啟動失敗） | 沒帶 client 憑證連不上 authz／gateway；`SERVICE_TOKEN` 留空時 gateway 仍採信 bff 的上下文 header；bff 重啟後 JWKS kid 不變 |
 | P15 | 回答品質可驗收：`scripts/eval.py` 評測集（真實對話 API + LLM 評審 + 引用命中 + baseline 回歸，exit 2），客戶題庫在 `deploy/eval/`（不進版控）；評測集第一次跑就抓到三個 bug：P13 的回歸（OIDC `scope` 被當工具 scope，網頁使用者沒有工具 → 改用 `tool_scope` claim）、Gemini 要求回傳 `thought_signature`（LiteLLM 轉接層現在原樣帶回）、工具呼叫上限計數器是程序共用而非每次 invocation（累積 20 次後所有對話都沒工具 → 計數器放進 run context） | 同一份 CSV 兩次跑分數差在容忍值內；改壞 prompt 時 exit 2 |
+| P16 | 審批流程（待決 #1 落地）：`tools.yaml limits`（單筆上限、24 小時累計上限、`second_approver_above` + `approver_roles`）；超過門檻的高風險呼叫在申請人確認後進 `awaiting_approver`，由另一位具核准角色者在「待核准」頁核准（理由必填）才執行；gateway 核准時以 SQL 複核申請人仍有授權，再以申請人的 RLS 上下文執行、核准人為稽核 actor；DB CHECK 禁止自己核准自己 | 單筆或 24 小時累計超限 → 403 且 `tool.limit` 事件，卡片不出現；50000 元退款確認後訂單仍是 paid，admin 核准後才 refunded，`record_changes.approval_id`／`tool.invoke.details.on_behalf_of` 可對上；申請人拒絕自己、非核准角色、重複核准、核准前被撤權各自回對應 reason_code |
 | P11 | Ontology Metric：`kind=metric` 概念帶一段認證過的 SELECT（`mapping.sql`，具名參數 `:name`），ops_assistant 用 `run_metric` 執行；LLM 只能選指標、填參數 | 同一個指標不同部門的人跑出不同數字（RLS）；含 DELETE / `;` / 註解的 SQL 無法建立；交易 READ ONLY |
 | 之後 | 多 Agent（ADK sub-agents）、ReBAC（OpenFGA）、混合檢索（pgvector + 全文搜尋）、SQS 佇列、評測 | 依需求 |
 
@@ -988,6 +989,7 @@ Langfuse 裡的 prompt 與工具結果是**經過 RLS 過濾後的真實業務�
 | Langfuse v4 events-only | 自架 v4.86 預設 events-only：`/api/public/traces` 等舊讀取 API 停用，讀取用 `/api/public/v2/observations`（或 UI）；資料在 ClickHouse `events_core` / `events_full` | 06-observability |
 | 文件匯入（P1 實作） | SFTPGo S3 使用者的 `key_prefix` = `{tenant}/dept/{dept}/`，Event Manager HTTP action 送 `FsPath`（即 S3 key）到 ingest；webhook 以 **靜態 `X-Ingest-Token`** 驗證（SFTPGo 無法算 HMAC；重放由 `s3_key+etag` 冪等吸收）；P1 只解析 text/markdown，PDF/DOCX 待加 parser；失敗進 `kb.ingest_failures`，`POST /v1/failures/{id}/retry` 重跑 | internal/ingest、scripts/seed-docs.sh |
 | 文件下載 URL | gateway `GET /v1/documents/{id}/url`：authz `/v1/check` → 以 **瀏覽器可達的 endpoint**（`S3_PUBLIC_ENDPOINT`）簽 60 秒 presigned GET；拒絕一律 404；URL 本身不進稽核 | internal/gateway/documents.go |
+| 第二人核准（P16 實作） | 沿用 `gw.approvals` 一張表，不另建審批表：申請人確認 = 原本的 `/confirm`；超過 `limits.second_approver_above` 時列改 `awaiting_approver`、`expires_at` 延為 24 小時；核准 = 單一條件式 `UPDATE … WHERE status='awaiting_approver' AND expires_at>now() AND subject_id<>$approver`，兩位核准人搶同一列只有一人成功。核准人身分由 gateway 直接讀 `authz.subject_roles`（`approver_roles` 是工具層設定，不是 authz 的 tool/action 權限）；申請人授權以 `subject_roles ⋈ role_permissions` 複核，政策本體仍在 authz。執行時 `app.user_id`／`dept_ids` 是申請人（RLS），`actor_id` 是核准人（稽核），`details.on_behalf_of` 記申請人。每日累計把未決列也算進去，避免同時開多張卡片繞過。權限變更雙人控管（待決 #3）**尚未做**，可沿用同一模式 | internal/gateway/approvals.go、migrations/0016 |
 | 高風險確認（P2 實作） | `gw.approvals` 是唯一的一次性閘門：確認 = 單一條件式 `UPDATE … WHERE nonce_sha256=$1 AND subject_id=$2 AND tool=$3 AND status='pending' AND expires_at>now()`，PG 原子性保證不可重放；**不另存 Valkey `confirm:{nonce}`**（與 §10 步驟 5 的描述不同，少一個儲存點）。nonce 只存雜湊；前端回送的 args 只用來與 `args_sha256` 比對，不符即標記 failed；確認時**重新 `/v1/authorize`**；執行交易帶 `app.approval_id`，`business.orders` 的 UPDATE policy `WITH CHECK` 以此強制 | internal/gateway/approvals.go |
 | 確認後的回覆 | bff `POST /v1/chats/{id}/confirm` 回 JSON（工具結果），不是 SSE 續接 Agent 回合（與 docs/02-api §6 不同）；要讓 LLM 轉述結果是下一輪對話。頁面重新整理後待確認卡片不會重現（nonce 5 分鐘內過期），`pending_confirmation` 未實作 | internal/bff/chat.go |
 | trace 與稽核的關聯 | `audit.events.trace_id` = OTel trace id（gateway / authz 從 span context 取得）；`message.start` 的 `trace_id` 同一值，前端回饋評分用 | 06-observability |
@@ -1015,7 +1017,7 @@ Langfuse 裡的 prompt 與工具結果是**經過 RLS 過濾後的真實業務�
 
 | # | 問題 | 建議預設 | 誰決定 |
 |---|---|---|---|
-| 1 | 高風險工具是否要金額上限 / 每日累計上限 / 第二人核准？ | P2 先做單筆上限（`tools.yaml` 的 `limits`），第二人核准視業務需求 | 產品 + 財務 |
+| 1 | ~~高風險工具是否要金額上限 / 每日累計上限 / 第二人核准？~~ **P16 已做**：三者都在 `tools.yaml limits`，門檻值（`refund_order` 10 萬／30 萬／1 萬）是示範值，正式值仍要產品 + 財務拍板 | — | 產品 + 財務（只剩數字） |
 | 2 | LiteLLM fallback 到 Gemini 會把資料送出 AWS；是否允許？是否依租戶 / 資料分類限制？ | 預設 **不啟用** 跨供應商 fallback，改為 Bedrock 內兩個模型互為備援；需要 Gemini 時以租戶白名單開啟 | 資安 + 法遵 |
 | 3 | 權限變更（角色指派、ACL）是否需要雙人控管？ | 平台管理員角色的指派需雙人；一般 ACL 不需 | 資安 |
 | 4 | `authz.subjects.dept_ids` 真實來源：IdP SCIM 還是管理後台？ | IdP 為準；管理後台只能改「平台內自訂群組」，不能改部門 | IT |

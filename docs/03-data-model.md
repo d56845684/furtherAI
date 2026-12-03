@@ -139,9 +139,12 @@ erDiagram
         text args_sha256
         jsonb args_redacted
         text nonce_sha256 UK
-        text status "pending→confirmed→executed"
+        text status "pending→confirmed→[awaiting_approver→]executed"
+        numeric amount "P16 limits.amount_field"
+        text approver_id "P16 第二人 ≠ subject_id"
         timestamptz expires_at
         timestamptz confirmed_at
+        timestamptz approved_at
         timestamptz executed_at
         text justification
         uuid request_id
@@ -370,6 +373,7 @@ RLS：三張表 `FORCE`，`bff_svc` 只能存取 `user_id = app.user_id`（含 `
 | 欄位 | 說明 |
 |---|---|
 | `id` PK | **= `approval_id`**，寫進 `record_changes` / `events` 的 `approval_id` |
+| `amount`、`approver_id`、`approved_at`、`approver_justification`（P16，0016） | `amount` = `tools.yaml limits.amount_field` 的值，每日累計以它加總；`approver_id` 是第二人（CHECK ≠ `subject_id`），狀態多一個 `awaiting_approver`（`expires_at` 此時改為確認後 24 小時）。`agent_gateway` 同時取得 `authz.subject_roles`、`authz.role_permissions` 的 SELECT，核准時複核申請人授權 |
 | `subject_id` FK | 被要求確認的人；執行時必須等於目前 actor |
 | `args_sha256` / `args_redacted` | 參數雜湊（確認時比對）/ 顯示在確認卡片的遮罩參數 |
 | `nonce_sha256` UK | 不存原始 nonce |
@@ -415,7 +419,7 @@ RLS：三張表 `FORCE`，`bff_svc` 只能存取 `user_id = app.user_id`（含 `
 | `kb.chunks` | HNSW `(embedding vector_cosine_ops)`、`(doc_id)`、`(tenant_id)`、UNIQUE `(doc_id, seq)` | 向量檢索（搭配 `hnsw.iterative_scan = relaxed_order`）、刪文件、依租戶分區的退場路徑 |
 | `chat.chats` | `(user_id, last_event_at DESC) WHERE deleted_at IS NULL` | 對話列表 |
 | `chat.events` | `(chat_id, event_time)`、`(invocation_id)` | 重建對話、對應一次提問 |
-| `gw.approvals` | `(subject_id, requested_at DESC)`、`(expires_at) WHERE status='pending'` | 使用者的待確認、過期清理 |
+| `gw.approvals` | `(subject_id, requested_at DESC)`、`(expires_at) WHERE status='pending'`、`(tenant_id, expires_at) WHERE status='awaiting_approver'` | 使用者的待確認、24 小時累計、核准收件匣、過期清理 |
 | `audit.record_changes` | `(table_name, row_pk, occurred_at)`、`(actor_id, occurred_at)`、`(request_id)`、`(tx_id)` | 「這一列的歷史」、「這個人改過什麼」、還原一次請求、同一 transaction 的所有異動 |
 | `audit.events` | `(actor_id, occurred_at)`、`(category, action, occurred_at)`、GIN `(resource_ids)`、`(request_id)`、`(chat_id, occurred_at)` | 「這份文件被誰讀過」、拒絕率、對話的事件 |
 
@@ -432,7 +436,7 @@ RLS：三張表 `FORCE`，`bff_svc` 只能存取 `user_id = app.user_id`（含 `
 | `migrator` | LOGIN；owner of authz/kb/chat/gw；member of `audit_owner` | DDL | DDL | DDL + ops policy | DDL | DDL、`enable`、`ensure_partitions`、`check_coverage`；**仍不能 UPDATE/DELETE 稽核列** |
 | `audit_owner` | NOLOGIN；owner of `audit` schema 與所有稽核函式 | — | — | — | — | 全部（透過 SECURITY DEFINER 函式代行） |
 | `authz_svc` | LOGIN | SELECT/INSERT/UPDATE/DELETE 全部表 | — | — | — | `set_context`、`log_event` |
-| `agent_gateway` | LOGIN、NOBYPASSRLS | SELECT `subjects`、`document_acl` | SELECT `chunks`（RLS） | — | SELECT/INSERT/UPDATE `approvals` | `set_context`、`log_event` |
+| `agent_gateway` | LOGIN、NOBYPASSRLS | SELECT `subjects`、`document_acl`、`subject_roles`、`role_permissions`（P16 複核） | SELECT `chunks`（RLS） | — | SELECT/INSERT/UPDATE `approvals` | `set_context`、`log_event` |
 | `ingest_svc` | LOGIN、**BYPASSRLS** | SELECT `subjects`；RW `document_acl` | RW `chunks`、`ingest_failures` | — | — | `set_context`、`log_event` |
 | `bff_svc` | LOGIN、NOBYPASSRLS | SELECT `subjects`（FK） | SELECT/UPDATE `ingest_failures` | `chats` S/I/U、`events` S/I、`user_state` RW（RLS 本人） | — | `set_context`、`log_event` |
 | `auditor` | LOGIN | — | — | — | — | SELECT 全部稽核表、`check_coverage` |

@@ -269,6 +269,77 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
 
+  /v1/approvals:
+    get:
+      tags: [approvals]
+      operationId: listApprovals
+      summary: 本人的高風險申請 + 等待自己核准的列（P16）
+      description: 本人最近 100 筆 `gw.approvals` 列，加上租戶內 `status=awaiting_approver`、工具的 `limits.approver_roles` 與呼叫者角色有交集的列；每列帶 `can_decide`。
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+      responses:
+        '200':
+          description: 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Approval' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/approvals/{id}/decide:
+    post:
+      tags: [approvals]
+      operationId: decideApproval
+      summary: 第二人核准或拒絕（P16）
+      description: |
+        僅對 `awaiting_approver` 且未過期的列有效。核准人須持有工具的 `approver_roles`、與申請人不同（`approval.self_approval`）、同租戶。
+        核准時以 SQL 複核申請人此刻仍有授權（否則 `403 authz.denied_on_approve`、列 `failed`），再以申請人的 RLS 上下文執行，稽核 actor 為核准人。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/XRequestID'
+        - $ref: '#/components/parameters/XChannel'
+        - $ref: '#/components/parameters/XClientIP'
+        - $ref: '#/components/parameters/XClientUserAgent'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision, justification]
+              properties:
+                decision: { type: string, enum: [approve, reject] }
+                justification: { type: string, minLength: 1, maxLength: 1000 }
+      responses:
+        '200':
+          description: 已執行（`status=ok`）或已拒絕（`status=rejected`）
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ToolResultOK'
+                  - $ref: '#/components/schemas/ToolRejected'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`approval.not_approver` / `approval.self_approval` / `authz.denied_on_approve`'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: '`approval.not_awaiting`：已被決定或過期'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
 components:
   securitySchemes:
     userToken:
@@ -349,6 +420,26 @@ components:
       schema: { type: string, maxLength: 512 }
 
   schemas:
+    Approval:
+      type: object
+      description: gw.approvals 的一列（P16）
+      properties:
+        id: { type: string, format: uuid }
+        tool: { type: string }
+        status: { type: string, enum: [pending, confirmed, awaiting_approver, executed, rejected, expired, failed] }
+        amount: { type: number, nullable: true, description: limits.amount_field 的值 }
+        args: { type: object, additionalProperties: true }
+        subject_id: { type: string }
+        subject_name: { type: string }
+        chat_id: { type: string, format: uuid, nullable: true }
+        requested_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        confirmed_at: { type: string, format: date-time, nullable: true }
+        justification: { type: string, nullable: true, description: 申請人在卡片填的理由 }
+        approver_id: { type: string, nullable: true }
+        approved_at: { type: string, format: date-time, nullable: true }
+        approver_justification: { type: string, nullable: true }
+        can_decide: { type: boolean, description: 呼叫者此刻可對它 decide }
     Problem:
       type: object
       description: RFC 9457 問題細節，加上平台擴充欄位。`reason_code` 清單見 `docs/02-api.md` §8。

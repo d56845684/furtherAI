@@ -254,6 +254,25 @@ sequenceDiagram
 - bff 的 `/confirm` 回應是 SSE（與 `/messages` 相同格式），因為確認後 Agent 要接著把工具結果講給使用者聽。
 - nonce 在 Valkey 不可用時無法建立 → `503 upstream.cache_unavailable`，高風險操作暫停（DESIGN §13）。
 
+### 6.1 金額上限與第二人核准（P16）
+
+`tools.yaml` 的 `limits` 讓高風險工具多三道閘（`refund_order` 以 `amount` 為金額欄）：
+
+| 設定 | 檢查點 | 超過時 |
+|---|---|---|
+| `max_per_call` | 建立確認卡片**之前** | `403 limits.per_call_exceeded`，事件 `tool.limit`（permission / denied） |
+| `max_per_day` | 同上；以同一使用者、同一工具、**過去 24 小時**內 `pending / confirmed / awaiting_approver / executed` 列的 `amount` 總和計（還沒被確認的卡片也算，避免一次開很多張繞過） | `403 limits.per_day_exceeded` |
+| `second_approver_above` + `approver_roles` | 申請人在卡片按下確認、重新授權通過**之後** | 不執行，列進 `awaiting_approver`（有效 24 小時），`/confirm` 回 `{status:"awaiting_approver", approval_id, expires_at}` |
+
+第二人流程（瀏覽器直接呼叫，bff 轉發 gateway，LLM 不在路徑上）：
+
+| 端點 | 說明 |
+|---|---|
+| `GET /v1/approvals` | 本人最近 100 筆申請 + 租戶內等待自己持有的 `approver_roles` 的列；每列帶 `can_decide` |
+| `POST /v1/approvals/{id}/decide` `{decision: approve\|reject, justification}` | `justification` 必填（成為他人寫入的稽核理由）。核准人必須與申請人不同（`approval.self_approval`，DB 另有 CHECK）、持有該工具的核准角色（`approval.not_approver`）、列仍在 `awaiting_approver` 且未過期（`approval.not_awaiting`；兩位核准人搶同一列時只有一人成功）。核准時 gateway 以 SQL 複核申請人**此刻**仍有該工具授權且未停用（申請人的 token 已不在手上；不符 → `403 authz.denied_on_approve`，列 `failed`），然後以**申請人的 RLS 上下文**執行、**核准人為稽核 actor**（`tool.invoke` 的 `details.on_behalf_of` = 申請人，`decision_basis.approved_by` = 核准人）。 |
+
+事件：`tool.approval.approved`（change / success，`justification` = 核准理由）、`tool.approval.rejected`（change / denied，`approval.rejected_by_approver`）、`tool.approval.decide`（permission / denied，身分不符時）。
+
 ---
 
 ## 7. SSE 事件格式（bff → 前端）
@@ -277,7 +296,7 @@ data: {"tool_call_id":"tc_01","tool":"search_docs","summary":"搜尋：第三季
 | `message.delta` | `message_id`, `text` | 文字增量 |
 | `tool.call` | `tool_call_id`, `tool`, `summary` | Agent 呼叫工具；**不含完整參數**（參數可能含敏感內容），只給摘要 |
 | `tool.result` | `tool_call_id`, `status` (`ok`/`denied`/`failed`), `reason_code?`, `truncated`, `resource_ids?` | 工具結果摘要 |
-| `confirmation.required` | `nonce`, `tool`, `args`, `summary`, `expires_at` | 顯示確認卡片；`args` 是使用者本人即將執行的參數，可顯示 |
+| `confirmation.required` | `nonce`, `tool`, `args`, `summary`, `expires_at` | 顯示確認卡片；`args` 是使用者本人即將執行的參數，可顯示。超過 `second_approver_above` 時 `summary` 會註明還需第二人核准，`/confirm` 回 `awaiting_approver` |
 | `citation` | `doc_id`, `title`, `seq` | 引用來源；前端點擊時再呼叫 `GET /v1/documents/{doc_id}/url` |
 | `message.done` | `message_id`, `finish_reason`, `usage` (`input_tokens`, `output_tokens`) | 回合結束 |
 | `error` | Problem（§2.3） | 發生錯誤；之後串流關閉 |
@@ -313,6 +332,14 @@ data: {"tool_call_id":"tc_01","tool":"search_docs","summary":"搜尋：第三季
 | `confirmation.args_mismatch` | 409 | security | 參數雜湊不符 |
 | `confirmation.actor_mismatch` | 403 | security | 確認者 ≠ 發起者 |
 | `confirmation.rejected_by_user` | 200 | change | 使用者拒絕（`outcome=denied`） |
+| `limits.per_call_exceeded` | 403 | permission | 單筆金額超過 `tools.yaml limits.max_per_call`（P16） |
+| `limits.per_day_exceeded` | 403 | permission | 24 小時累計超過 `limits.max_per_day` |
+| `approval.not_approver` | 403 | permission | 非該工具 `approver_roles` 成員 |
+| `approval.self_approval` | 403 | permission | 申請人不能核准自己的呼叫 |
+| `approval.not_awaiting` | 409 | permission | 該列不在 `awaiting_approver`（已被決定 / 過期） |
+| `approval.not_found` | 404 | — | 不存在或不同租戶 |
+| `approval.rejected_by_approver` | 200 | change | 核准人拒絕（`outcome=denied`） |
+| `authz.denied_on_approve` | 403 | permission | 核准當下申請人已無授權或被停用 |
 | `rate_limited` | 429 | security | 超過每分鐘上限 |
 | `conflict.stale_version` | 412 | — | `If-Match` 與 `row_version` 不符 |
 | `precondition.required` | 428 | — | 缺 `If-Match` |

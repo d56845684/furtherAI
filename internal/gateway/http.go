@@ -45,6 +45,35 @@ func (h *HTTP) Routes(mux *http.ServeMux, requireUser func(http.Handler) http.Ha
 	mux.Handle("POST /v1/tools/{name}", requireUser(http.HandlerFunc(h.invoke)))
 	mux.Handle("GET /v1/documents/{doc_id}/url", requireUser(http.HandlerFunc(h.documentURL)))
 	mux.Handle("POST /v1/tools/{name}/confirm", requireUser(http.HandlerFunc(h.confirm)))
+	mux.Handle("GET /v1/approvals", requireUser(http.HandlerFunc(h.listApprovals)))
+	mux.Handle("POST /v1/approvals/{id}/decide", requireUser(http.HandlerFunc(h.decide)))
+}
+
+// listApprovals: the caller's own requests plus the ones awaiting a role they hold.
+func (h *HTTP) listApprovals(w http.ResponseWriter, r *http.Request) {
+	c, _ := auth.ClaimsFrom(r.Context())
+	items, err := h.Svc.ListApprovals(r.Context(), c)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// decide: second approver's verdict (P16). Like confirm, the browser calls it, never the LLM.
+func (h *HTTP) decide(w http.ResponseWriter, r *http.Request) {
+	c, _ := auth.ClaimsFrom(r.Context())
+	var req DecideRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteProblem(w, r, http.StatusBadRequest, "validation.invalid_params", "decision and justification required")
+		return
+	}
+	resp, err := h.Svc.Decide(r.Context(), c, httpx.RequestIDFrom(r.Context()), h.meta(r), r.PathValue("id"), req)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 // listTools returns declarations for bff/ADK. Visibility filtering per user is

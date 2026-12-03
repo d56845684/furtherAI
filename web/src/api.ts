@@ -38,6 +38,24 @@ export type Me = {
   provider: string
 }
 export type Agent = { id: string; description: string; tools: string[] }
+export type Approval = {
+  id: string
+  tool: string
+  status: 'pending' | 'confirmed' | 'awaiting_approver' | 'executed' | 'rejected' | 'expired' | 'failed'
+  amount?: number
+  args: Record<string, unknown>
+  subject_id: string
+  subject_name: string
+  chat_id?: string
+  requested_at: string
+  expires_at: string
+  confirmed_at?: string
+  justification?: string
+  approver_id?: string
+  approved_at?: string
+  approver_justification?: string
+  can_decide: boolean
+}
 export type ChatSummary = {
   chat_id: string
   agent_id: string
@@ -90,6 +108,10 @@ export const api = {
       approval_id?: string
     }>('POST', `/v1/chats/${id}/confirm`, { nonce, decision, tool }),
   logout: () => call<{ logout_url: string }>('POST', '/auth/logout'),
+  // P16: own high-risk requests + the ones awaiting an approver role I hold (bff proxies to gateway)
+  approvals: () => call<{ items: Approval[] }>('GET', '/v1/approvals'),
+  decide: (id: string, decision: 'approve' | 'reject', justification: string) =>
+    call<{ status: string; result?: unknown; approval_id?: string }>('POST', `/v1/approvals/${id}/decide`, { decision, justification }),
   // personal API keys (bff proxies to authz); the full key is returned once on create
   myKeys: () => call<{ items: APIKey[] }>('GET', '/v1/me/api-keys'),
   createKey: (name: string, expires_in_days: number, scopes: string[] = [], ip_allow: string[] = []) =>

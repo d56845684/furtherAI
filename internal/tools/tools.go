@@ -22,8 +22,42 @@ type Tool struct {
 	ResourceType string         `yaml:"resource_type" json:"resource_type"` // document | order | ...
 	Risk         string         `yaml:"risk" json:"risk"`                   // low | high (high = user confirmation)
 	InputSchema  map[string]any `yaml:"input_schema" json:"input_schema"`
+	Limits       *Limits        `yaml:"limits,omitempty" json:"limits,omitempty"`
 
 	schema *jsonschema.Schema
+}
+
+// Limits bound a high-risk tool by the amount carried in one of its arguments
+// (P16, DESIGN §19.2 #1). Enforced by gateway before the confirmation card is
+// even shown; the daily cap is a rolling 24 h window per user.
+type Limits struct {
+	AmountField         string   `yaml:"amount_field" json:"amount_field"`
+	MaxPerCall          float64  `yaml:"max_per_call" json:"max_per_call,omitempty"`
+	MaxPerDay           float64  `yaml:"max_per_day" json:"max_per_day,omitempty"`
+	SecondApproverAbove *float64 `yaml:"second_approver_above" json:"second_approver_above,omitempty"` // nil = never; 0 = always
+	ApproverRoles       []string `yaml:"approver_roles" json:"approver_roles,omitempty"`
+}
+
+// Amount reads the limited argument; missing or non-numeric → 0.
+func (t *Tool) Amount(args map[string]any) float64 {
+	if t.Limits == nil {
+		return 0
+	}
+	switch v := args[t.Limits.AmountField].(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	}
+	return 0
+}
+
+// NeedsSecondApprover: another user with one of ApproverRoles must approve
+// after the requester confirmed.
+func (t *Tool) NeedsSecondApprover(amount float64) bool {
+	return t.Limits != nil && t.Limits.SecondApproverAbove != nil && amount > *t.Limits.SecondApproverAbove
 }
 
 type Registry struct {
@@ -92,6 +126,20 @@ func (t *Tool) validateDefinition() error {
 	}
 	if f := findIdentityField(t.InputSchema); f != "" {
 		return fmt.Errorf("input_schema declares identity field %q; identity comes from the token only", f)
+	}
+	if l := t.Limits; l != nil {
+		props, _ := t.InputSchema["properties"].(map[string]any)
+		prop, _ := props[l.AmountField].(map[string]any)
+		switch {
+		case t.Risk != "high":
+			return errors.New("limits only apply to risk: high tools")
+		case prop["type"] != "number" && prop["type"] != "integer":
+			return fmt.Errorf("limits.amount_field %q must be a number/integer property", l.AmountField)
+		case l.MaxPerCall < 0 || l.MaxPerDay < 0 || (l.SecondApproverAbove != nil && *l.SecondApproverAbove < 0):
+			return errors.New("limits must not be negative")
+		case l.SecondApproverAbove != nil && len(l.ApproverRoles) == 0:
+			return errors.New("limits.approver_roles required with second_approver_above")
+		}
 	}
 	c := jsonschema.NewCompiler()
 	if err := c.AddResource(t.Name+".json", t.InputSchema); err != nil {
