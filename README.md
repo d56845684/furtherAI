@@ -119,6 +119,13 @@ curl -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d '{
   "mapping":{"sql":"SELECT count(*) AS orders, sum(amount)::float8 AS amount FROM business.orders WHERE status = :status AND created_at > now() - interval '"'"'30 days'"'"'"},"reason":"FIN-7"}' localhost:20080/v1/admin/concepts
 ```
 
+高風險工具的金額閘（P16）：`tools.yaml` 的 `limits` 給 `refund_order` 單筆上限 10 萬、24 小時累計 30 萬、超過 1 萬需要第二人核准（`approver_roles: [platform_admin]`）。以 alice 要求退 5 萬：確認卡片按下後不會執行，對話顯示「等待第二人核准」；admin 登入後左側「待核准」會看到這筆，填理由核准才執行（以 alice 的權限執行、admin 為稽核上的執行者），拒絕則寫入拒絕理由。申請人不能核准自己的；超限直接 403，卡片不會出現。
+
+```sh
+curl -H "Authorization: Bearer $ADMIN" localhost:20080/v1/approvals | jq '.items[] | {id, tool, amount, status, subject_name, can_decide}'
+curl -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d '{"decision":"approve","justification":"FIN-42 客戶流失補償"}' localhost:20080/v1/approvals/<id>/decide
+```
+
 ## 6. 管理與稽核
 
 以 admin 登入後按「管理後台」：角色 / 使用者 / 文件 ACL / 概念 / API 金鑰 / 稽核。API 走 bff 轉發到 authz，需要 `platform_admin`（管理）或 `auditor`（稽核）角色；每個寫入都要 `reason`，並帶 If-Match 防止覆寫：

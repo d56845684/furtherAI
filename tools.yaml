@@ -48,6 +48,15 @@
   action: write
   resource_type: order
   risk: high
+  # P16: amounts above second_approver_above also need a platform_admin (not the
+  # requester) to approve after the requester confirmed; caps are per user, the
+  # daily one over a rolling 24 h window. Currency is the order's (TWD here).
+  limits:
+    amount_field: amount
+    max_per_call: 100000
+    max_per_day: 300000
+    second_approver_above: 10000
+    approver_roles: [platform_admin]
   input_schema:
     type: object
     additionalProperties: false

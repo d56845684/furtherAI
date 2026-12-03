@@ -232,7 +232,7 @@ export default function Chat({ chatId, onTurnDone, onMenu }: { chatId: string; o
                   p.type === 'tool-call' && p.toolCallId === 'confirm-' + nonce
                     ? {
                         ...p,
-                        artifact: { ...(p.artifact as object), decided: decision },
+                        artifact: { ...(p.artifact as object), decided: r.status === 'awaiting_approver' ? 'awaiting' : decision },
                         result: r.status === 'ok' ? { status: 'ok', resource_ids: r.resource_ids, data: r.result } : { status: r.status },
                       }
                     : p,
@@ -409,7 +409,15 @@ function AssistantMessage() {
 function ToolLine({ toolName, result }: ToolCallMessagePartProps) {
   const Icon = toolIcon[toolName] ?? Wrench
   const r = result as ToolResult | undefined
-  const tone = !r ? 'pending' : r.status === 'ok' ? 'ok' : r.status === 'denied' ? 'denied' : 'failed'
+  const tone = !r
+    ? 'pending'
+    : r.status === 'ok'
+      ? 'ok'
+      : r.status === 'denied'
+        ? 'denied'
+        : r.status === 'awaiting_approver' || r.status === 'rejected'
+          ? 'pending'
+          : 'failed'
   return (
     <div className={'tool ' + tone}>
       <span className="name">

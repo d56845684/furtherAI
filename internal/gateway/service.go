@@ -63,7 +63,7 @@ type CallMeta struct {
 }
 
 type InvokeResponse struct {
-	Status      string    `json:"status"` // ok (confirmation_required in P2)
+	Status      string    `json:"status"` // ok | confirmation_required | awaiting_approver | rejected
 	Tool        string    `json:"tool"`
 	Result      any       `json:"result"`
 	ResourceIDs []string  `json:"resource_ids,omitempty"`
@@ -158,7 +158,7 @@ func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID st
 	sub := ar.Subject
 	// 5. high-risk: record and hand back a nonce; the user confirms out of band (approvals.go)
 	if tool.Risk == "high" {
-		return s.requestConfirmation(ctx, sub, requestID, meta, name, tool.Action, args)
+		return s.requestConfirmation(ctx, sub, requestID, meta, tool, args)
 	}
 
 	ac := audit.ForUser(sub.ID, sub.TenantID, sub.DeptIDs, requestID)

@@ -327,6 +327,22 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/RateLimited' }
 
+  # ───────────────────────── 第二人核准（轉發 gateway，P16）─────────────────────────
+  /v1/approvals:
+    get:
+      tags: [approvals]
+      summary: 本人的高風險申請 + 等待我核准的列
+      description: 原樣轉發 gateway `GET /v1/approvals`（cookie 換 bearer，`X-Channel: web`）；見 gateway.yaml。
+      responses:
+        '200': { description: 見 gateway.yaml `Approval[]` }
+  /v1/approvals/{id}/decide:
+    post:
+      tags: [approvals]
+      summary: 第二人核准或拒絕（justification 必填）
+      description: 原樣轉發 gateway `POST /v1/approvals/{id}/decide`。由「待核准」頁的按鈕觸發，LLM 不在路徑上。
+      responses:
+        '200': { description: 見 gateway.yaml }
+
   # ───────────────────────── 文件 ─────────────────────────
   /v1/documents/{doc_id}/url:
     get:

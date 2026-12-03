@@ -21,6 +21,26 @@ const good = `
       limit: { type: integer, minimum: 1, maximum: 50 }
 `
 
+var highRisk = strings.Replace(strings.Replace(good, "risk: low", "risk: high\n  limits: { amount_field: limit, max_per_call: 10, max_per_day: 20, second_approver_above: 5, approver_roles: [platform_admin] }", 1), "action: read", "action: write", 1)
+
+func TestLimits(t *testing.T) {
+	r, err := Parse([]byte(highRisk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, _ := r.Get("query_orders")
+	if a := tool.Amount(map[string]any{"limit": float64(7)}); a != 7 {
+		t.Fatalf("amount %v", a)
+	}
+	if tool.Amount(map[string]any{}) != 0 || !tool.NeedsSecondApprover(6) || tool.NeedsSecondApprover(5) {
+		t.Fatal("limits semantics")
+	}
+	plain, _ := Parse([]byte(good))
+	if pt, _ := plain.Get("query_orders"); pt.NeedsSecondApprover(1e9) {
+		t.Fatal("tool without limits never needs an approver")
+	}
+}
+
 func TestRepoToolsYAMLLoads(t *testing.T) {
 	r, err := Load("../../tools.yaml")
 	if err != nil {
@@ -40,6 +60,10 @@ func TestParseRejectsBadDefinitions(t *testing.T) {
 		"bad risk":              strings.Replace(good, "risk: low", "risk: medium", 1),
 		"bad name":              strings.Replace(good, "name: query_orders", "name: Query-Orders", 1),
 		"duplicate":             good + good,
+		"limits on low risk":    strings.Replace(good, "  input_schema:", "  limits: { amount_field: limit, max_per_call: 10 }\n  input_schema:", 1),
+		"limits bad field":      strings.Replace(highRisk, "amount_field: limit", "amount_field: customer_id", 1),
+		"limits negative":       strings.Replace(highRisk, "max_per_call: 10", "max_per_call: -1", 1),
+		"approver w/o roles":    strings.Replace(highRisk, ", approver_roles: [platform_admin]", "", 1),
 	}
 	for name, y := range cases {
 		if _, err := Parse([]byte(y)); err == nil {
