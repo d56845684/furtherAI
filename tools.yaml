@@ -26,7 +26,7 @@
         items:
           type: string
           pattern: "^[a-z][a-z0-9_]{0,63}$"
-        description: 只搜尋標了這些概念（含子概念）的文件；概念 id 先用 search_terms 查。不確定時省略
+        description: 優先回傳標了這些概念（含子概念）的文件，但不會排除其他相關文件；概念 id 先用 search_terms 查。不確定時省略
     required: [query]
 
 - name: search_terms

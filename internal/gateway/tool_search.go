@@ -11,6 +11,11 @@ import (
 	"github.com/ikala/agent-platform/internal/llm"
 )
 
+// conceptBoost is subtracted from the cosine distance of chunks whose document
+// carries one of the requested concepts. ponytail: one constant; make it a
+// tools.yaml knob if a tenant's labels prove more or less trustworthy.
+const conceptBoost = 0.05
+
 // withheldNote replaces the content of restricted chunks: the user may open the
 // document, the (external) model never sees it (P17).
 const withheldNote = "（限閱文件：內容不提供給模型，請使用者由來源連結自行開啟）"
@@ -18,8 +23,8 @@ const withheldNote = "（限閱文件：內容不提供給模型，請使用者�
 // SearchDocs implements tools.yaml `search_docs`: embed the query, nearest
 // chunks by cosine distance. No ACL predicate in the SQL — kb.chunks RLS
 // joins authz.document_acl against app.user_id (DESIGN §8). Optional
-// `concepts` narrows to documents carrying a manual label under any of those
-// concept subtrees (ltree <@); unknown ids match nothing. Each hit carries the
+// `concepts` boosts documents carrying a manual label under any of those
+// concept subtrees (ltree <@); unknown ids boost nothing. Each hit carries the
 // document's classification: confidential content is masked (phone, email,
 // id, card), restricted content is withheld (P17).
 func SearchDocs(emb llm.Embedder) Handler {
@@ -45,16 +50,27 @@ func SearchDocs(emb llm.Embedder) Handler {
 		if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = relaxed_order`); err != nil {
 			return Result{}, err
 		}
+		// Concepts are a ranking boost, not a filter (DESIGN P10: 標了主題的文件
+		// 「優先」檢索). Two index-backed candidate pools — the best labeled chunks
+		// and the best overall — then one order with the boost, so a governing
+		// document the LLM's concept guess missed still surfaces.
 		rows, err := tx.Query(ctx, `
-			SELECT c.doc_id::text, coalesce(a.title, a.s3_key), c.seq, c.content, (c.embedding <=> $1::vector)::float8 AS distance, a.classification
-			  FROM kb.chunks c
-			  JOIN authz.document_acl a ON a.doc_id = c.doc_id
-			 WHERE $3::text[] IS NULL OR EXISTS (
-			        SELECT 1 FROM kb.doc_labels l JOIN kb.concepts k ON k.tenant_id = l.tenant_id AND k.id = l.concept_id
-			         WHERE l.doc_id = c.doc_id AND l.source = 'manual'
-			           AND k.path <@ (SELECT coalesce(array_agg(path), '{}') FROM kb.concepts WHERE tenant_id = c.tenant_id AND id = ANY ($3)))
-			 ORDER BY c.embedding <=> $1::vector
-			 LIMIT $2`, pgvector.NewVector(vecs[0]), topK, concepts)
+			WITH hits AS (
+			  (SELECT c.id, (c.embedding <=> $1::vector)::float8 AS distance, true AS labeled
+			     FROM kb.chunks c
+			    WHERE $3::text[] IS NOT NULL AND EXISTS (
+			          SELECT 1 FROM kb.doc_labels l JOIN kb.concepts k ON k.tenant_id = l.tenant_id AND k.id = l.concept_id
+			           WHERE l.doc_id = c.doc_id AND l.source = 'manual'
+			             AND k.path <@ (SELECT coalesce(array_agg(path), '{}') FROM kb.concepts WHERE tenant_id = c.tenant_id AND id = ANY ($3)))
+			    ORDER BY c.embedding <=> $1::vector LIMIT $2)
+			  UNION ALL
+			  (SELECT c.id, (c.embedding <=> $1::vector)::float8, false
+			     FROM kb.chunks c ORDER BY c.embedding <=> $1::vector LIMIT $2)
+			), best AS (SELECT id, min(distance) AS distance, bool_or(labeled) AS labeled FROM hits GROUP BY id)
+			SELECT c.doc_id::text, coalesce(a.title, a.s3_key), c.seq, c.content, b.distance, a.classification
+			  FROM best b JOIN kb.chunks c ON c.id = b.id JOIN authz.document_acl a ON a.doc_id = c.doc_id
+			 ORDER BY b.distance - CASE WHEN b.labeled THEN $4::float8 ELSE 0 END, b.distance
+			 LIMIT $2`, pgvector.NewVector(vecs[0]), topK, concepts, conceptBoost)
 		if err != nil {
 			return Result{}, err
 		}

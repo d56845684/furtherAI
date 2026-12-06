@@ -425,3 +425,101 @@ func TestIntegrationDLP(t *testing.T) {
 		t.Fatalf("audit dlp: masked=%d withheld=%d", masked, withheld)
 	}
 }
+
+// Concepts boost, never filter: a document the LLM's concept guess missed must
+// still come back, and an unknown concept id must not empty the result.
+func TestIntegrationSearchConcepts(t *testing.T) {
+	gwURL, adminURL := os.Getenv("TEST_GATEWAY_DATABASE_URL"), os.Getenv("TEST_ADMIN_DATABASE_URL")
+	if gwURL == "" || adminURL == "" {
+		t.Skip("TEST_GATEWAY_DATABASE_URL / TEST_ADMIN_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, gwURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	admin, err := pgx.Connect(ctx, adminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Close(context.Background()) })
+
+	run := httpx.NewUUID()[:8]
+	tenant, alice := "t_"+run, "alice_"+run
+	emb := llm.FakeEmbedder{D: 1024}
+	seed := audit.ForService("test", httpx.NewUUID())
+	var rules, form string
+	err = audit.WithContext(ctx, admin, seed, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO authz.subjects (id, tenant_id, dept_ids) VALUES ($1, $2, '{hr}')`, alice, tenant); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO kb.concepts (tenant_id, id, path, label, status) VALUES ($1, 'retirement', 'retirement', '退休', 'certified')`, tenant); err != nil {
+			return err
+		}
+		for _, d := range []struct {
+			key, text string
+			id        *string
+		}{{"rules.pdf", "退職金 發給 任職 滿五年 舊制 辭職", &rules}, {"form.pdf", "退休 申請 表單 流程", &form}} {
+			if err := tx.QueryRow(ctx, `INSERT INTO authz.document_acl (tenant_id, s3_key, title, allow_depts) VALUES ($1, $2, $2, '{hr}') RETURNING doc_id::text`, tenant, tenant+"/dept/hr/"+d.key).Scan(d.id); err != nil {
+				return err
+			}
+			v, _ := emb.Embed(ctx, []string{d.text})
+			if _, err := tx.Exec(ctx, `INSERT INTO kb.chunks (doc_id, tenant_id, seq, content, embedding) VALUES ($1, $2, 0, $3, $4::vector)`, *d.id, tenant, d.text, pgvector.NewVector(v[0])); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO kb.doc_labels (doc_id, tenant_id, concept_id, source) VALUES ($1, $2, 'retirement', 'manual')`, form, tenant)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = audit.WithContext(context.Background(), admin, seed, func(tx pgx.Tx) error {
+			_, _ = tx.Exec(context.Background(), `DELETE FROM authz.document_acl WHERE tenant_id = $1`, tenant)
+			_, _ = tx.Exec(context.Background(), `DELETE FROM kb.concepts WHERE tenant_id = $1`, tenant)
+			_, _ = tx.Exec(context.Background(), `DELETE FROM authz.subjects WHERE tenant_id = $1`, tenant)
+			return nil
+		})
+	})
+
+	reg, _ := tools.Load("../../tools.yaml")
+	fa := &fakeAuthz{subjects: map[string]authz.Subject{"tok": {ID: alice, TenantID: tenant, DeptIDs: []string{"hr"}}}}
+	svc := &Service{DB: pool, BizDB: pool, Tools: reg, Authz: fa, Audit: audit.Logger{Service: "gateway", Version: "test"}}
+	svc.RegisterPlatform("search_docs", SearchDocs(emb))
+	search := func(concepts ...string) []string {
+		args := map[string]any{"query": "退職金 發給 任職 滿五年 舊制 辭職", "top_k": float64(5)}
+		if concepts != nil {
+			cs := make([]any, len(concepts))
+			for i, c := range concepts {
+				cs[i] = c
+			}
+			args["concepts"] = cs
+		}
+		resp, err := svc.Invoke(ctx, auth.Claims{}, "tok", httpx.NewUUID(), CallMeta{Channel: "agent"}, "search_docs", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.ResourceIDs
+	}
+	has := func(ids []string, want string) bool {
+		for _, id := range ids {
+			if id == want {
+				return true
+			}
+		}
+		return false
+	}
+	// the unlabeled rules document is the best match; a concept the LLM picked must not hide it
+	if ids := search("retirement"); !has(ids, rules) || !has(ids, form) {
+		t.Fatalf("concept filter hid a document: %v (rules=%s form=%s)", ids, rules, form)
+	}
+	if ids := search("no_such_concept"); !has(ids, rules) {
+		t.Fatalf("unknown concept emptied the result: %v", ids)
+	}
+	if ids := search(); !has(ids, rules) {
+		t.Fatalf("plain search: %v", ids)
+	}
+}
