@@ -196,6 +196,7 @@ curl --cacert deploy/certs/ca.pem --cert deploy/certs/client.pem --key deploy/ce
 ```sh
 python3 scripts/eval.py scripts/eval-sample.csv --save-baseline            # 第一次：建基準線 → deploy/eval/baseline-eval-sample.json
 python3 scripts/eval.py scripts/eval-sample.csv --repeat 3                 # 之後每次改 prompt／ontology／模型後跑，看 deploy/eval/out/eval-sample/report.md
+python3 scripts/eval.py scripts/eval-sample.csv --retrieval                # 只量檢索：不經模型與評審，看標註的來源文件排第幾（R@k／AE@k），結果固定 → out/<stem>/retrieval.md
 ```
 
 ## 9. 開發

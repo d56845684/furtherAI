@@ -11,7 +11,7 @@ CSV formats (auto-detected):
   CASE_ID,TITLE,EXPECTED_ANSWER,THRESHOLD,SCORING_CRITERIA  – customer judge format; the criteria become the rubric
 
 usage: scripts/eval.py CASES.csv [--out deploy/eval/out/<csv stem>] [--baseline deploy/eval/baseline-<csv stem>.json] [--save-baseline]
-                        [--repeat 1] [--tolerance 5] [--user alice] [--agent doc_assistant] [--workers 3] [--limit N]
+                        [--retrieval] [--repeat 1] [--tolerance 5] [--user alice] [--agent doc_assistant] [--workers 3] [--limit N]
 env:   BFF_URL (http://localhost:20080)  KEYCLOAK_URL (http://localhost:20180)  LITELLM_URL (http://localhost:20400)
        LITELLM_API_KEY (sk-local-master)  EVAL_JUDGE_MODEL (agent-default)  CLIENT_SECRET (bff-local-secret)
 exit:  0 ok · 2 regression against baseline (mean score down > --tolerance, or a case that passed in the
@@ -19,6 +19,13 @@ exit:  0 ok · 2 regression against baseline (mean score down > --tolerance, or 
 noise: retrieval and the judge are stochastic — one question swings 35–100 between identical runs. --repeat N
        asks every question N times and scores the case by the median (answer/citations shown are the median
        run's); report.md prints the spread. Use --repeat 3 for anything that gates a merge.
+
+retrieval: --retrieval skips the model and the judge: each question goes straight to search_docs (through
+       /mcp, so RLS and DLP still apply) and the script checks where the expected documents rank. R@k = mean
+       share of a question's expected documents among the first k distinct documents of the top 20 chunks,
+       AE@k = share of questions with all of them, chunk@8 = same recall over the 8 chunks the agent gets by
+       default. Deterministic, so any drop in R@10 against the baseline is a regression (exit 2). Cases
+       without a [Title | PDF] mark are skipped. Files: <out>/retrieval.{md,json}, baseline-<stem>-retrieval.json.
 
 ponytail: stdlib only, sequential-ish (3 workers); Langfuse datasets later if someone wants the UI.
 """
@@ -127,6 +134,68 @@ def judge(case, answer, retry=True):
         return {"score": 0, "explanation": "judge returned no JSON: " + content[:200], "issues": []}
 
 
+KS = (1, 2, 5, 10)
+
+
+def retrieve(tok, case):
+    """search_docs with the question as the query; ranks of the expected documents, no model involved."""
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_docs", "arguments": {"query": case["question"], "top_k": 20}}}
+    try:
+        with http("POST", f"{BFF}/mcp", body, {"Authorization": f"Bearer {tok}"}) as r:
+            res = json.load(r)
+        if "error" in res:
+            raise RuntimeError(res["error"].get("message", "rpc error"))
+        out = json.loads(res["result"]["content"][0]["text"])
+        if out.get("status") not in (None, "ok"):
+            raise RuntimeError(out.get("reason_code") or out.get("status"))
+        chunks, err = [h.get("title") or "" for h in out.get("result") or []], None
+    except Exception as e:
+        chunks, err = [], str(e)
+    docs = list(dict.fromkeys(chunks))  # distinct documents, best chunk first
+    exp = case["expected_titles"]
+    rank = {t: next((i + 1 for i, d in enumerate(docs) if title_hit(t, d)), None) for t in exp}
+    share = lambda got: sum(any(title_hit(t, g) for g in got) for t in exp) / len(exp)
+    return {"id": case["id"], "question": case["question"], "expected_titles": exp, "ranks": rank, "docs": docs[:10], "error": err,
+            "chunk@8": share(chunks[:8]), **{f"R@{k}": share(docs[:k]) for k in KS}}
+
+
+def run_retrieval(a, cases, tok, stem):
+    cases = [c for c in cases if c["expected_titles"]]
+    if not cases:
+        sys.exit("no case carries a [Title | PDF] mark — nothing to measure")
+    with concurrent.futures.ThreadPoolExecutor(a.workers) as ex:
+        results = list(ex.map(lambda c: retrieve(tok, c), cases))
+    mean = lambda k: round(statistics.mean(r[k] for r in results), 4)
+    summary = {"n": len(results), "errors": sum(1 for r in results if r["error"]), "chunk@8": mean("chunk@8"),
+               **{f"R@{k}": mean(f"R@{k}") for k in KS}, **{f"AE@{k}": round(sum(r[f"R@{k}"] == 1 for r in results) / len(results), 4) for k in KS}}
+    path = a.baseline or f"deploy/eval/baseline-{stem}-retrieval.json"
+    baseline = json.load(open(path)) if os.path.exists(path) else None
+    pct = lambda v: f"{v:.1%}"
+    L = ["# Retrieval report", "", f"- cases: {summary['n']} · errors: {summary['errors']} · chunk@8: **{pct(summary['chunk@8'])}**", "",
+         "| | " + " | ".join(f"@{k}" for k in KS) + " |", "|---|" + "---:|" * len(KS)]
+    for m in ("R", "AE"):
+        L.append(f"| {m} | " + " | ".join(pct(summary[f"{m}@{k}"]) + (f" ({summary[f'{m}@{k}'] - baseline['summary'][f'{m}@{k}']:+.1%})" if baseline else "") for k in KS) + " |")
+    missed = [r for r in results if r["R@10"] < 1]
+    if missed:
+        L += ["", "Expected documents outside the first 10 (rank — = not in the top 20 chunks):", "", "| id | question | expected → rank | top document |", "|---|---|---|---|"]
+        for r in missed:
+            exp = "; ".join(f"{t[:24]} → {rk or '—'}" for t, rk in r["ranks"].items())
+            L.append(f"| {r['id']} | {r['question'][:30]} | {exp} | {(r['error'] or (r['docs'] or ['(none)'])[0])[:30]} |".replace("\n", " "))
+    md = "\n".join(L) + "\n"
+    os.makedirs(a.out, exist_ok=True)
+    report = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "cases": a.cases, "summary": summary, "results": results}
+    json.dump(report, open(os.path.join(a.out, "retrieval.json"), "w"), ensure_ascii=False, indent=1)
+    open(os.path.join(a.out, "retrieval.md"), "w").write(md)
+    print(md)
+    if a.save_baseline:
+        json.dump(report, open(path, "w"), ensure_ascii=False, indent=1)
+        print(f"baseline saved → {path}")
+    elif baseline and summary["R@10"] < baseline["summary"]["R@10"]:
+        print(f"REGRESSION: R@10 {pct(summary['R@10'])} < baseline {pct(baseline['summary']['R@10'])}")
+        return 2
+    return 0
+
+
 def run_case(tok, agent, case, repeat=1):
     runs = sorted((run_once(tok, agent, case) for _ in range(repeat)), key=lambda r: r["score"])
     mid = runs[len(runs) // 2]  # median run; its answer/citations are what the report shows
@@ -180,6 +249,7 @@ def main():
     ap.add_argument("--out", default=None, help="default deploy/eval/out/<csv stem>")
     ap.add_argument("--baseline", default=None, help="default deploy/eval/baseline-<csv stem>.json")
     ap.add_argument("--repeat", type=int, default=1, help="ask each question N times, score the case by the median")
+    ap.add_argument("--retrieval", action="store_true", help="search_docs only: where the expected documents rank; no model, no judge")
     ap.add_argument("--save-baseline", action="store_true")
     ap.add_argument("--tolerance", type=float, default=5.0, help="allowed drop of the mean score vs baseline")
     ap.add_argument("--user", default="alice")
@@ -190,10 +260,11 @@ def main():
     a = ap.parse_args()
     stem = os.path.splitext(os.path.basename(a.cases))[0]
     a.out = a.out or os.path.join("deploy/eval/out", stem)
-    a.baseline = a.baseline or f"deploy/eval/baseline-{stem}.json"
-
     cases = load_cases(a.cases, a.limit)
     tok = token(a.user, a.password or a.user)
+    if a.retrieval:
+        return run_retrieval(a, cases, tok, stem)
+    a.baseline = a.baseline or f"deploy/eval/baseline-{stem}.json"
     # ponytail: repeats run back-to-back inside one worker; flatten case×run if --repeat gets large
     with concurrent.futures.ThreadPoolExecutor(a.workers) as ex:
         results = list(ex.map(lambda c: run_case(tok, a.agent, c, a.repeat), cases))
