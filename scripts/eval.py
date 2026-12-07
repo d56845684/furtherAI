@@ -10,11 +10,15 @@ CSV formats (auto-detected):
   question,答案[,id]                                        – delivery test set; expected titles are the [Title | PDF] marks
   CASE_ID,TITLE,EXPECTED_ANSWER,THRESHOLD,SCORING_CRITERIA  – customer judge format; the criteria become the rubric
 
-usage: scripts/eval.py CASES.csv [--out deploy/eval/out] [--baseline deploy/eval/baseline.json] [--save-baseline]
-                        [--user alice] [--agent doc_assistant] [--workers 3] [--limit N]
+usage: scripts/eval.py CASES.csv [--out deploy/eval/out/<csv stem>] [--baseline deploy/eval/baseline-<csv stem>.json] [--save-baseline]
+                        [--repeat 1] [--tolerance 5] [--user alice] [--agent doc_assistant] [--workers 3] [--limit N]
 env:   BFF_URL (http://localhost:20080)  KEYCLOAK_URL (http://localhost:20180)  LITELLM_URL (http://localhost:20400)
        LITELLM_API_KEY (sk-local-master)  EVAL_JUDGE_MODEL (agent-default)  CLIENT_SECRET (bff-local-secret)
-exit:  0 ok · 2 regression against baseline (mean score down > --tolerance or a passing case now failing)
+exit:  0 ok · 2 regression against baseline (mean score down > --tolerance, or a case that passed in the
+       baseline now fails *and* dropped by more than 2×tolerance)
+noise: retrieval and the judge are stochastic — one question swings 35–100 between identical runs. --repeat N
+       asks every question N times and scores the case by the median (answer/citations shown are the median
+       run's); report.md prints the spread. Use --repeat 3 for anything that gates a merge.
 
 ponytail: stdlib only, sequential-ish (3 workers); Langfuse datasets later if someone wants the UI.
 """
@@ -106,7 +110,7 @@ def title_hit(expected, got):
     return all(norm(p) in g for p in expected.split("...") if norm(p))
 
 
-def judge(case, answer):
+def judge(case, answer, retry=True):
     rubric = case["criteria"] or GENERIC_RUBRIC
     prompt = (f"{rubric}\n\n【問題】\n{case['question']}\n\n【參考答案】\n{case['expected']}\n\n【系統回答】\n{answer or '(空白回答)'}\n\n"
               '只輸出 JSON：{"score": <0-100 整數>, "explanation": "<一兩句理由>", "issues": ["<缺失>", ...]}')
@@ -118,10 +122,21 @@ def judge(case, answer):
         j = json.loads(m.group(0) if m else content)
         return {"score": int(j.get("score", 0)), "explanation": j.get("explanation", ""), "issues": j.get("issues", [])}
     except Exception:
+        if retry:  # a malformed verdict is judge noise, not a bad answer — ask once more
+            return judge(case, answer, retry=False)
         return {"score": 0, "explanation": "judge returned no JSON: " + content[:200], "issues": []}
 
 
-def run_case(tok, agent, case):
+def run_case(tok, agent, case, repeat=1):
+    runs = sorted((run_once(tok, agent, case) for _ in range(repeat)), key=lambda r: r["score"])
+    mid = runs[len(runs) // 2]  # median run; its answer/citations are what the report shows
+    scores = [r["score"] for r in runs]
+    # every run's verdict stays in the report so an outlier can be read without re-running
+    runs = [{k: r[k] for k in ("score", "explanation", "tools", "cited_titles", "error")} for r in runs]
+    return {**mid, "scores": scores, "spread": scores[-1] - scores[0], "runs": runs, "passed": mid["score"] >= case["threshold"]}
+
+
+def run_once(tok, agent, case):
     try:
         got = ask(tok, agent, case["question"])
     except Exception as e:  # network / 5xx: score 0, keep going
@@ -153,7 +168,8 @@ def markdown(summary, results, baseline):
     bl = {r["id"]: r for r in baseline["results"]} if baseline else {}
     for r in results:
         delta = f" ({r['score'] - bl[r['id']]['score']:+d})" if r["id"] in bl else ""
-        L.append(f"| {r['id']} | {r['question'][:30]} | {r['score']}{delta} | {r['threshold']} | {'✅' if r['passed'] else '❌'} | "
+        spread = f" ±{r['spread']}" if len(r.get("scores", [])) > 1 else ""
+        L.append(f"| {r['id']} | {r['question'][:30]} | {r['score']}{delta}{spread} | {r['threshold']} | {'✅' if r['passed'] else '❌'} | "
                  f"{r['expected_hit']}/{r['expected_total']} | {r['total_ms']} | {r['explanation'][:80].replace('|', '/')} |")
     return "\n".join(L) + "\n"
 
@@ -161,8 +177,9 @@ def markdown(summary, results, baseline):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cases")
-    ap.add_argument("--out", default="deploy/eval/out")
-    ap.add_argument("--baseline", default="deploy/eval/baseline.json")
+    ap.add_argument("--out", default=None, help="default deploy/eval/out/<csv stem>")
+    ap.add_argument("--baseline", default=None, help="default deploy/eval/baseline-<csv stem>.json")
+    ap.add_argument("--repeat", type=int, default=1, help="ask each question N times, score the case by the median")
     ap.add_argument("--save-baseline", action="store_true")
     ap.add_argument("--tolerance", type=float, default=5.0, help="allowed drop of the mean score vs baseline")
     ap.add_argument("--user", default="alice")
@@ -171,16 +188,20 @@ def main():
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--limit", type=int, default=0)
     a = ap.parse_args()
+    stem = os.path.splitext(os.path.basename(a.cases))[0]
+    a.out = a.out or os.path.join("deploy/eval/out", stem)
+    a.baseline = a.baseline or f"deploy/eval/baseline-{stem}.json"
 
     cases = load_cases(a.cases, a.limit)
     tok = token(a.user, a.password or a.user)
+    # ponytail: repeats run back-to-back inside one worker; flatten case×run if --repeat gets large
     with concurrent.futures.ThreadPoolExecutor(a.workers) as ex:
-        results = list(ex.map(lambda c: run_case(tok, a.agent, c), cases))
+        results = list(ex.map(lambda c: run_case(tok, a.agent, c, a.repeat), cases))
     summary = summarize(results)
     baseline = json.load(open(a.baseline)) if os.path.exists(a.baseline) else None
 
     os.makedirs(a.out, exist_ok=True)
-    report = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "cases": a.cases, "agent": a.agent, "judge": JUDGE, "summary": summary, "results": results}
+    report = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "cases": a.cases, "agent": a.agent, "judge": JUDGE, "repeat": a.repeat, "summary": summary, "results": results}
     json.dump(report, open(os.path.join(a.out, "report.json"), "w"), ensure_ascii=False, indent=1)
     md = markdown(summary, results, baseline)
     open(os.path.join(a.out, "report.md"), "w").write(md)
@@ -191,7 +212,11 @@ def main():
         print(f"baseline saved → {a.baseline}")
         return 0
     if baseline:
-        regressed = [r["id"] for r in results if not r["passed"] and any(b["id"] == r["id"] and b["passed"] for b in baseline["results"])]
+        # a case counts as regressed only if it passed before AND fell by more than 2×tolerance — a pass→fail
+        # flip of a few points is judge noise, not a change
+        bl = {b["id"]: b for b in baseline["results"]}
+        regressed = [r["id"] for r in results if not r["passed"] and r["id"] in bl and bl[r["id"]]["passed"]
+                     and bl[r["id"]]["score"] - r["score"] > 2 * a.tolerance]
         drop = baseline["summary"]["mean_score"] - summary["mean_score"]
         if drop > a.tolerance or regressed:
             print(f"REGRESSION: mean score {-drop:+.1f} vs baseline (tolerance {a.tolerance}); newly failing: {regressed}")
