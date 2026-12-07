@@ -156,6 +156,9 @@ services:
       WEB_DIR: /web                                    # built React app (Dockerfile web stage)
       ALLOWED_NEXT_ORIGINS: http://localhost:5173       # Vite dev server may receive post-login redirects
       LLM_MODEL: ${LLM_MODEL:-agent-default}
+      LLM_EXTERNAL_MODEL: ${LLM_EXTERNAL_MODEL:-}             # P18: out-of-boundary fallback alias; empty = data never leaves
+      LLM_EXTERNAL_TENANTS: ${LLM_EXTERNAL_TENANTS:-}         # comma-separated tenants that opted in
+      LLM_EXTERNAL_MAX_CLASS: ${LLM_EXTERNAL_MAX_CLASS:-internal}
       LITELLM_API_KEY: ${LITELLM_MASTER_KEY:-sk-local-master}   # local: master key; prod: a bff virtual key
     ports: ["${PORT_BFF:-20080}:8080"]
 

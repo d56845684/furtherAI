@@ -135,3 +135,64 @@ func TestLiteLLMErrorSurfaced(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalFallbackGate(t *testing.T) {
+	var models []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in oaRequest
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		models = append(models, in.Model)
+		if in.Model != "agent-external" {
+			http.Error(w, "bedrock down", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"model": "gemini-x", "choices": []any{map[string]any{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "ok"}}}})
+	}))
+	defer srv.Close()
+
+	var seen []ExternalDecision
+	m := NewLiteLLM(Config{BaseURL: srv.URL, Model: "agent-default", External: "agent-external", ExternalTenants: []string{"t1"},
+		OnExternal: func(_ context.Context, d ExternalDecision) error { seen = append(seen, d); return nil }})
+	hits := func(class string) *genai.Content {
+		// typed struct on purpose: in-memory sessions keep what the tool returned
+		type hit struct {
+			Class string `json:"classification"`
+		}
+		return &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{Name: "search_docs",
+			Response: map[string]any{"status": "ok", "result": []hit{{"public"}, {class}}}}}}}
+	}
+	for _, tc := range []struct {
+		tenant, class, reason string
+	}{
+		{"t1", "internal", ""},
+		{"t2", "internal", "tenant_not_allowed"},
+		{"", "internal", "tenant_not_allowed"},
+		{"t1", "confidential", "classification"},
+		{"t1", "restricted", "classification"},
+		{"t1", "top-secret", "classification"}, // unknown label fails closed
+	} {
+		models, seen = nil, nil
+		ctx := auth.WithClaims(context.Background(), auth.Claims{Subject: "u", Tenant: tc.tenant}, "tok")
+		var err error
+		for _, e := range m.GenerateContent(ctx, declaredReq(genai.NewContentFromText("q", genai.RoleUser), hits(tc.class)), false) {
+			err = e
+		}
+		wantModels := 2
+		if tc.reason != "" {
+			wantModels = 1
+		}
+		if (err == nil) != (tc.reason == "") || len(models) != wantModels || len(seen) != 1 || seen[0].Reason != tc.reason || seen[0].Class != tc.class {
+			t.Fatalf("%+v: err=%v models=%v decision=%+v", tc, err, models, seen)
+		}
+	}
+
+	// no External configured: the primary's error stands, nothing else is called
+	models = nil
+	plain := NewLiteLLM(Config{BaseURL: srv.URL, Model: "agent-default", ExternalTenants: []string{"t1"}})
+	ctx := auth.WithClaims(context.Background(), auth.Claims{Subject: "u", Tenant: "t1"}, "tok")
+	for _, err := range plain.GenerateContent(ctx, declaredReq(genai.NewContentFromText("q", genai.RoleUser)), false) {
+		if err == nil || len(models) != 1 {
+			t.Fatalf("default must not fall back: err=%v models=%v", err, models)
+		}
+	}
+}

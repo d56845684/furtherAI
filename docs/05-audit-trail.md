@@ -384,7 +384,7 @@ flowchart TB
 | `service.start` / `service.stop` | 各服務 | `actor_id=service:<name>` | `{version, config_sha256}` | success | | 異常重啟頻率 |
 | `config.change` | 各服務（runtime 設定變更） | | `{key, old_sha256, new_sha256}` | success | | |
 | `migration.apply` | CI / migrate | `actor_id=system:migration` | `{version, direction, checksum}` | success / failed | | failed |
-| `llm.call` | bff / gateway / ingest（可抽樣或彙總；完整記錄在 Langfuse） | `model_alias` | `{tokens_in, tokens_out, cost, latency_ms, fallback:boolean}` | success / failed | `upstream.llm_unavailable` | fallback 率 |
+| `llm.call` | bff / gateway / ingest（可抽樣或彙總；完整記錄在 Langfuse）。**跨供應商 fallback 的每次決定必寫**（P18，bff；`model_alias` = 邊界外別名） | `model_alias` | `{tokens_in, tokens_out, cost, latency_ms, fallback:boolean, external:boolean, data_class}` | success / failed / denied（外送被擋） | `upstream.llm_unavailable`、`llm.external_tenant_not_allowed`、`llm.external_classification` | fallback 率 |
 | `audit.archive` | archiver（每日） | `actor_id=service:archiver` | `{date, partition, files[], rows, sha256, manifest_sha256, prev_manifest_sha256}` | success / failed | `archive.failed` | failed 嚴重 |
 | `audit.verify` | archiver（每週） | | `{range, checked_days, mismatches[]}` | success / failed | `archive.hash_mismatch` | failed 嚴重 |
 | `audit.partition.create` / `audit.partition.detach` | archiver / migration | | `{partition, archived_manifest}` | success / failed | | detach 未封存 → 阻擋 |

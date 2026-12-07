@@ -28,6 +28,16 @@ func ValidLevel(s string) bool {
 	return false
 }
 
+// Rank orders levels; an unknown label ranks above restricted (fail closed).
+func Rank(level string) int {
+	for i, l := range Levels {
+		if level == l {
+			return i
+		}
+	}
+	return len(Levels)
+}
+
 var (
 	// 身分證 / 居留證（新式 A8/A9）
 	twID  = regexp.MustCompile(`\b[A-Z][1289]\d{8}\b`)

@@ -685,7 +685,7 @@ SELECT t.table_schema || '.' || t.table_name AS missing
 | Valkey 掛掉 | 工具清單改為直接查 PG；session、nonce、rate limit 計數無法使用 → 使用者需重新登入、高風險操作暫停、gateway rate limit **fail closed 回 429**（不允許無限制呼叫） |
 | Langfuse 看不到 generation 內容 | 預設不抓 prompt/response（`OTEL_CAPTURE_CONTENT=false`）；本機設 true | 
 | LiteLLM 掛掉 | 對話與向量檢索都無法使用 → 回傳「AI 服務暫時無法使用」；LiteLLM 至少 2 個副本 + 每個別名設定 fallback 模型 |
-| 上游模型供應商故障 | LiteLLM 依 fallback 設定切到備援模型（例如 Bedrock Claude → Gemini） |
+| 上游模型供應商故障 | LiteLLM 依 fallback 設定切到同供應商的備援模型；跨供應商（Bedrock → Gemini）只在租戶白名單且資料分級允許時由 bff 改送（P18），否則回錯誤 |
 | Langfuse 掛掉 | **不影響服務**：OTel exporter 非同步批次送出，佇列滿就丟棄並記錄 metric；稽核以 `audit.events` / `audit.record_changes` 為準，不依賴 Langfuse |
 | SFTPGo 掛掉 | 只影響上傳／瀏覽；Agent 檢索與原文下載不受影響 |
 | ingest 失敗 | SFTPGo event 重試；仍失敗則寫入 `kb.ingest_failures`，管理後台可手動重跑 |
@@ -755,6 +755,7 @@ Secrets           : AWS Secrets Manager + IRSA（每個 Pod 各自的 IAM role�
 | P15 | 回答品質可驗收：`scripts/eval.py` 評測集（真實對話 API + LLM 評審 + 引用命中 + baseline 回歸，exit 2），客戶題庫在 `deploy/eval/`（不進版控）；評測集第一次跑就抓到三個 bug：P13 的回歸（OIDC `scope` 被當工具 scope，網頁使用者沒有工具 → 改用 `tool_scope` claim）、Gemini 要求回傳 `thought_signature`（LiteLLM 轉接層現在原樣帶回）、工具呼叫上限計數器是程序共用而非每次 invocation（累積 20 次後所有對話都沒工具 → 計數器放進 run context） | 同一份 CSV 兩次跑分數差在容忍值內；改壞 prompt 時 exit 2。2026-12-07 補：單題在同一系統下可跳 35–100，加 `--repeat N` 取中位數、回歸判定改為「掉超過容忍值」或「pass→fail 且掉超過 2× 容忍值」，報表與 baseline 依題庫分檔 |
 | P16 | 審批流程（待決 #1 落地）：`tools.yaml limits`（單筆上限、24 小時累計上限、`second_approver_above` + `approver_roles`）；超過門檻的高風險呼叫在申請人確認後進 `awaiting_approver`，由另一位具核准角色者在「待核准」頁核准（理由必填）才執行；gateway 核准時以 SQL 複核申請人仍有授權，再以申請人的 RLS 上下文執行、核准人為稽核 actor；DB CHECK 禁止自己核准自己 | 單筆或 24 小時累計超限 → 403 且 `tool.limit` 事件，卡片不出現；50000 元退款確認後訂單仍是 paid，admin 核准後才 refunded，`record_changes.approval_id`／`tool.invoke.details.on_behalf_of` 可對上；申請人拒絕自己、非核准角色、重複核准、核准前被撤權各自回對應 reason_code |
 | P17 | 資料分級與 DLP：`authz.document_acl.classification`（public / internal / confidential / restricted；ingest 由路徑中的資料夾名給初值，後台「文件 ACL」可改、需理由）；gateway 對所有讀取類工具結果做基礎遮罩（身分證、通過 Luhn 的卡號 → `***`），`search_docs` 依每段文件分級加遮手機／Email（confidential）或整段不送模型只留標題（restricted）；遮罩與抽掉的數量寫進 `tool.invoke.details.dlp` | 同一人同一次檢索：internal 段落保留電話、身分證變 `***`；confidential 段落電話／Email／卡號全為 `***`；restricted 段落內容是固定提示、來源仍可點開；稽核 `details.dlp = {masked:4, withheld:1}`；不合法的分級值 DB CHECK 擋下 |
+| P18 | 外部模型的分級閘（待決 #2 落地）：跨供應商 fallback 預設關閉；bff 設了 `LLM_EXTERNAL_MODEL`（邊界外別名）才會在主模型失敗時改送，且只對 `LLM_EXTERNAL_TENANTS` 白名單租戶、只在這次請求內所有工具結果的 `classification` 不高於 `LLM_EXTERNAL_MAX_CLASS`（預設 internal）時放行；放行與擋下都寫 `llm.call`（`details.external / data_class`，擋下為 denied + `llm.external_*`），稽核寫不進去就不外送。LiteLLM router 的 `fallbacks` 只留同供應商 | 白名單租戶、對話只含 internal 文件：主模型掛掉仍有回答，稽核 `llm.call success external=true`；對話含 confidential 段落、或租戶不在白名單：回主模型的錯誤，稽核 `denied llm.external_classification / llm.external_tenant_not_allowed`；未設 `LLM_EXTERNAL_MODEL`：不會呼叫第二個模型 |
 | P11 | Ontology Metric：`kind=metric` 概念帶一段認證過的 SELECT（`mapping.sql`，具名參數 `:name`），ops_assistant 用 `run_metric` 執行；LLM 只能選指標、填參數 | 同一個指標不同部門的人跑出不同數字（RLS）；含 DELETE / `;` / 註解的 SQL 無法建立；交易 READ ONLY |
 | 之後 | 多 Agent（ADK sub-agents）、ReBAC（OpenFGA）、混合檢索（pgvector + 全文搜尋）、SQS 佇列、評測 | 依需求 |
 
@@ -840,7 +841,7 @@ Secrets           : AWS Secrets Manager + IRSA（每個 Pod 各自的 IAM role�
 model_list:
   - model_name: agent-default            # 規劃、對話
     litellm_params: { model: bedrock/<claude-model-id>, aws_region_name: ap-northeast-1 }
-  - model_name: agent-default-fallback
+  - model_name: agent-external           # 邊界外；只由 bff 的分級閘（P18）點名，不列入 router fallbacks
     litellm_params: { model: gemini/<gemini-model-id>, api_key: os.environ/GEMINI_API_KEY }
   - model_name: agent-fast               # 路由、分類、摘要
     litellm_params: { model: bedrock/<haiku-class-model-id> }
@@ -848,7 +849,7 @@ model_list:
     litellm_params: { model: bedrock/<embedding-model-id> }
 
 router_settings:
-  fallbacks: [{ agent-default: [agent-default-fallback] }]
+  fallbacks: [{ agent-default: [agent-fast] }]   # 只在同一供應商內備援；跨供應商由 bff 依租戶與資料分級決定（P18）
   redis_host: os.environ/VALKEY_HOST     # Valkey 相容 Redis 協定；多副本共用 rate limit 計數
   num_retries: 2
   timeout: 60
@@ -1020,7 +1021,7 @@ Langfuse 裡的 prompt 與工具結果是**經過 RLS 過濾後的真實業務�
 | # | 問題 | 建議預設 | 誰決定 |
 |---|---|---|---|
 | 1 | ~~高風險工具是否要金額上限 / 每日累計上限 / 第二人核准？~~ **P16 已做**：三者都在 `tools.yaml limits`，門檻值（`refund_order` 10 萬／30 萬／1 萬）是示範值，正式值仍要產品 + 財務拍板 | — | 產品 + 財務（只剩數字） |
-| 2 | LiteLLM fallback 到 Gemini 會把資料送出 AWS；是否允許？是否依租戶 / 資料分類限制？ | 預設 **不啟用** 跨供應商 fallback，改為 Bedrock 內兩個模型互為備援；需要 Gemini 時以租戶白名單開啟 | 資安 + 法遵 |
+| 2 | ~~LiteLLM fallback 到 Gemini 會把資料送出 AWS；是否允許？是否依租戶 / 資料分類限制？~~ **P18 已做**：預設不外送；`LLM_EXTERNAL_MODEL` + 租戶白名單 + 分級上限三者都過才 fallback，每次決定都有稽核。哪些租戶進白名單、上限是否維持 internal 仍要拍板 | — | 資安 + 法遵（只剩名單與上限） |
 | 3 | 權限變更（角色指派、ACL）是否需要雙人控管？ | 平台管理員角色的指派需雙人；一般 ACL 不需 | 資安 |
 | 4 | `authz.subjects.dept_ids` 真實來源：IdP SCIM 還是管理後台？ | IdP 為準；管理後台只能改「平台內自訂群組」，不能改部門 | IT |
 | 5 | 稽核保存年限 7 年是否符合產業法規？docs bucket 是否也需 Object Lock？ | 7 年；docs bucket 開 versioning + MFA Delete，不開 Object Lock | 法遵 |

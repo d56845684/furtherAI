@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/valkey-io/valkey-go"
 	"google.golang.org/adk/model"
@@ -23,6 +24,7 @@ import (
 	"github.com/ikala/agent-platform/internal/audit"
 	"github.com/ikala/agent-platform/internal/auth"
 	"github.com/ikala/agent-platform/internal/bff"
+	"github.com/ikala/agent-platform/internal/dlp"
 	"github.com/ikala/agent-platform/internal/httpx"
 	"github.com/ikala/agent-platform/internal/llm"
 	"github.com/ikala/agent-platform/internal/otelx"
@@ -107,7 +109,35 @@ func main() {
 	// model: fake for bring-up, LiteLLM otherwise (DESIGN §17)
 	var m model.LLM = llm.Fake{}
 	if envOr("LLM_PROVIDER", "litellm") == "litellm" {
-		m = llm.NewLiteLLM(llm.Config{BaseURL: mustEnv("LITELLM_URL"), APIKey: httpx.Getenv("LITELLM_API_KEY"), Model: envOr("LLM_MODEL", "agent-default")})
+		cfg := llm.Config{BaseURL: mustEnv("LITELLM_URL"), APIKey: httpx.Getenv("LITELLM_API_KEY"), Model: envOr("LLM_MODEL", "agent-default")}
+		// P18: cross-provider fallback is off unless an external alias is named,
+		// and then only for listed tenants and data up to LLM_EXTERNAL_MAX_CLASS.
+		// ponytail: tenant list in env; a table when tenants get an admin page.
+		if cfg.External = httpx.Getenv("LLM_EXTERNAL_MODEL"); cfg.External != "" {
+			cfg.ExternalTenants = strings.Split(httpx.Getenv("LLM_EXTERNAL_TENANTS"), ",")
+			cfg.ExternalMaxClass = envOr("LLM_EXTERNAL_MAX_CLASS", dlp.Internal)
+			if !dlp.ValidLevel(cfg.ExternalMaxClass) {
+				fatal(log, "LLM_EXTERNAL_MAX_CLASS", errors.New("must be one of public, internal, confidential, restricted"))
+			}
+			al := audit.Logger{Service: "bff", Version: version()}
+			cfg.OnExternal = func(ctx context.Context, d llm.ExternalDecision) error {
+				log.Warn("llm external fallback", "to", d.To, "tenant", d.Tenant, "class", d.Class, "allowed", d.Allowed, "reason", d.Reason)
+				c, ok := auth.ClaimsFrom(ctx)
+				if db == nil || !ok {
+					return nil
+				}
+				ev := audit.Event{Category: audit.CategorySystem, Action: "llm.call", Outcome: audit.OutcomeSuccess, ModelAlias: d.To, TenantID: c.Tenant,
+					Details: map[string]any{"fallback": true, "external": true, "data_class": d.Class}}
+				if !d.Allowed {
+					ev.Outcome, ev.ReasonCode = audit.OutcomeDenied, "llm.external_"+d.Reason
+				}
+				return audit.WithContext(ctx, db, audit.ForUser(c.Subject, c.Tenant, c.Depts, httpx.RequestIDFrom(ctx)), func(tx pgx.Tx) error {
+					_, err := al.Log(ctx, tx, ev)
+					return err
+				})
+			}
+		}
+		m = llm.NewLiteLLM(cfg)
 	}
 	log.Info("model", "name", m.Name())
 

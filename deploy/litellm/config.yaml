@@ -9,6 +9,14 @@ model_list:
     litellm_params:
       model: gemini/gemini-2.5-flash-lite
       api_key: os.environ/GEMINI_API_KEY
+  # P18: the out-of-boundary fallback. bff (LLM_EXTERNAL_MODEL) decides when it
+  # may be used, per tenant and data classification — do NOT list it under
+  # router_settings.fallbacks; router fallbacks stay within one provider.
+  # Local dev is all Gemini, so this alias only exercises the gate.
+  - model_name: agent-external
+    litellm_params:
+      model: gemini/gemini-2.5-flash-lite
+      api_key: os.environ/GEMINI_API_KEY
   - model_name: embedding              # dimension must match kb.chunks.embedding vector(1024)
     litellm_params:
       model: gemini/gemini-embedding-001

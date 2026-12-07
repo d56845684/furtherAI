@@ -12,6 +12,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/ikala/agent-platform/internal/auth"
+	"github.com/ikala/agent-platform/internal/dlp"
 	"github.com/ikala/agent-platform/internal/httpx"
 	"github.com/ikala/agent-platform/internal/otelx"
 )
@@ -28,6 +30,23 @@ type Config struct {
 	APIKey  string // LiteLLM virtual key for bff
 	Model   string // alias from deploy/litellm/config.yaml, e.g. agent-default
 	HTTP    *http.Client
+
+	// Cross-provider fallback (P18). External is an alias whose provider sits
+	// outside the data boundary (Gemini when the primary is Bedrock); empty =
+	// data never leaves. Keep LiteLLM's own router fallbacks within one
+	// provider: the router cannot see classification, so this decision is here.
+	External         string
+	ExternalTenants  []string // tenants that opted in
+	ExternalMaxClass string   // highest classification allowed to leave; "" = internal
+	// OnExternal records every decision (taken or blocked); an error blocks the fallback.
+	OnExternal func(ctx context.Context, d ExternalDecision) error
+}
+
+// ExternalDecision is what OnExternal sees when the primary model failed.
+type ExternalDecision struct {
+	To, Tenant, Class string // Class = highest classification in the request
+	Allowed           bool
+	Reason            string // why not, when !Allowed
 }
 
 // LiteLLM is a non-streaming model.LLM. ponytail: one response per call;
@@ -45,7 +64,10 @@ func (m *LiteLLM) Name() string { return "litellm/" + m.cfg.Model }
 
 func (m *LiteLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		resp, err := m.call(ctx, req)
+		resp, err := m.call(ctx, req, "")
+		if err != nil && m.cfg.External != "" && ctx.Err() == nil {
+			resp, err = m.external(ctx, req, err)
+		}
 		yield(resp, err)
 	}
 }
@@ -107,9 +129,82 @@ type oaResponse struct {
 	} `json:"usage"`
 }
 
-func (m *LiteLLM) call(ctx context.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+// external retries on the out-of-boundary alias, only for opted-in tenants and
+// only when nothing in the request is classified above ExternalMaxClass.
+// Otherwise the primary's error stands.
+func (m *LiteLLM) external(ctx context.Context, req *model.LLMRequest, cause error) (*model.LLMResponse, error) {
+	c, _ := auth.ClaimsFrom(ctx)
+	limit := m.cfg.ExternalMaxClass
+	if limit == "" {
+		limit = dlp.Internal
+	}
+	d := ExternalDecision{To: m.cfg.External, Tenant: c.Tenant, Class: maxClass(req.Contents)}
+	switch {
+	case c.Tenant == "" || !slices.Contains(m.cfg.ExternalTenants, c.Tenant):
+		d.Reason = "tenant_not_allowed"
+	case dlp.Rank(d.Class) > dlp.Rank(limit):
+		d.Reason = "classification"
+	default:
+		d.Allowed = true
+	}
+	if m.cfg.OnExternal != nil {
+		if err := m.cfg.OnExternal(ctx, d); err != nil {
+			return nil, fmt.Errorf("%w (external fallback not recorded: %v)", cause, err)
+		}
+	}
+	if !d.Allowed {
+		return nil, cause
+	}
+	return m.call(ctx, req, m.cfg.External)
+}
+
+// maxClass is the highest `classification` label on any tool result in the
+// request — exactly what would be sent. ponytail: unlabeled content (user
+// text, business tools like query_orders) counts as internal; give tools a
+// classification in tools.yaml if some business data must never leave.
+func maxClass(contents []*genai.Content) string {
+	top := dlp.Internal
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, e := range x {
+				if s, ok := e.(string); ok && k == "classification" && dlp.Rank(s) > dlp.Rank(top) {
+					top = s
+				}
+				walk(e)
+			}
+		case []any:
+			for _, e := range x {
+				walk(e)
+			}
+		}
+	}
+	for _, c := range contents {
+		if c == nil {
+			continue
+		}
+		for _, p := range c.Parts {
+			if p == nil || p.FunctionResponse == nil {
+				continue
+			}
+			// round-trip: in-memory sessions hold the tool's typed structs
+			var g any
+			if b, err := json.Marshal(p.FunctionResponse.Response); err != nil || json.Unmarshal(b, &g) != nil {
+				return dlp.Restricted // unreadable = assume the worst
+			}
+			walk(g)
+		}
+	}
+	return top
+}
+
+// call sends the request to alias, or to the configured model when alias is "".
+func (m *LiteLLM) call(ctx context.Context, req *model.LLMRequest, alias string) (*model.LLMResponse, error) {
 	oa := oaRequest{Model: m.cfg.Model}
-	if req.Model != "" && req.Model != m.Name() {
+	if alias != "" {
+		oa.Model = alias
+	} else if req.Model != "" && req.Model != m.Name() {
 		oa.Model = req.Model
 	}
 	if c, ok := auth.ClaimsFrom(ctx); ok {

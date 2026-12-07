@@ -27,6 +27,8 @@ scripts/seed-local.sh         # 把 Keycloak 測試使用者寫進權限表、�
 Port 衝突時在 `.env` 設 `PORT_*`。
 
 模型：`.env` 的 `LLM_PROVIDER=fake` 用腳本模型跑流程（不需金鑰）；`litellm`（預設）經 LiteLLM 呼叫 `deploy/litellm/config.yaml` 的 `agent-default`。
+
+外部模型的分級閘（P18）：預設主模型失敗就回錯誤，資料不會送到別的供應商。要開跨供應商備援，在 `.env` 設 `LLM_EXTERNAL_MODEL=agent-external`、`LLM_EXTERNAL_TENANTS=t1`（逗號分隔的租戶白名單）、需要時 `LLM_EXTERNAL_MAX_CLASS`（預設 `internal`）；之後只有白名單租戶、且該次對話的檢索結果沒有高於上限的分級時才會改送，放行與擋下都在稽核查得到（`action=llm.call`）。本機要看效果：`LLM_MODEL=agent-nope LLM_EXTERNAL_MODEL=agent-external LLM_EXTERNAL_TENANTS=t1 docker compose up -d bff`。
 **改了 `.env` 的金鑰要 `docker compose up -d --force-recreate litellm`**——環境變數在容器建立時就固定了。
 
 ### 測試帳號

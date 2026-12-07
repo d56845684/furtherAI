@@ -130,7 +130,7 @@ flowchart LR
 | T18 | I/E | 跨租戶 | tenant 判斷錯誤；RLS policy 漏 `tenant_id`；向量搜尋跨租戶 | 跨公司資料外洩 | `chunks_read` policy 比對 `a.tenant_id = s.tenant_id`（§8.1）；業務 RLS 比對 `app.tenant_id`（§9）；`tenant_id` 由 `authz.subjects` 決定而非 token claim（§6） | 共用 DB 的爆炸半徑 → 大租戶可改獨立 DB；越權矩陣測試必含跨租戶案例 |
 | T19 | R | 操作否認 | 使用者否認退款是自己確認的 | 爭議 | `approval_id` 連結 nonce、`sub`、參數雜湊、`client_ip`、`user_agent`（§12.3）；事件與異動同 transaction（§12.5）；Object Lock 封存 | 共用帳號／被盜帳號 → IdP MFA、session 綁定 |
 | T20 | D | 稽核寫入成為 DoS 面 | 大量拒絕事件灌爆 `audit.events` | 服務 fail closed | 月 partition、拒絕事件獨立 insert（§12.5）；rate limit 在稽核前執行（429 也要記錄但可彙總） | 需定義彙總規則（見 §9 缺漏） |
-| T21 | I | Embedding / 查詢文字外送到供應商 | 使用者查詢與文件 chunk 送到 Bedrock / Gemini | 資料離開 AWS（Gemini fallback 時） | Bedrock 走 VPC endpoint（§14）；fallback 到 Gemini 需資料分類允許 | 高敏感租戶應禁用非 AWS fallback → LiteLLM 依虛擬金鑰／tag 路由 |
+| T21 | I | Embedding / 查詢文字外送到供應商 | 使用者查詢與文件 chunk 送到 Bedrock / Gemini | 資料離開 AWS（Gemini fallback 時） | Bedrock 走 VPC endpoint（§14）；跨供應商 fallback 預設關閉；開啟後 bff 只對白名單租戶、且請求內工具結果分級 ≤ `LLM_EXTERNAL_MAX_CLASS` 時改送（P18），每次決定寫 `llm.call` | 未標分級的業務工具結果（如訂單）視為 internal；embedding 仍只走主供應商 |
 | T22 | E | 管理後台越權 | 一般使用者呼叫管理 API | 改權限 | `platform_admin` 角色（§11）後端檢查；管理操作進 `audit.events` admin 類；權限變更進 `record_changes` | 管理員本身作惡 → 雙人控管（稽核查原值已有，權限變更建議比照） |
 
 ---
@@ -269,7 +269,7 @@ flowchart LR
 | 應用 log | 內部（已遮罩） | TLS | CloudWatch KMS | 90 天 | lifecycle |
 | pgaudit / CloudTrail | 機密 | TLS | S3 Object Lock | 7 年 | 同稽核 |
 
-**跨境／外送**：唯一離開 AWS 的資料是送往 Gemini（fallback）的 prompt 與 embedding 輸入。高敏感租戶／Agent 必須停用非 AWS fallback，由 LiteLLM 依虛擬金鑰或 tag 路由。
+**跨境／外送**：唯一離開 AWS 的資料是送往 Gemini（fallback）的 prompt 與 embedding 輸入。預設不外送：bff 未設 `LLM_EXTERNAL_MODEL` 時沒有跨供應商 fallback；設了之後也只對 `LLM_EXTERNAL_TENANTS` 白名單租戶、且該次請求內容分級不高於 `LLM_EXTERNAL_MAX_CLASS`（預設 internal，即含 confidential／restricted 段落的對話不外送）才改送（P18）。LiteLLM router 的 `fallbacks` 只能列同供應商的別名。
 
 **個資刪除請求流程**：法務確認 → 刪除 `chat`、Langfuse trace、業務資料中的個資（依業務規則）→ `audit.*` 與 `record_changes` 中的舊值保留至保存期限屆滿 → 刪除動作本身寫入 `audit.events`（`category=admin`，`action=subject.erase`）。
 
@@ -328,4 +328,4 @@ flowchart LR
 7. HMAC 的防重放（timestamp 視窗）未明寫。
 8. 拒絕事件大量湧入時的彙總策略未定義（T20）。
 9. 權限變更（管理員指派角色）未要求雙人控管，僅稽核查原值有。
-10. 跨境資料（Gemini fallback）與資料分類的關係未定義。
+10. ~~跨境資料（Gemini fallback）與資料分類的關係未定義。~~ P18：租戶白名單 + 分級上限，見上方「跨境／外送」。
