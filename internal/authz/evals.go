@@ -69,11 +69,12 @@ func (s *Service) evalRoutes(mux *http.ServeMux, requireUser func(http.Handler) 
 	}
 	mux.Handle("GET /v1/admin/evals", ev(s.listEvals))
 	mux.Handle("GET /v1/admin/evals/{id}", ev(s.getEval))
-	mux.Handle("POST /v1/admin/evals", ev(s.publishEval))            // CLI: a finished run
-	mux.Handle("POST /v1/admin/evals/queue", ev(s.queueEval))        // UI: run this suite
-	mux.Handle("POST /v1/admin/evals/claim", ev(s.claimEval))        // worker: next queued run
-	mux.Handle("POST /v1/admin/evals/{id}/result", ev(s.finishEval)) // worker: done / failed
-	mux.Handle("POST /v1/admin/evals/{id}/cancel", ev(s.cancelEval)) // UI: give up on a queued / stuck run
+	mux.Handle("POST /v1/admin/evals", ev(s.publishEval))                // CLI: a finished run
+	mux.Handle("POST /v1/admin/evals/queue", ev(s.queueEval))            // UI: run this suite
+	mux.Handle("POST /v1/admin/evals/claim", ev(s.claimEval))            // worker: next queued run
+	mux.Handle("POST /v1/admin/evals/{id}/result", ev(s.finishEval))     // worker: done / failed
+	mux.Handle("POST /v1/admin/evals/{id}/cancel", ev(s.cancelEval))     // UI: give up on a queued / stuck run
+	mux.Handle("POST /v1/admin/evals/{id}/baseline", ev(s.markBaseline)) // UI: this finished run is (no longer) the reference
 	mux.Handle("PUT /v1/admin/eval-suites/{name}", ev(s.putSuite))
 	mux.Handle("DELETE /v1/admin/eval-suites/{name}", ev(s.deleteSuite))
 }
@@ -228,6 +229,28 @@ func (s *Service) cancelEval(w http.ResponseWriter, r *http.Request, sub Subject
 	}
 	if tag.RowsAffected() == 0 {
 		return bad(http.StatusConflict, "eval.not_running", "run already finished")
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// markBaseline flags a finished run as the baseline later runs of the same
+// suite and kind are compared with (the UI takes the latest flagged one), or
+// clears the flag. No re-run needed to move the reference.
+func (s *Service) markBaseline(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
+	var b struct {
+		Baseline bool `json:"baseline"`
+	}
+	if err := httpx.DecodeJSON(r, &b); err != nil {
+		return bad(http.StatusBadRequest, "validation.invalid_params", err.Error())
+	}
+	tag, err := tx.Exec(r.Context(), `UPDATE authz.eval_runs SET baseline = $3 WHERE tenant_id = $1 AND id::text = $2 AND status = 'done'`,
+		sub.TenantID, r.PathValue("id"), b.Baseline)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return bad(http.StatusConflict, "eval.not_done", "only a finished run can be a baseline")
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil

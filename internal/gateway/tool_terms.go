@@ -40,10 +40,18 @@ func SearchTerms(ctx context.Context, tx pgx.Tx, in Invocation) (Result, error) 
 		}
 	}
 	ids := make([]string, len(terms))
+	out := make([]any, len(terms))
 	for i, t := range terms {
-		ids[i] = t.ID
+		ids[i], out[i] = t.ID, t
+		// The no-match fallback is a pick-list, and the whole tree with synonyms and
+		// descriptions was ~20k chars that the model then carried through every
+		// following call of the turn. Topics and entities shrink to id + label; the
+		// few metrics and rules keep their contract and text.
+		if !matched && (t.Kind == "topic" || t.Kind == "entity") {
+			out[i] = map[string]string{"id": t.ID, "label": t.Label, "kind": t.Kind}
+		}
 	}
-	return Result{Data: map[string]any{"query": q, "matched": matched, "terms": terms}, ResourceIDs: ids}, nil
+	return Result{Data: map[string]any{"query": q, "matched": matched, "terms": out}, ResourceIDs: ids}, nil
 }
 
 type term struct {

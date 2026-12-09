@@ -1026,6 +1026,12 @@ function Quality({ guard }: { guard: Guard }) {
       await api.admin.send('POST', '/v1/admin/evals/queue', { suite: s.name, kind: csv(v.kind).includes('retrieval') ? 'retrieval' : 'answer', repeat: Number(v.repeat) || 1, baseline: v.baseline === 'yes' })
       await load()
     })
+  const markBaseline = (r: EvalRun, on: boolean) =>
+    guard(async () => {
+      await api.admin.send('POST', `/v1/admin/evals/${r.id}/baseline`, { baseline: on })
+      setSel(null)
+      await load()
+    })
   const cancel = (r: EvalRun) =>
     guard(async () => {
       await api.admin.send('POST', `/v1/admin/evals/${r.id}/cancel`, {})
@@ -1170,6 +1176,9 @@ function Quality({ guard }: { guard: Guard }) {
                   : ''}
                 {sel.base ? ` · 對照基準線 ${when(sel.base.ran_at)}` : ' · 沒有基準線可對照'}
               </Text>
+              <Button size="compact-xs" variant="default" ml="auto" onClick={() => void markBaseline(sel.run, !sel.run.baseline)}>
+                {sel.run.baseline ? '取消基準線' : '設為基準線'}
+              </Button>
               <SegmentedControl
                 size="xs"
                 value={onlyFailed}
