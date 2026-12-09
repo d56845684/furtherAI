@@ -82,6 +82,9 @@ type Service struct {
 	DB                *pgxpool.Pool
 	AuditDB           *pgxpool.Pool // auditor role, read-only; nil disables /v1/audit/*
 	Audit             audit.Logger
+	// MetricDB is a connection to the business PG (gateway's role) used only to
+	// PREPARE a metric's SQL when it is certified (P20); nil skips that check.
+	MetricDB *pgxpool.Pool
 }
 
 // subjectOrDeny loads the subject and applies the checks every endpoint

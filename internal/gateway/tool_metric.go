@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,19 +32,28 @@ func RunMetric(platform *pgxpool.Pool) Handler {
 				params[n] = v
 			}
 		}
-		var sql, label string
-		err := platform.QueryRow(ctx, `SELECT mapping->>'sql', label FROM kb.concepts WHERE tenant_id = $1 AND id = $2 AND kind = 'metric' AND status = 'certified'`,
-			in.Subject.TenantID, id).Scan(&sql, &label)
+		// hint is a caller mistake the model can fix: it travels back as the tool
+		// result's detail instead of the generic "tool execution failed" (P19).
+		hint := func(format string, a ...any) error {
+			return &Failure{"validation.invalid_params", fmt.Sprintf(format, a...), http.StatusBadRequest, nil}
+		}
+		var mapping, label string
+		err := platform.QueryRow(ctx, `SELECT mapping::text, label FROM kb.concepts WHERE tenant_id = $1 AND id = $2 AND kind = 'metric' AND status = 'certified'`,
+			in.Subject.TenantID, id).Scan(&mapping, &label)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return Result{}, fmt.Errorf("metric %q not found or not certified", id)
+			return Result{}, hint("metric %q not found or not certified; call search_terms to list the metrics (kind=metric)", id)
 		}
 		if err != nil {
 			return Result{}, err
 		}
-		if err := tools.CheckMetricSQL(sql); err != nil { // re-check: the DB row could have been edited by hand
+		spec, err := tools.ParseMetricSpec([]byte(mapping)) // re-check: the DB row could have been edited by hand
+		if err != nil {
 			return Result{}, fmt.Errorf("metric %q rejected: %w", id, err)
 		}
-		q, args, err := tools.BindMetric(sql, params)
+		if params, err = spec.Resolve(params); err != nil {
+			return Result{}, hint("metric %q: %v", id, err)
+		}
+		q, args, err := tools.BindMetric(spec.SQL, params)
 		if err != nil {
 			return Result{}, err
 		}
@@ -80,10 +90,11 @@ func RunMetric(platform *pgxpool.Pool) Handler {
 		if truncated {
 			out = out[:metricRowCap]
 		}
-		return Result{
-			Data:        map[string]any{"metric": id, "label": label, "columns": cols, "rows": orEmptyRows(out), "truncated": truncated},
-			ResourceIDs: []string{id},
-		}, nil
+		data := map[string]any{"metric": id, "label": label, "params": params, "columns": cols, "rows": orEmptyRows(out), "truncated": truncated}
+		if len(spec.Columns) > 0 {
+			data["column_info"] = spec.Columns // units and meaning, so the answer does not guess them
+		}
+		return Result{Data: data, ResourceIDs: []string{id}}, nil
 	}
 }
 

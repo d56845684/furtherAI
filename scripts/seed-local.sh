@@ -35,9 +35,14 @@ INSERT INTO kb.concepts (tenant_id, id, parent_id, path, label, synonyms, descri
   ('t1','orders',NULL,'orders','訂單','{order,訂單資料}','業務訂單（business.orders）','entity','{"table":"business.orders"}','certified','system:seed-local',now()),
   ('t1','orders_by_status','orders','orders.orders_by_status','各狀態訂單數與金額','{訂單統計,狀態分布}','依狀態彙總我看得到的訂單：筆數與總金額','metric',
      '{"sql":"SELECT status, count(*) AS orders, sum(amount)::float8 AS amount FROM business.orders GROUP BY status ORDER BY status"}','certified','system:seed-local',now()),
-  ('t1','orders_total_by_status','orders','orders.orders_total_by_status','指定狀態的訂單總額','{總額,某狀態金額}','參數 status = open|paid|refunded|cancelled；回傳筆數與總金額','metric',
-     '{"sql":"SELECT count(*) AS orders, coalesce(sum(amount),0)::float8 AS amount FROM business.orders WHERE status = :status"}','certified','system:seed-local',now())
-  ON CONFLICT DO NOTHING;
+  ('t1','orders_total_by_status','orders','orders.orders_total_by_status','指定狀態的訂單總額','{總額,某狀態金額}','某一個狀態的訂單筆數與總金額','metric',
+     '{"sql":"SELECT count(*) AS orders, coalesce(sum(amount),0)::float8 AS amount FROM business.orders WHERE status = :status",
+       "params":{"status":{"description":"訂單狀態","values":{"open":"未付款","paid":"已付款","refunded":"已退款","cancelled":"已取消"},"default":"paid"}},
+       "columns":{"orders":{"description":"訂單筆數","unit":"筆"},"amount":{"description":"訂單總金額","unit":"TWD"}},
+       "examples":["已付款的訂單總金額是多少","退款的訂單有幾筆"]}','certified','system:seed-local',now())
+  ,('t1','orders_amount_rule','orders','orders.orders_amount_rule','訂單金額口徑','{營收,金額定義}','金額一律是新台幣（TWD）。使用者問「營收」時只算已付款（paid）的訂單，不含已退款與已取消。','rule','{}','certified','system:seed-local',now())
+  ON CONFLICT (tenant_id, id) DO UPDATE SET mapping = EXCLUDED.mapping   -- re-running the seed delivers a changed contract
+    WHERE kb.concepts.mapping IS DISTINCT FROM EXCLUDED.mapping AND kb.concepts.certified_by = 'system:seed-local';
 COMMIT;
 SQL
 # demo orders (business.orders has no INSERT grant for app roles → superuser with a system audit context)
@@ -45,11 +50,13 @@ docker compose exec -T postgres psql -U postgres -d postgres -v ON_ERROR_STOP=1 
 BEGIN;
 SELECT audit.set_context('{"actor_id":"system:seed-local","actor_type":"system","channel":"admin","request_id":"00000000-0000-0000-0000-00000000c0de"}');
 INSERT INTO business.orders (tenant_id, dept_id, owner_id, customer_id, amount, status, card_last4, card_token)
+SELECT * FROM (
 SELECT 't1','sales','$ALICE','cust-'||g, 1000*g, (ARRAY['open','paid','paid','refunded'])[1+g%4], '4242', 'tok_secret_'||g FROM generate_series(1,6) g
 UNION ALL
 SELECT 't1','hr','$BOB','cust-hr-'||g, 500*g, 'paid', NULL, NULL FROM generate_series(1,3) g
 UNION ALL
-SELECT 't1','finance','someone-else','cust-fin-'||g, 9999, 'paid', NULL, NULL FROM generate_series(1,2) g;
+SELECT 't1','finance','someone-else','cust-fin-'||g, 9999, 'paid', NULL, NULL FROM generate_series(1,2) g
+) demo WHERE NOT EXISTS (SELECT 1 FROM business.orders WHERE tenant_id = 't1' AND customer_id = 'cust-1');   -- re-runnable
 COMMIT;
 SQL
 echo "seeded: alice=$ALICE bob=$BOB admin=$ADMIN; orders: sales×6 hr×3 finance×2"

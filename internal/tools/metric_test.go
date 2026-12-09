@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -59,5 +60,43 @@ func TestBindMetric(t *testing.T) {
 	// a :: cast is not a placeholder
 	if got := MetricParams("SELECT '1'::int"); got != nil {
 		t.Fatalf("cast parsed as param: %v", got)
+	}
+}
+
+func TestMetricSpec(t *testing.T) {
+	ok := `{"sql":"SELECT count(*) FROM o WHERE status = :status AND dept = :dept",
+	        "params":{"status":{"description":"訂單狀態","values":{"paid":"已付款","open":"未付款"},"default":"paid"}},
+	        "columns":{"count":{"unit":"筆"}},"examples":["已付款訂單有幾筆"]}`
+	s, err := ParseMetricSpec([]byte(ok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// default fills in, free-text param passes through
+	got, err := s.Resolve(map[string]string{"dept": "sales"})
+	if err != nil || got["status"] != "paid" || got["dept"] != "sales" {
+		t.Fatalf("resolve: %v %v", got, err)
+	}
+	// errors carry what the model needs to retry
+	for given, want := range map[string]string{
+		`{"status":"shipped","dept":"x"}`: "one of: open（未付款）, paid（已付款）",
+		`{"status":"paid"}`:               `missing parameter "dept"`,
+		`{"dept":"x","region":"tw"}`:      "this metric takes: status, dept",
+	} {
+		var g map[string]string
+		_ = json.Unmarshal([]byte(given), &g)
+		if _, err := s.Resolve(g); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: want %q in error, got %v", given, want, err)
+		}
+	}
+	for _, bad := range []string{
+		`{"sql":"SELECT 1","param":{}}`,                                        // typo'd key
+		`{"sql":"SELECT 1","params":{"status":{}}}`,                            // no such placeholder
+		`{"sql":"SELECT :s","params":{"s":{"values":{"a":""},"default":"b"}}}`, // default outside values
+		`{"sql":"DELETE FROM o"}`,                                              // sql check still applies
+		`{"sql":"SELECT 1","examples":[""]}`,
+	} {
+		if _, err := ParseMetricSpec([]byte(bad)); err == nil {
+			t.Fatalf("accepted: %s", bad)
+		}
 	}
 }

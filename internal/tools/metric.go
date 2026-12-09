@@ -1,9 +1,13 @@
 package tools
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 )
 
@@ -41,6 +45,126 @@ func CheckMetricSQL(sql string) error {
 		return fmt.Errorf("sql must not contain %q", strings.ToUpper(m))
 	}
 	return nil
+}
+
+// MetricSpec is a metric concept's mapping: the SQL plus the contract the
+// model reads before calling it (P19, after Wren AI's MDL: say what the data
+// means — allowed values and their meaning, defaults, units, example
+// questions — instead of letting the model guess from names).
+type MetricSpec struct {
+	SQL      string                  `json:"sql"`
+	Params   map[string]MetricParam  `json:"params,omitempty"`
+	Columns  map[string]MetricColumn `json:"columns,omitempty"`
+	Examples []string                `json:"examples,omitempty"` // questions this metric answers; search_terms matches on them
+	// Suggested are questions users asked that ran this metric (P20). Never shown
+	// to the model or matched on until an admin moves one into Examples.
+	Suggested []string `json:"suggested_examples,omitempty"`
+}
+
+const MaxSuggestedExamples = 20
+
+type MetricParam struct {
+	Description string            `json:"description,omitempty"`
+	Values      map[string]string `json:"values,omitempty"` // allowed value → meaning; empty = free text
+	Default     *string           `json:"default,omitempty"`
+}
+
+type MetricColumn struct {
+	Description string `json:"description,omitempty"`
+	Unit        string `json:"unit,omitempty"`
+}
+
+// ParseMetricSpec decodes and checks a metric mapping. Unknown keys are
+// rejected so a typo ("param:") is an error, not a silently ignored contract.
+func ParseMetricSpec(raw []byte) (MetricSpec, error) {
+	var s MetricSpec
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&s); err != nil {
+		return s, fmt.Errorf("mapping: %w (allowed keys: sql, params, columns, examples, suggested_examples)", err)
+	}
+	if err := CheckMetricSQL(s.SQL); err != nil {
+		return s, fmt.Errorf("mapping.sql: %w", err)
+	}
+	declared := MetricParams(s.SQL)
+	for name, p := range s.Params {
+		if !slices.Contains(declared, name) {
+			return s, fmt.Errorf("mapping.params.%s: no :%s placeholder in the sql (placeholders: %s)", name, name, strings.Join(declared, ", "))
+		}
+		if _, ok := p.Values[deref(p.Default)]; p.Default != nil && len(p.Values) > 0 && !ok {
+			return s, fmt.Errorf("mapping.params.%s: default %q is not one of its values", name, *p.Default)
+		}
+	}
+	for key, list := range map[string][]string{"examples": s.Examples, "suggested_examples": s.Suggested} {
+		if len(list) > MaxSuggestedExamples || slices.ContainsFunc(list, func(e string) bool { return strings.TrimSpace(e) == "" || len(e) > 300 }) {
+			return s, fmt.Errorf("mapping.%s: at most %d, each 1..300 chars", key, MaxSuggestedExamples)
+		}
+	}
+	return s, nil
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// Resolve fills defaults and checks declared values. Errors are written for
+// the model to act on: they name what is allowed, so the retry can be right.
+func (s MetricSpec) Resolve(given map[string]string) (map[string]string, error) {
+	declared := MetricParams(s.SQL)
+	out := map[string]string{}
+	for n, v := range given {
+		if !slices.Contains(declared, n) {
+			return nil, fmt.Errorf("unknown parameter %q; this metric takes: %s", n, orNone(declared))
+		}
+		out[n] = v
+	}
+	for _, n := range declared {
+		p := s.Params[n]
+		v, ok := out[n]
+		if !ok && p.Default != nil {
+			v, ok = *p.Default, true
+			out[n] = v
+		}
+		if !ok {
+			return nil, fmt.Errorf("missing parameter %q%s", n, p.hint())
+		}
+		if _, allowed := p.Values[v]; len(p.Values) > 0 && !allowed {
+			return nil, fmt.Errorf("parameter %q = %q is not allowed%s", n, v, p.hint())
+		}
+	}
+	return out, nil
+}
+
+func (p MetricParam) hint() string {
+	var parts []string
+	if p.Description != "" {
+		parts = append(parts, p.Description)
+	}
+	if len(p.Values) > 0 {
+		vals := make([]string, 0, len(p.Values))
+		for v, meaning := range p.Values {
+			if meaning != "" {
+				v += "（" + meaning + "）"
+			}
+			vals = append(vals, v)
+		}
+		sort.Strings(vals)
+		parts = append(parts, "one of: "+strings.Join(vals, ", "))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, "; ") + ")"
+}
+
+func orNone(names []string) string {
+	if len(names) == 0 {
+		return "no parameters"
+	}
+	return strings.Join(names, ", ")
 }
 
 // MetricParams lists the :name placeholders in order of first appearance.

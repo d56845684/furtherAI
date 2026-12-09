@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"sync"
@@ -97,6 +99,25 @@ func (c *Clients) AllowedTools(ctx context.Context, token string) ([]string, err
 	return out.Tools, nil
 }
 
+// SuggestExample offers the user's question to authz as a candidate example
+// for a metric that just answered it (P20). Best effort: an admin decides.
+func (c *Clients) SuggestExample(ctx context.Context, token, metric, question string) {
+	body, _ := json.Marshal(map[string]string{"question": question})
+	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, c.AuthzURL+"/v1/me/metrics/"+url.PathEscape(metric)+"/examples", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	hr.Header.Set("Authorization", "Bearer "+token)
+	hr.Header.Set("Content-Type", "application/json")
+	hr.Header.Set(httpx.HeaderRequestID, httpx.RequestIDFrom(ctx))
+	resp, err := c.HTTP.Do(hr)
+	if err != nil {
+		slog.WarnContext(ctx, "suggest example", "metric", metric, "err", err)
+		return
+	}
+	resp.Body.Close()
+}
+
 // Invoke runs a tool at gateway. Policy denials and tool failures are returned
 // as a result map (status denied/failed) so the LLM can explain them to the
 // user; only transport errors are Go errors.
@@ -130,7 +151,7 @@ func (c *Clients) Invoke(ctx context.Context, token, agentID, chatID, name strin
 		return out, nil
 	}
 	status := "failed"
-	if resp.StatusCode < 500 {
+	if resp.StatusCode < 500 && resp.StatusCode != http.StatusBadRequest { // 400 = fixable arguments, not a policy denial
 		status = "denied"
 	}
 	return map[string]any{"status": status, "reason_code": out["reason_code"], "detail": out["detail"]}, nil

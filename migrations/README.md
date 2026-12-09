@@ -19,6 +19,7 @@
 | `0013_ontology` | `ltree`；`kb.concepts`（概念樹，`status` suggested/certified）、`kb.doc_labels`（文件標籤，`source` manual/suggested）；authz_svc 讀寫、agent_gateway 讀、ingest_svc 寫 suggested。沒有 RLS：標籤不是權限 | `migrator` |
 | `0015_scim_scopes` | `authz.subjects` 加 `user_name`／`email`（SCIM）；`authz.api_keys` 加 `scopes`／`ip_allow` | `migrator` |
 | `0014_api_keys` | `authz.api_keys`（個人 API 金鑰，只存 sha256；撤銷以外不更新，使用紀錄在 audit.events `auth_method=apikey:<key_id>`）；bff_svc 取得 authz USAGE + api_keys/subjects SELECT | `migrator` |
+| `0018_concept_rule` | `kb.concepts.kind` 多一個值 `rule`（業務規則，P20） | `migrator` |
 
 ## 執行
 

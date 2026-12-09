@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -12,9 +13,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gopkg.in/yaml.v3"
 
 	"github.com/ikala/agent-platform/internal/audit"
+	"github.com/ikala/agent-platform/internal/dlp"
 	"github.com/ikala/agent-platform/internal/httpx"
 	"github.com/ikala/agent-platform/internal/tools"
 )
@@ -59,7 +62,7 @@ type conceptBody struct {
 	Reason      string          `json:"reason"`
 }
 
-var conceptKinds = []string{"topic", "entity", "metric"}
+var conceptKinds = []string{"topic", "entity", "metric", "rule"}
 
 func (s *Service) ontologyRoutes(mux *http.ServeMux, requireUser func(http.Handler) http.Handler) {
 	adm := func(f func(http.ResponseWriter, *http.Request, Subject, pgx.Tx) error) http.Handler {
@@ -78,6 +81,7 @@ func (s *Service) ontologyRoutes(mux *http.ServeMux, requireUser func(http.Handl
 	mux.Handle("GET /v1/concepts", usr(s.listConcepts(true)))
 	mux.Handle("GET /v1/me/documents", usr(s.myDocuments))
 	mux.Handle("PUT /v1/me/documents/{doc_id}/labels", usr(s.putLabels))
+	mux.Handle("POST /v1/me/metrics/{id}/examples", usr(s.suggestExample))
 }
 
 const conceptCols = `k.id, k.parent_id, k.path::text, k.label, k.synonyms, k.description, k.kind, k.mapping, k.status, k.certified_by, k.certified_at,
@@ -134,21 +138,95 @@ func validConcept(b conceptBody) error {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "description too long")
 	}
 	if b.Kind != nil && !slices.Contains(conceptKinds, *b.Kind) {
-		return bad(http.StatusBadRequest, "validation.invalid_params", "kind must be topic|entity|metric")
+		return bad(http.StatusBadRequest, "validation.invalid_params", "kind must be topic|entity|metric|rule")
 	}
 	if b.Status != nil && *b.Status != "suggested" && *b.Status != "certified" {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "status must be suggested|certified")
+	}
+	// rule: the description is the rule
+	if b.Kind != nil && *b.Kind == "rule" && b.ID != nil && (b.Description == nil || strings.TrimSpace(*b.Description) == "") {
+		return bad(http.StatusBadRequest, "validation.invalid_params", "rule needs a description (the rule text)")
 	}
 	// metric: mapping.sql is the one thing the agent will run — check it here so a bad one never gets certified
 	if b.Kind != nil && *b.Kind == "metric" {
 		if b.Mapping == nil {
 			return bad(http.StatusBadRequest, "validation.invalid_params", "metric needs mapping.sql")
 		}
-		sql, _ := (*b.Mapping)["sql"].(string)
-		if err := tools.CheckMetricSQL(sql); err != nil {
-			return bad(http.StatusBadRequest, "validation.invalid_params", "mapping.sql: "+err.Error())
+		raw, _ := json.Marshal(*b.Mapping)
+		if _, err := tools.ParseMetricSpec(raw); err != nil { // sql + its contract (params / columns / examples)
+			return bad(http.StatusBadRequest, "validation.invalid_params", err.Error())
 		}
 	}
+	return nil
+}
+
+// planMetric asks the business PG to PREPARE a certified metric's SQL (P20,
+// Wren's dry-plan): parse and analysis only, so a misspelled column or table
+// fails here with PG's own message instead of the first time a user asks.
+// Nothing is executed, no row is read and no RLS context is needed.
+func (s *Service) planMetric(ctx context.Context, c Concept) error {
+	if s.MetricDB == nil || c.Kind != "metric" || c.Status != "certified" {
+		return nil
+	}
+	raw, _ := json.Marshal(c.Mapping)
+	spec, err := tools.ParseMetricSpec(raw)
+	if err != nil {
+		return bad(http.StatusBadRequest, "validation.invalid_params", c.ID+": "+err.Error())
+	}
+	blank := map[string]string{}
+	for _, n := range tools.MetricParams(spec.SQL) {
+		blank[n] = ""
+	}
+	q, _, err := tools.BindMetric(spec.SQL, blank)
+	if err != nil {
+		return err
+	}
+	conn, err := s.MetricDB.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("metric check db: %w", err)
+	}
+	defer conn.Release()
+	if _, err := conn.Conn().Prepare(ctx, "", q); err != nil {
+		var pe *pgconn.PgError
+		if !errors.As(err, &pe) {
+			return fmt.Errorf("metric check db: %w", err)
+		}
+		msg := pe.Message
+		if pe.Hint != "" {
+			msg += " — " + pe.Hint
+		}
+		return bad(http.StatusBadRequest, "validation.invalid_params", c.ID+": mapping.sql does not plan on the business database: "+msg)
+	}
+	return nil
+}
+
+// suggestExample: bff posts the user's question after a chat turn in which
+// run_metric succeeded. It lands in mapping.suggested_examples — invisible to
+// the model until an admin accepts it (machine suggests, a person certifies).
+// ponytail: any signed-in user of the tenant can call this; it is capped, masked
+// and admin-only to read. A dismissed question can be suggested again — keep a
+// dismissed list if that gets noisy.
+func (s *Service) suggestExample(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
+	var b struct {
+		Question string `json:"question"`
+	}
+	if err := httpx.DecodeJSON(r, &b); err != nil {
+		return bad(http.StatusBadRequest, "validation.invalid_params", err.Error())
+	}
+	q, _ := dlp.MaskText(strings.TrimSpace(b.Question), dlp.Confidential)
+	if q == "" || len(q) > 300 {
+		httpx.WriteJSON(w, 200, map[string]any{"added": false}) // too long to be a reusable example
+		return nil
+	}
+	tag, err := tx.Exec(r.Context(), `
+		UPDATE kb.concepts SET mapping = jsonb_set(mapping, '{suggested_examples}', coalesce(mapping->'suggested_examples', '[]') || to_jsonb($3::text))
+		 WHERE tenant_id = $1 AND id = $2 AND kind = 'metric' AND status = 'certified'
+		   AND NOT coalesce(mapping->'examples', '[]') ? $3 AND NOT coalesce(mapping->'suggested_examples', '[]') ? $3
+		   AND jsonb_array_length(coalesce(mapping->'suggested_examples', '[]')) < $4`, sub.TenantID, r.PathValue("id"), q, tools.MaxSuggestedExamples)
+	if err != nil {
+		return err
+	}
+	httpx.WriteJSON(w, 200, map[string]any{"added": tag.RowsAffected() == 1})
 	return nil
 }
 
@@ -244,6 +322,9 @@ func (s *Service) createConcept(w http.ResponseWriter, r *http.Request, sub Subj
 	if err != nil {
 		return err
 	}
+	if err := s.planMetric(r.Context(), x); err != nil {
+		return err
+	}
 	etag(w, x.RowVersion)
 	httpx.WriteJSON(w, http.StatusCreated, x)
 	return nil
@@ -292,6 +373,9 @@ func (s *Service) patchConcept(w http.ResponseWriter, r *http.Request, sub Subje
 	}
 	after, err := s.loadConcept(r.Context(), tx, sub.TenantID, x.ID)
 	if err != nil {
+		return err
+	}
+	if err := s.planMetric(r.Context(), after); err != nil { // certifying, or editing a certified metric
 		return err
 	}
 	etag(w, after.RowVersion)
@@ -381,6 +465,9 @@ func (s *Service) importOntology(w http.ResponseWriter, r *http.Request, sub Sub
 			if errors.As(err, &d) {
 				return bad(d.Status, d.Code, c.ID+": "+d.Detail) // say which entry failed; the whole import rolls back
 			}
+			return err
+		}
+		if err := s.planMetric(r.Context(), c); err != nil {
 			return err
 		}
 		ids = append(ids, c.ID)

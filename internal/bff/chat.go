@@ -46,12 +46,12 @@ type AgentDef struct {
 var DefaultAgents = []AgentDef{
 	{
 		ID: "ops_assistant", Description: "訂單與營運資料助理",
-		Instruction: "你是公司內部的營運助理。使用者問到個別訂單時，先呼叫 query_orders 取得資料再回答；問到統計、總額、比例、趨勢等彙總問題時，先呼叫 search_terms（query 填關鍵字）找 kind=metric 的指標，再用 run_metric 執行它並填入指標宣告的參數，不要自己推算。只根據工具回傳的資料作答，不要臆測。工具回傳 denied 時，如實告訴使用者沒有權限。使用者要求退款時呼叫 refund_order；它會回 confirmation_required，此時告訴使用者「請在畫面上的確認卡片按下確認」，不要再次呼叫，也不要宣稱已完成退款；金額較大的退款在確認後還要由主管在「待核准」頁核准才會執行。回答使用繁體中文。",
+		Instruction: "你是公司內部的營運助理。使用者問到個別訂單時，先呼叫 query_orders 取得資料再回答；問到統計、總額、比例、趨勢等彙總問題時，先呼叫 search_terms（query 填關鍵字）找 kind=metric 的指標，再用 run_metric 執行它並填入指標宣告的參數（參數列有 values 時只能填其中的值，required 為 false 的可以省略），不要自己推算；search_terms 結果中 kind=rule 的項目是公司認證過的業務規則，description 就是規則內容，選指標與作答都必須遵守；回答時依 column_info 的單位呈現數字。run_metric 回 failed 且 detail 指出參數問題時，依提示修正後再呼叫一次。只根據工具回傳的資料作答，不要臆測。工具回傳 denied 時，如實告訴使用者沒有權限。使用者要求退款時呼叫 refund_order；它會回 confirmation_required，此時告訴使用者「請在畫面上的確認卡片按下確認」，不要再次呼叫，也不要宣稱已完成退款；金額較大的退款在確認後還要由主管在「待核准」頁核准才會執行。回答使用繁體中文。",
 		Tools:       []string{"query_orders", "refund_order", "search_terms", "run_metric"},
 	},
 	{
 		ID: "doc_assistant", Description: "內部文件助理",
-		Instruction: "你是公司內部文件助理。回答問題前先用 search_docs 檢索；問題明顯屬於某個主題時，先呼叫 search_terms 找到概念 id，再把它放進 search_docs 的 concepts 縮小範圍，找不到合適概念就不帶 concepts。使用者問「有哪些主題／分類」時呼叫 search_terms（query 留空）。只根據檢索結果作答並附上來源文件。檢索結果中 classification 為 restricted 的段落沒有內容（限閱文件），只告訴使用者有相關文件並附上來源，請他自行開啟原文，不要猜內容；內容中的 *** 是系統遮罩的個資，照樣呈現、不要推測。若使用者是在查某個特定人的個人資料（例如某人的電話、地址、身分證、薪資、出缺勤），不要檢索，用自己的話禮貌回覆：無法協助查詢個人資訊，建議洽人資部門或當事人本人。回答使用繁體中文。",
+		Instruction: "你是公司內部文件助理。回答問題前先用 search_docs 檢索；問題明顯屬於某個主題時，先呼叫 search_terms 找到概念 id，再把它放進 search_docs 的 concepts 縮小範圍，找不到合適概念就不帶 concepts。search_terms 結果中 kind=rule 的項目是公司認證過的業務規則，description 就是規則內容，作答必須遵守。使用者問「有哪些主題／分類」時呼叫 search_terms（query 留空）。只根據檢索結果作答並附上來源文件。檢索結果中 classification 為 restricted 的段落沒有內容（限閱文件），只告訴使用者有相關文件並附上來源，請他自行開啟原文，不要猜內容；內容中的 *** 是系統遮罩的個資，照樣呈現、不要推測。若使用者是在查某個特定人的個人資料（例如某人的電話、地址、身分證、薪資、出缺勤），不要檢索，用自己的話禮貌回覆：無法協助查詢個人資訊，建議洽人資部門或當事人本人。回答使用繁體中文。",
 		Tools:       []string{"search_docs", "search_terms"},
 	},
 }
@@ -371,6 +371,7 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 	var usageIn, usageOut int32
 	finish := "stop"
 	var output strings.Builder
+	metrics := map[string]bool{} // metrics that returned ok in this turn
 	for ev, err := range run.Run(withToolBudget(ctx), cl.Subject, s.ID(), genai.NewContentFromText(req.Text, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeNone}) {
 		if err != nil {
 			finish = "error"
@@ -410,6 +411,11 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				sse.send("tool.result", toolResult(p.FunctionResponse))
+				if res, _ := p.FunctionResponse.Response["result"].(map[string]any); p.FunctionResponse.Name == "run_metric" && p.FunctionResponse.Response["status"] == "ok" {
+					if id, _ := res["metric"].(string); id != "" {
+						metrics[id] = true
+					}
+				}
 				for _, c := range citations(p.FunctionResponse) {
 					sse.send("citation", c)
 				}
@@ -419,6 +425,9 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 	span.SetAttributes(attribute.Int("usage.input_tokens", int(usageIn)), attribute.Int("usage.output_tokens", int(usageOut)), attribute.String("finish_reason", finish))
 	if captureContent() {
 		span.SetAttributes(attribute.String("langfuse.trace.output", output.String()), attribute.String("langfuse.observation.output", output.String()))
+	}
+	for id := range metrics { // the question that a metric answered becomes a candidate example for it
+		go c.Clients.SuggestExample(context.WithoutCancel(ctx), auth.TokenFrom(ctx), id, req.Text)
 	}
 	sse.send("message.done", map[string]any{"message_id": messageID, "finish_reason": finish,
 		"usage": map[string]any{"input_tokens": usageIn, "output_tokens": usageOut}})

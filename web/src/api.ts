@@ -193,7 +193,7 @@ export type Concept = Stamp & {
   label: string
   synonyms: string[]
   description: string
-  kind: 'topic' | 'entity' | 'metric'
+  kind: 'topic' | 'entity' | 'metric' | 'rule'
   mapping: Record<string, unknown>
   status: 'suggested' | 'certified'
   certified_by: string | null

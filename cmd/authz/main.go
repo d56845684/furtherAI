@@ -56,6 +56,12 @@ func main() {
 	}
 
 	svc := &authz.Service{DB: pool, Audit: audit.Logger{Service: "authz", Version: version()}, DeptsManagedByIdP: httpx.Getenv("SCIM_MANAGES_DEPTS") == "true"}
+	if u := httpx.Getenv("METRIC_CHECK_DATABASE_URL"); u != "" { // business PG, gateway's role: PREPARE a metric's SQL when it is certified
+		if svc.MetricDB, err = pgxpool.New(ctx, u); err != nil {
+			fatal(log, "metric check db", err)
+		}
+		defer svc.MetricDB.Close()
+	}
 	if u := httpx.Getenv("AUDIT_DATABASE_URL"); u != "" { // auditor role: the only one with SELECT on audit.*
 		if svc.AuditDB, err = pgxpool.New(ctx, u); err != nil {
 			fatal(log, "audit db", err)

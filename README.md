@@ -122,7 +122,7 @@ curl -X PATCH -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/js
 
 ## 5. 加入資料：訂單工具與指標
 
-`query_orders` 是固定 SQL + RLS（不同部門看到不同訂單）。指標是 `kind=metric` 的概念，帶一段認證過的 SELECT（`mapping.sql`，具名參數 `:name`）；對營運助理問「各狀態的訂單各有幾筆、總金額多少」會走 `search_terms` → `run_metric`。Agent 不能自己寫 SQL：含 `DELETE`／`;`／註解的指標建不起來，執行時交易是 READ ONLY。
+`query_orders` 是固定 SQL + RLS（不同部門看到不同訂單）。指標是 `kind=metric` 的概念，帶一段認證過的 SELECT（`mapping.sql`，具名參數 `:name`）；對營運助理問「各狀態的訂單各有幾筆、總金額多少」會走 `search_terms` → `run_metric`。指標可以帶一份契約（P19，後台概念表單的「指標契約」JSON）：`params` 寫每個參數的說明、允許值與意義、預設值，`columns` 寫結果欄位的單位，`examples` 寫它能回答的問句；`search_terms` 會把契約交給模型，`run_metric` 依契約補預設值、擋掉不在允許值內的參數並回傳可修正的提示。P20 再補三件：認證指標時會先在業務資料庫 PREPARE 它的 SQL（compose 已設 `METRIC_CHECK_DATABASE_URL`），欄位或資料表打錯當場擋下；概念多一種 `rule`（業務規則，「說明」就是規則內容，例如示範資料的「營收只算已付款訂單」），掛在它管的概念底下，Agent 查到就必須遵守；使用者問過、且由某個指標答出來的問句，會出現在後台該指標明細的「使用者問過」清單，按「採用為範例」才成為範例。Agent 不能自己寫 SQL：含 `DELETE`／`;`／註解的指標建不起來，執行時交易是 READ ONLY。
 
 ```sh
 curl -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d '{"id":"orders_paid_30d","parent_id":"orders","label":"近 30 天已付款總額","kind":"metric","status":"certified",

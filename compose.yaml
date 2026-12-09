@@ -110,6 +110,7 @@ services:
       <<: *go-env
       DATABASE_URL: postgres://authz_svc:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
       AUDIT_DATABASE_URL: postgres://auditor:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # /v1/audit/* read pool
+      METRIC_CHECK_DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # P20: PREPARE metric SQL on certify; unset = skip
       SCIM_TOKEN: ${SCIM_TOKEN:-local-scim-token}      # IdP provisioning bearer (/scim/v2); empty disables SCIM
       SCIM_TENANT: t1
       SCIM_BASE_URL: http://localhost:${PORT_AUTHZ:-20082}/scim/v2

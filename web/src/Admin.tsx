@@ -562,6 +562,7 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
         { value: 'topic', label: 'topic', hint: '文件主題' },
         { value: 'entity', label: 'entity', hint: '業務實體（客戶、訂單…）' },
         { value: 'metric', label: 'metric', hint: '指標：一段認證過的 SELECT，Agent 只能選、不能改' },
+        { value: 'rule', label: 'rule', hint: '業務規則：「說明」就是規則內容，Agent 查到所屬概念時必須遵守；放在根層則每次都帶' },
       ],
     },
     {
@@ -572,9 +573,22 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
       placeholder: 'SELECT status, count(*) AS orders FROM business.orders WHERE status = :status GROUP BY status',
       hint: '單一 SELECT，不可有 ; 或註解；具名參數寫 :name，Agent 以字串傳入，自行加 cast。以呼叫者身分、唯讀交易、RLS 下執行',
     },
+    {
+      name: 'contract',
+      label: '指標契約（JSON，選填）',
+      defaultValue: contractOf(c),
+      multiline: true,
+      placeholder: '{"params":{"status":{"description":"訂單狀態","values":{"paid":"已付款"},"default":"paid"}},"columns":{"amount":{"unit":"TWD"}},"examples":["已付款訂單總金額"]}',
+      hint: 'params：每個 :name 的說明、允許值（值→意義）、預設值；columns：結果欄位的說明與單位；examples：這個指標能回答的問句（search_terms 會比對）',
+    },
   ]
+  const contractOf = (c?: Concept) => {
+    const { sql: _sql, ...rest } = c?.mapping ?? {}
+    return Object.keys(rest).length ? JSON.stringify(rest, null, 1) : ''
+  }
   const kindOf = (v: string) => (csv(v)[0] as Concept['kind']) || 'topic'
-  const mappingOf = (v: Record<string, string>) => (kindOf(v.kind) === 'metric' ? { sql: v.sql } : {})
+  // a contract that is not JSON throws here and guard() shows it; the server checks the keys
+  const mappingOf = (v: Record<string, string>) => (kindOf(v.kind) === 'metric' ? { ...(v.contract?.trim() ? JSON.parse(v.contract) : {}), sql: v.sql } : {})
   const create = (parent?: Concept) =>
     guard(async () => {
       const v = await dialog.form({
@@ -609,6 +623,14 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
         { label: v.label, synonyms: csv(v.synonyms), description: v.description, kind: kindOf(v.kind), mapping: mappingOf(v), reason: v.reason },
         { 'If-Match': `"${c.row_version}"` },
       )
+      await load()
+    })
+  // a question users asked that this metric answered: accept it as an example, or drop it
+  const resolveExample = (c: Concept, q: string, accept: boolean) =>
+    guard(async () => {
+      const m = c.mapping as { examples?: string[]; suggested_examples?: string[] }
+      const mapping = { ...c.mapping, suggested_examples: (m.suggested_examples ?? []).filter((x) => x !== q), ...(accept ? { examples: [...(m.examples ?? []), q] } : {}) }
+      await api.admin.send('PATCH', `/v1/admin/concepts/${c.id}`, { mapping, reason: accept ? '採用使用者問句為指標範例' : '忽略建議的問句' }, { 'If-Match': `"${c.row_version}"` })
       await load()
     })
   const certify = (c: Concept) =>
@@ -792,6 +814,20 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
               </Table.Tbody>
             </Table>
             {sel.kind === 'metric' && <Code block>{String(sel.mapping?.sql ?? '')}</Code>}
+            {sel.kind === 'metric' && contractOf(sel) && <Code block>{contractOf(sel)}</Code>}
+            {((sel.mapping?.suggested_examples as string[] | undefined) ?? []).map((q) => (
+              <Group key={q} gap="xs" wrap="nowrap">
+                <Text size="sm" style={{ flex: 1 }}>
+                  使用者問過：{q}
+                </Text>
+                <Button variant="light" size="compact-xs" onClick={() => void resolveExample(sel, q, true)}>
+                  採用為範例
+                </Button>
+                <Button variant="subtle" color="gray" size="compact-xs" onClick={() => void resolveExample(sel, q, false)}>
+                  忽略
+                </Button>
+              </Group>
+            ))}
             <Group gap="xs" pt="xs" wrap="wrap">
               <Button variant="subtle" color="red" size="xs" onClick={() => void closeThen(() => remove(sel))} mr="auto">
                 刪除

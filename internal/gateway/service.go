@@ -205,6 +205,9 @@ func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID st
 	}
 	if runErr != nil {
 		ev.Outcome, ev.ReasonCode = audit.OutcomeFailed, CodeToolFailed
+		if f := (*Failure)(nil); errors.As(runErr, &f) && f.Status < http.StatusInternalServerError {
+			ev.ReasonCode = f.Code
+		}
 		ev.Details["error"] = runErr.Error()
 	}
 	if res.Masked > 0 || res.Withheld > 0 {
@@ -217,6 +220,12 @@ func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID st
 		return nil, fmt.Errorf("audit: %w", err)
 	}
 	if runErr != nil {
+		// a handler's own 4xx (bad metric id, wrong parameter) carries a hint the
+		// caller can act on; everything else stays opaque
+		var f *Failure
+		if errors.As(runErr, &f) && f.Status < http.StatusInternalServerError {
+			return nil, f
+		}
 		return nil, &Failure{CodeToolFailed, "tool execution failed", http.StatusInternalServerError, nil}
 	}
 

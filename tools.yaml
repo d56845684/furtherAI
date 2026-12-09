@@ -30,7 +30,7 @@
     required: [query]
 
 - name: search_terms
-  description: 查詢公司知識庫的主題分類與指標（ontology）。回傳符合關鍵字的概念 id、名稱、同義詞、kind（topic 主題 / entity 實體 / metric 指標，含 params 參數名）與目前使用者看得到的文件數；query 留空或找不到時回傳整份清單（matched=false），請從清單裡挑最接近的。主題 id 給 search_docs 的 concepts，指標 id 給 run_metric。
+  description: 查詢公司知識庫的主題分類與指標（ontology）。回傳符合關鍵字的概念 id、名稱、同義詞、kind（topic 主題 / entity 實體 / metric 指標，含參數與欄位說明 / rule 業務規則，description 是必須遵守的規則內容）與目前使用者看得到的文件數；query 留空或找不到時回傳整份清單（matched=false），請從清單裡挑最接近的。主題 id 給 search_docs 的 concepts，指標 id 給 run_metric。
   action: read
   resource_type: concept
   risk: low
@@ -97,7 +97,7 @@
         default: 20
 
 - name: run_metric
-  description: 執行一個「已認證的指標」（由管理員事先寫好並審核的彙總 SQL，例如各狀態訂單數與金額）。只能選指標、填參數，不能自己寫 SQL；結果已依使用者權限過濾。指標 id 與需要的參數先用 search_terms 查（kind=metric）。
+  description: 執行一個「已認證的指標」（由管理員事先寫好並審核的彙總 SQL，例如各狀態訂單數與金額）。只能選指標、填參數，不能自己寫 SQL；結果已依使用者權限過濾。指標 id 與參數先用 search_terms 查（kind=metric）：每個參數列出說明、允許值（values）與是否必填。參數錯誤時回傳的 detail 會說明允許的值。
   action: read
   resource_type: metric
   risk: low
@@ -112,7 +112,7 @@
       params:
         type: array
         maxItems: 10
-        description: 指標宣告的具名參數；全部都要給，值一律字串
+        description: 指標宣告的具名參數，值一律字串；required 的都要給，有預設值的可省略
         items:
           type: object
           additionalProperties: false

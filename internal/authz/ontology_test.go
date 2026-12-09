@@ -3,6 +3,7 @@ package authz
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -195,5 +196,38 @@ func TestIntegrationOntology(t *testing.T) {
 	// audit trail: concept.certify + document.label events exist
 	if err := auditDB.QueryRow(ctx, `SELECT count(*) FROM audit.events WHERE tenant_id = $1 AND action IN ('concept.certify','document.label','ontology.import')`, tenant).Scan(&n); err == nil && n < 3 {
 		t.Fatalf("events: %d", n)
+	}
+}
+
+// Certify-time dry plan (P20): needs TEST_GATEWAY_DATABASE_URL (gateway's role on the business PG).
+func TestIntegrationPlanMetric(t *testing.T) {
+	u := os.Getenv("TEST_GATEWAY_DATABASE_URL")
+	if u == "" {
+		t.Skip("TEST_GATEWAY_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	svc := &Service{MetricDB: pool}
+	metric := func(status, sql string) Concept {
+		return Concept{ID: "m", Kind: "metric", Status: status, Mapping: map[string]any{"sql": sql}}
+	}
+	if err := svc.planMetric(ctx, metric("certified", "SELECT count(*) FROM business.orders WHERE status = :status AND amount > :min::numeric")); err != nil {
+		t.Fatalf("good metric rejected: %v", err)
+	}
+	err = svc.planMetric(ctx, metric("certified", "SELECT sum(amout) FROM business.orders"))
+	var d *Denied
+	if !errors.As(err, &d) || d.Status != 400 || !strings.Contains(d.Detail, "amout") {
+		t.Fatalf("misspelled column: %v", err)
+	}
+	if err := svc.planMetric(ctx, metric("certified", "SELECT 1 FROM business.no_such_table")); err == nil {
+		t.Fatal("missing table accepted")
+	}
+	// a draft may be wrong; the check runs when it is certified
+	if err := svc.planMetric(ctx, metric("suggested", "SELECT sum(amout) FROM business.orders")); err != nil {
+		t.Fatalf("draft checked: %v", err)
 	}
 }
