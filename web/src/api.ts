@@ -186,6 +186,48 @@ export type DocumentACL = Stamp & {
   classification: Classification
 }
 export type Classification = 'public' | 'internal' | 'confidential' | 'restricted'
+// one stored evaluation run (scripts/eval.py --publish); results only on GET /v1/admin/evals/{id}
+export type EvalCase = {
+  id: string
+  question: string
+  expected?: string
+  answer?: string
+  score?: number
+  threshold?: number
+  passed?: boolean
+  explanation?: string
+  issues?: string[]
+  scores?: number[]
+  tools?: string[]
+  cited_titles?: string[]
+  expected_titles?: string[]
+  expected_hit?: number
+  expected_total?: number
+  total_ms?: number
+  error?: string | null
+  ranks?: Record<string, number | null>
+  docs?: string[]
+  'R@10'?: number
+}
+export type EvalRun = {
+  id: string
+  suite: string
+  kind: 'answer' | 'retrieval'
+  ran_at: string
+  baseline: boolean
+  status: 'queued' | 'running' | 'done' | 'failed'
+  error?: string
+  params: { repeat?: number }
+  requested_by: string
+  meta: { agent?: string; judge?: string; repeat?: number; run_as?: string }
+  summary: Record<string, number | null>
+  results?: EvalCase[]
+  created_by: string
+}
+
+export type EvalSuite = { name: string; cases: number; updated_at: string }
+export type EvalList = { items: EvalRun[]; suites: EvalSuite[]; month_cost_usd: number; budget_usd: number }
+
 export type Concept = Stamp & {
   id: string
   parent_id: string | null

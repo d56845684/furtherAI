@@ -27,6 +27,18 @@ retrieval: --retrieval skips the model and the judge: each question goes straigh
        default. Deterministic, so any drop in R@10 against the baseline is a regression (exit 2). Cases
        without a [Title | PDF] mark are skipped. Files: <out>/retrieval.{md,json}, baseline-<stem>-retrieval.json.
 
+publish: --publish also stores the run in the platform (POST /v1/admin/evals as --publish-user, a platform_admin)
+       so it shows in the admin 「問答品質」 tab with the delta against the latest baseline run of the same suite;
+       --save-baseline --publish marks the stored run as that baseline. --publish-file uploads an existing
+       report.json / retrieval.json / baseline-*.json without running anything.
+
+worker: --worker runs evaluations queued from the admin UI (suites are uploaded there). It polls
+       POST /v1/admin/evals/claim, runs this script on the suite and posts the result. Identity: EVAL_API_KEY
+       (a personal API key whose owner has the evaluator role — also the account the questions are asked as),
+       or locally the password grant with --publish-user (queue) and --user (questions).
+cost:  every answer run records the agent's tokens (from the chat API), the judge's tokens and cost_usd =
+       tokens × LiteLLM /model/info prices for LLM_MODEL and EVAL_JUDGE_MODEL (default agent-default).
+
 ponytail: stdlib only, sequential-ish (3 workers); Langfuse datasets later if someone wants the UI.
 """
 import argparse, concurrent.futures, csv, json, os, re, statistics, sys, time, urllib.parse, urllib.request
@@ -36,6 +48,7 @@ KC = os.environ.get("KEYCLOAK_URL", "http://localhost:20180")
 LITELLM = os.environ.get("LITELLM_URL", "http://localhost:20400")
 LITELLM_KEY = os.environ.get("LITELLM_API_KEY", "sk-local-master")
 JUDGE = os.environ.get("EVAL_JUDGE_MODEL", "agent-default")
+AGENT_MODEL = os.environ.get("LLM_MODEL", "agent-default")  # the alias bff's agents call; only used to price tokens
 TITLE_RE = re.compile(r"\[([^\[\]|]+?)\s*\|\s*(?:PDF|DOCX?|MD|XLSX?|TXT)\]", re.I)
 
 GENERIC_RUBRIC = """你是企業知識庫問答系統的評審。依「參考答案」評分「系統回答」，總分 100：
@@ -57,6 +70,8 @@ def http(method, url, body=None, headers=None, timeout=120):
 
 
 def token(user, pw):
+    if os.environ.get("EVAL_API_KEY"):  # a personal API key (ak_…): bff accepts it as a bearer; no password grant in prod
+        return os.environ["EVAL_API_KEY"]
     body = urllib.parse.urlencode({"grant_type": "password", "client_id": "bff", "client_secret": os.environ.get("CLIENT_SECRET", "bff-local-secret"),
                                    "username": user, "password": pw}).encode()
     with http("POST", f"{KC}/realms/agent-platform/protocol/openid-connect/token", body, {"Content-Type": "application/x-www-form-urlencoded"}) as r:
@@ -87,7 +102,7 @@ def ask(tok, agent, question):
         chat_id = json.load(r)["chat_id"]
     t0 = time.monotonic()
     ttft = None
-    text, cites, tools, err = [], [], [], None
+    text, cites, tools, err, usage = [], [], [], None, {}
     with http("POST", f"{BFF}/v1/chats/{chat_id}/messages", {"text": question}, {**h, "Accept": "text/event-stream"}, timeout=300) as r:
         event = None
         for raw in r:
@@ -103,10 +118,13 @@ def ask(tok, agent, question):
                     cites.append(d)
                 elif event == "tool.call":
                     tools.append(d.get("tool"))
+                elif event == "message.done":
+                    usage = d.get("usage") or {}
                 elif event == "error":
                     err = d.get("detail") or d.get("reason_code") or json.dumps(d, ensure_ascii=False)
                 event = None
     return {"chat_id": chat_id, "answer": "".join(text), "citations": cites, "tools": tools, "error": err,
+            "tokens_in": usage.get("input_tokens", 0), "tokens_out": usage.get("output_tokens", 0),
             "ttft_ms": int((ttft or 0) * 1000), "total_ms": int((time.monotonic() - t0) * 1000)}
 
 
@@ -123,18 +141,37 @@ def judge(case, answer, retry=True):
               '只輸出 JSON：{"score": <0-100 整數>, "explanation": "<一兩句理由>", "issues": ["<缺失>", ...]}')
     body = {"model": JUDGE, "temperature": 0, "messages": [{"role": "user", "content": prompt}], "response_format": {"type": "json_object"}}
     with http("POST", f"{LITELLM}/v1/chat/completions", body, {"Authorization": f"Bearer {LITELLM_KEY}"}, timeout=120) as r:
-        content = json.load(r)["choices"][0]["message"]["content"]
+        resp = json.load(r)
+    content = resp["choices"][0]["message"]["content"]
+    u = resp.get("usage") or {}
+    spent = {"judge_tokens_in": u.get("prompt_tokens", 0), "judge_tokens_out": u.get("completion_tokens", 0)}
     m = re.search(r"\{.*\}", content, re.S)
     try:
         j = json.loads(m.group(0) if m else content)
-        return {"score": int(j.get("score", 0)), "explanation": j.get("explanation", ""), "issues": j.get("issues", [])}
+        return {"score": int(j.get("score", 0)), "explanation": j.get("explanation", ""), "issues": j.get("issues", []), **spent}
     except Exception:
         if retry:  # a malformed verdict is judge noise, not a bad answer — ask once more
-            return judge(case, answer, retry=False)
-        return {"score": 0, "explanation": "judge returned no JSON: " + content[:200], "issues": []}
+            again = judge(case, answer, retry=False)
+            return {**again, **{k: again[k] + spent[k] for k in spent}}
+        return {"score": 0, "explanation": "judge returned no JSON: " + content[:200], "issues": [], **spent}
 
 
 KS = (1, 2, 5, 10)
+# what the admin 「問答品質」 tab shows per case; the rest of report.json stays on disk
+PUBLISH_KEYS = ("tokens_in", "tokens_out", "judge_tokens_in", "judge_tokens_out", "id", "question", "category", "expected", "answer", "score", "threshold", "passed", "explanation", "issues", "scores", "spread",
+                "tools", "cited_titles", "expected_titles", "expected_hit", "expected_total", "total_ms", "error", "ranks", "docs", "chunk@8",
+                *(f"R@{k}" for k in KS))
+
+
+def publish(report, kind, baseline, user):
+    """Store a run in the platform (POST /v1/admin/evals) so it shows up in the admin UI. Needs a platform_admin."""
+    import datetime
+    body = {"suite": os.path.splitext(os.path.basename(report["cases"]))[0], "kind": kind, "baseline": baseline,
+            "ran_at": datetime.datetime.fromisoformat(report["at"]).astimezone().isoformat(),
+            "meta": {k: report[k] for k in ("agent", "judge", "repeat") if k in report}, "summary": report["summary"],
+            "results": [{k: r[k] for k in PUBLISH_KEYS if k in r} for r in report["results"]]}
+    with http("POST", f"{BFF}/v1/admin/evals", body, {"Authorization": f"Bearer {token(user, user)}"}) as r:
+        print(f"published → 管理後台「問答品質」 ({body['suite']} · {kind}{' · baseline' if baseline else ''}, id {json.load(r)['id']})")
 
 
 def retrieve(tok, case):
@@ -187,6 +224,8 @@ def run_retrieval(a, cases, tok, stem):
     json.dump(report, open(os.path.join(a.out, "retrieval.json"), "w"), ensure_ascii=False, indent=1)
     open(os.path.join(a.out, "retrieval.md"), "w").write(md)
     print(md)
+    if a.publish:
+        publish(report, "retrieval", a.save_baseline, a.publish_user)
     if a.save_baseline:
         json.dump(report, open(path, "w"), ensure_ascii=False, indent=1)
         print(f"baseline saved → {path}")
@@ -196,40 +235,103 @@ def run_retrieval(a, cases, tok, stem):
     return 0
 
 
+def worker(a):
+    """Run queued evaluations (admin UI → 「跑評測」). Claims one run at a time from the platform, runs this same
+    script on the suite's CSV in a temp dir, and reports the result or the error. The account behind EVAL_API_KEY
+    (or --publish-user locally) needs the evaluator or platform_admin role; questions are asked as --user (or the key's owner)."""
+    import subprocess, tempfile
+    print("eval worker: polling", BFF, flush=True)
+    while True:
+        try:
+            h = {"Authorization": f"Bearer {token(a.publish_user, a.publish_user)}"}
+            with http("POST", f"{BFF}/v1/admin/evals/claim", {}, h) as r:
+                job = json.load(r) if r.status == 200 else None
+        except Exception as e:
+            print("claim failed:", e, flush=True)
+            job = None
+        if not job:
+            time.sleep(a.poll)
+            continue
+        print(f"run {job['id']}: {job['suite']} · {job['kind']} ×{job['params'].get('repeat', 1)}", flush=True)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, job["suite"] + ".csv")
+            open(path, "w", encoding="utf-8").write(job["csv"])
+            cmd = [sys.executable, os.path.abspath(__file__), path, "--out", d, "--baseline", os.path.join(d, "none.json"),
+                   "--user", a.user, "--agent", a.agent, "--workers", str(a.workers), "--repeat", str(job["params"].get("repeat", 1))]
+            if job["kind"] == "retrieval":
+                cmd.append("--retrieval")
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            out = os.path.join(d, "retrieval.json" if job["kind"] == "retrieval" else "report.json")
+            if os.path.exists(out):
+                rep = json.load(open(out))
+                body = {"summary": rep["summary"], "meta": {k: rep[k] for k in ("agent", "judge", "repeat") if k in rep},
+                        "results": [{k: r[k] for k in PUBLISH_KEYS if k in r} for r in rep["results"]]}
+            else:
+                body = {"error": (p.stderr or p.stdout or "no report produced").strip()[-500:]}
+        if not os.environ.get("EVAL_API_KEY"):  # local demo users: the claimer (--publish-user) is not who asked
+            body.setdefault("meta", {})["run_as"] = a.user
+        try:
+            h = {"Authorization": f"Bearer {token(a.publish_user, a.publish_user)}"}
+            http("POST", f"{BFF}/v1/admin/evals/{job['id']}/result", body, h).close()
+            print("  →", "failed: " + body["error"][:120] if "error" in body else body["summary"], flush=True)
+        except Exception as e:  # cancelled meanwhile (409) or the platform is down: nothing more to do for this run
+            print("  result not stored:", e, flush=True)
+
+
 def run_case(tok, agent, case, repeat=1):
     runs = sorted((run_once(tok, agent, case) for _ in range(repeat)), key=lambda r: r["score"])
     mid = runs[len(runs) // 2]  # median run; its answer/citations are what the report shows
     scores = [r["score"] for r in runs]
+    spent = {k: sum(r.get(k, 0) for r in runs) for k in USAGE_KEYS}  # every run costs, not only the median one
     # every run's verdict stays in the report so an outlier can be read without re-running
     runs = [{k: r[k] for k in ("score", "explanation", "tools", "cited_titles", "error")} for r in runs]
-    return {**mid, "scores": scores, "spread": scores[-1] - scores[0], "runs": runs, "passed": mid["score"] >= case["threshold"]}
+    return {**mid, **spent, "scores": scores, "spread": scores[-1] - scores[0], "runs": runs, "passed": mid["score"] >= case["threshold"]}
 
 
 def run_once(tok, agent, case):
     try:
         got = ask(tok, agent, case["question"])
     except Exception as e:  # network / 5xx: score 0, keep going
-        got = {"chat_id": "", "answer": "", "citations": [], "tools": [], "error": str(e), "ttft_ms": 0, "total_ms": 0}
-    j = judge(case, got["answer"]) if not got["error"] else {"score": 0, "explanation": got["error"], "issues": ["error"]}
+        got = {"chat_id": "", "answer": "", "citations": [], "tools": [], "error": str(e), "ttft_ms": 0, "total_ms": 0, "tokens_in": 0, "tokens_out": 0}
+    j = judge(case, got["answer"]) if not got["error"] else {"score": 0, "explanation": got["error"], "issues": ["error"], "judge_tokens_in": 0, "judge_tokens_out": 0}
     cited = [c.get("title") or "" for c in got["citations"]]
     hits = [t for t in case["expected_titles"] if any(title_hit(t, c) for c in cited)]
     return {**case, **got, **j, "passed": j["score"] >= case["threshold"],
             "cited_titles": sorted(set(cited)), "expected_hit": len(hits), "expected_total": len(case["expected_titles"])}
 
 
+USAGE_KEYS = ("tokens_in", "tokens_out", "judge_tokens_in", "judge_tokens_out")
+
+
+def cost_usd(spent):
+    """Tokens × LiteLLM's per-token price for the agent and judge aliases. None when a price is unknown.
+    ponytail: prices the agent's tokens at one alias and leaves out embedding calls (a query embedding per search)."""
+    try:
+        with http("GET", f"{LITELLM}/model/info", None, {"Authorization": f"Bearer {LITELLM_KEY}"}, timeout=20) as r:
+            info = {m["model_name"]: m["model_info"] for m in json.load(r)["data"]}
+        a, j = info[AGENT_MODEL], info[JUDGE]
+        return round(spent["tokens_in"] * a["input_cost_per_token"] + spent["tokens_out"] * a["output_cost_per_token"]
+                     + spent["judge_tokens_in"] * j["input_cost_per_token"] + spent["judge_tokens_out"] * j["output_cost_per_token"], 6)
+    except Exception:
+        return None
+
+
 def summarize(results):
     scores = [r["score"] for r in results]
+    spent = {k: sum(r.get(k, 0) for r in results) for k in USAGE_KEYS}
     exp = sum(r["expected_total"] for r in results)
     return {"n": len(results), "mean_score": round(statistics.mean(scores), 1) if scores else 0,
             "pass_rate": round(sum(r["passed"] for r in results) / len(results), 3) if results else 0,
             "citation_recall": round(sum(r["expected_hit"] for r in results) / exp, 3) if exp else None,
             "p50_total_ms": int(statistics.median(r["total_ms"] for r in results)) if results else 0,
-            "errors": sum(1 for r in results if r["error"])}
+            "errors": sum(1 for r in results if r["error"]), **spent, "cost_usd": cost_usd(spent)}
 
 
 def markdown(summary, results, baseline):
     L = ["# Eval report", "", f"- cases: {summary['n']} · mean score: **{summary['mean_score']}** · pass rate: **{summary['pass_rate']:.0%}**"
-         f" · citation recall: {summary['citation_recall']} · p50 latency: {summary['p50_total_ms']} ms · errors: {summary['errors']}"]
+         f" · citation recall: {summary['citation_recall']} · p50 latency: {summary['p50_total_ms']} ms · errors: {summary['errors']}",
+         f"- tokens: agent {summary['tokens_in']} in / {summary['tokens_out']} out · judge {summary['judge_tokens_in']} in / {summary['judge_tokens_out']} out"
+         f" · cost: {'$%.4f' % summary['cost_usd'] if summary['cost_usd'] is not None else 'unknown (no price for the alias)'}"]
     if baseline:
         b = baseline["summary"]
         L.append(f"- baseline ({baseline.get('at', '?')}): mean {b['mean_score']} · pass {b['pass_rate']:.0%} · recall {b['citation_recall']}")
@@ -245,12 +347,17 @@ def markdown(summary, results, baseline):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cases")
+    ap.add_argument("cases", nargs="?")
+    ap.add_argument("--worker", action="store_true", help="run evaluations queued from the admin UI, forever")
+    ap.add_argument("--poll", type=float, default=10, help="worker: seconds between queue checks")
     ap.add_argument("--out", default=None, help="default deploy/eval/out/<csv stem>")
     ap.add_argument("--baseline", default=None, help="default deploy/eval/baseline-<csv stem>.json")
     ap.add_argument("--repeat", type=int, default=1, help="ask each question N times, score the case by the median")
     ap.add_argument("--retrieval", action="store_true", help="search_docs only: where the expected documents rank; no model, no judge")
     ap.add_argument("--save-baseline", action="store_true")
+    ap.add_argument("--publish", action="store_true", help="also store the run in the platform: admin UI 「問答品質」")
+    ap.add_argument("--publish-file", action="store_true", help="CASES is an existing report/baseline .json: upload it, run nothing")
+    ap.add_argument("--publish-user", default="admin", help="a platform_admin of the local realm (password = name)")
     ap.add_argument("--tolerance", type=float, default=5.0, help="allowed drop of the mean score vs baseline")
     ap.add_argument("--user", default="alice")
     ap.add_argument("--password", default=None, help="defaults to the user name (local realm)")
@@ -258,8 +365,16 @@ def main():
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--limit", type=int, default=0)
     a = ap.parse_args()
+    if a.worker:
+        return worker(a)
+    if not a.cases:
+        ap.error("CASES.csv is required (or --worker)")
     stem = os.path.splitext(os.path.basename(a.cases))[0]
     a.out = a.out or os.path.join("deploy/eval/out", stem)
+    if a.publish_file:  # e.g. deploy/eval/baseline-<stem>.json or out/<stem>/retrieval.json from an earlier run
+        report = json.load(open(a.cases))
+        publish(report, "retrieval" if "R@10" in report["summary"] else "answer", os.path.basename(a.cases).startswith("baseline-"), a.publish_user)
+        return 0
     cases = load_cases(a.cases, a.limit)
     tok = token(a.user, a.password or a.user)
     if a.retrieval:
@@ -277,6 +392,8 @@ def main():
     md = markdown(summary, results, baseline)
     open(os.path.join(a.out, "report.md"), "w").write(md)
     print(md)
+    if a.publish:
+        publish(report, "answer", a.save_baseline, a.publish_user)
     if a.save_baseline:
         os.makedirs(os.path.dirname(a.baseline) or ".", exist_ok=True)
         json.dump(report, open(a.baseline, "w"), ensure_ascii=False, indent=1)

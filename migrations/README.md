@@ -20,6 +20,8 @@
 | `0015_scim_scopes` | `authz.subjects` 加 `user_name`／`email`（SCIM）；`authz.api_keys` 加 `scopes`／`ip_allow` | `migrator` |
 | `0014_api_keys` | `authz.api_keys`（個人 API 金鑰，只存 sha256；撤銷以外不更新，使用紀錄在 audit.events `auth_method=apikey:<key_id>`）；bff_svc 取得 authz USAGE + api_keys/subjects SELECT | `migrator` |
 | `0018_concept_rule` | `kb.concepts.kind` 多一個值 `rule`（業務規則，P20） | `migrator` |
+| `0019_eval_runs` | `authz.eval_runs`（評測結果，後台「問答品質」，P21）；authz_svc 只能 SELECT／INSERT | `migrator` |
+| `0020_eval_queue` | `authz.eval_suites`（題庫 CSV）；`eval_runs` 加 `status`／`params`／`error`／`requested_by`，authz_svc 可 UPDATE（P22 後台發動評測） | `migrator` |
 
 ## 執行
 

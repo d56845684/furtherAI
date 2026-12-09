@@ -110,6 +110,7 @@ services:
       <<: *go-env
       DATABASE_URL: postgres://authz_svc:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
       AUDIT_DATABASE_URL: postgres://auditor:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # /v1/audit/* read pool
+      EVAL_MONTHLY_BUDGET_USD: ${EVAL_MONTHLY_BUDGET_USD:-}   # P22: cap on recorded evaluation cost per month; empty = no cap
       METRIC_CHECK_DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # P20: PREPARE metric SQL on certify; unset = skip
       SCIM_TOKEN: ${SCIM_TOKEN:-local-scim-token}      # IdP provisioning bearer (/scim/v2); empty disables SCIM
       SCIM_TENANT: t1
@@ -175,6 +176,25 @@ services:
       minio: { condition: service_started }
 
   # ---------- profile: jobs (P4) — run once: docker compose run --rm archiver export [-date YYYY-MM-DD] ----------
+  # P22: runs evaluations queued from the admin 「問答品質」 tab (same script as the CLI).
+  eval-worker:
+    image: python:3.13-alpine
+    restart: unless-stopped
+    volumes: ["./scripts:/scripts:ro"]
+    environment:
+      BFF_URL: http://bff:8080
+      KEYCLOAK_URL: http://keycloak:8080
+      LITELLM_URL: http://litellm:4000
+      LITELLM_API_KEY: ${LITELLM_MASTER_KEY:-sk-local-master}
+      LLM_MODEL: ${LLM_MODEL:-agent-default}
+      EVAL_JUDGE_MODEL: ${EVAL_JUDGE_MODEL:-agent-default}
+      EVAL_API_KEY: ${EVAL_API_KEY:-}     # prod: an API key whose owner has the evaluator role. Empty = local demo users (admin queues, alice asks)
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    command: ["python", "/scripts/eval.py", "--worker"]
+    depends_on:
+      bff: { condition: service_started }
+
   archiver:
     profiles: [jobs]
     build: { context: ., args: { SERVICE: archiver } }

@@ -14,7 +14,7 @@ BEGIN;
 SELECT audit.set_context('{"actor_id":"system:seed-local","actor_type":"system","channel":"admin","request_id":"00000000-0000-0000-0000-00000000c0de","reason":"local seed"}');
 INSERT INTO authz.roles (id, tenant_id, description) VALUES
   ('sales_rep','t1','Sales representative'), ('hr_viewer','t1','HR read-only'),
-  ('platform_admin','t1','Platform admin'), ('auditor','t1','Audit read access')
+  ('platform_admin','t1','Platform admin'), ('auditor','t1','Audit read access'), ('evaluator','t1','Run and read answer-quality evaluations')
   ON CONFLICT DO NOTHING;
 INSERT INTO authz.subjects (id, tenant_id, display_name, dept_ids) VALUES
   ('$ALICE','t1','alice','{sales}'), ('$BOB','t1','bob','{hr}'), ('$ADMIN','t1','admin','{it}')

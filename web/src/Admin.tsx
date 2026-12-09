@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState } from 'react'
 import { Alert, Badge as MBadge, Button, Code, Group, Modal, Paper, Pill, SegmentedControl, Stack, Table, Tabs, Text, TextInput, Title } from '@mantine/core'
-import { Compass, FileText, KeyRound, ScrollText, Shield, Users, type LucideIcon } from 'lucide-react'
+import { Compass, FileText, Gauge, KeyRound, ScrollText, Shield, Users, type LucideIcon } from 'lucide-react'
 import {
   api,
   ApiError,
@@ -9,6 +9,10 @@ import {
   type AuditEvent,
   type Concept,
   type DocumentACL,
+  type EvalCase,
+  type EvalList,
+  type EvalRun,
+  type EvalSuite,
   type Page,
   type Permission,
   type Role,
@@ -22,12 +26,13 @@ import { Badge, classification, dialog } from './ui'
 // else's change. Pickers are checkbox lists built from data the page already
 // has (roles, subjects, agents' tools); free text stays possible.
 
-type Tab = 'roles' | 'subjects' | 'documents' | 'concepts' | 'keys' | 'audit'
+type Tab = 'roles' | 'subjects' | 'documents' | 'concepts' | 'quality' | 'keys' | 'audit'
 const tabs: [Tab, string, LucideIcon][] = [
   ['roles', '角色', Shield],
   ['subjects', '使用者', Users],
   ['documents', '文件 ACL', FileText],
   ['concepts', '概念', Compass],
+  ['quality', '問答品質', Gauge],
   ['keys', 'API 金鑰', KeyRound],
   ['audit', '稽核', ScrollText],
 ]
@@ -106,6 +111,7 @@ export default function Admin() {
       {tab === 'subjects' && <Subjects {...ctx} />}
       {tab === 'documents' && <Documents {...ctx} />}
       {tab === 'concepts' && <Concepts guard={guard} opts={opts} />}
+      {tab === 'quality' && <Quality guard={guard} />}
       {tab === 'keys' && <APIKeys guard={guard} />}
       {tab === 'audit' && <Audit guard={guard} />}
     </Stack>
@@ -934,6 +940,334 @@ function APIKeys({ guard }: { guard: Guard }) {
           沒有任何金鑰
         </Text>
       )}
+    </Paper>
+  )
+}
+
+// Answer quality: runs stored by `scripts/eval.py --publish`. Each row is compared with the latest
+// baseline run of the same suite and kind; open one to read every case's answer next to the reference.
+const pct = (v: number | null | undefined) => (v == null ? '—' : `${(v * 100).toFixed(0)}%`)
+const Delta = ({ now, base, unit = '', scale = 1 }: { now?: number | null; base?: number | null; unit?: string; scale?: number }) => {
+  if (now == null || base == null) return null
+  const d = (now - base) * scale
+  if (Math.abs(d) < 0.05) return null
+  return (
+    <Text span size="xs" c={d > 0 ? 'teal' : 'red'} ml={6}>
+      {d > 0 ? '▲' : '▼'} {Math.abs(d).toFixed(unit ? 0 : 1)}
+      {unit}
+    </Text>
+  )
+}
+
+function Quality({ guard }: { guard: Guard }) {
+  const [list, setList] = useState<EvalList>({ items: [], suites: [], month_cost_usd: 0, budget_usd: 0 })
+  const items = list.items
+  const [sel, setSel] = useState<{ run: EvalRun; base?: EvalRun } | null>(null)
+  const [onlyFailed, setOnlyFailed] = useState('all')
+  const [open, setOpen] = useState<string | null>(null)
+  const load = () => guard(async () => setList(await api.admin.get<EvalList>('/v1/admin/evals')))
+  useEffect(() => void load(), [])
+  // while something is queued or running, keep the list fresh
+  const busy = items.some((r) => r.status === 'queued' || r.status === 'running')
+  useEffect(() => {
+    if (!busy) return
+    const t = setInterval(() => void load(), 5000)
+    return () => clearInterval(t)
+  }, [busy])
+  const usd = (v: number | null | undefined) => (v == null ? '—' : `$${v.toFixed(4)}`)
+  const overBudget = list.budget_usd > 0 && list.month_cost_usd >= list.budget_usd
+  const upload = (file: File | undefined) =>
+    guard(async () => {
+      if (!file) return
+      const name = file.name.replace(/\.csv$/i, '')
+      await api.admin.send('PUT', `/v1/admin/eval-suites/${encodeURIComponent(name)}`, { csv: await file.text() })
+      await load()
+    })
+  const dropSuite = (s: EvalSuite) =>
+    guard(async () => {
+      if (!(await dialog.confirm(`刪除題庫「${s.name}」`, '已完成的評測結果會保留。', { confirmText: '刪除', danger: true }))) return
+      await api.admin.send('DELETE', `/v1/admin/eval-suites/${encodeURIComponent(s.name)}`, undefined)
+      await load()
+    })
+  // cost of the last finished answer run of this suite, per question asked → estimate for the next one
+  const estimate = (s: EvalSuite, repeat: number) => {
+    const last = items.find((r) => r.suite === s.name && r.kind === 'answer' && r.status === 'done' && r.summary.cost_usd != null && r.summary.n)
+    return last ? (last.summary.cost_usd! / (last.summary.n! * (last.meta.repeat ?? 1))) * s.cases * repeat : null
+  }
+  const run = (s: EvalSuite) =>
+    guard(async () => {
+      const e1 = estimate(s, 1)
+      const v = await dialog.form({
+        title: `跑評測：${s.name}（${s.cases} 題）`,
+        body: (
+          <>
+            回答品質：每題真的問一次助理，再由評審模型打分，會花模型額度——
+            {e1 == null ? '這份題庫還沒有花費紀錄，第一次跑完才估得出來。' : `依上次紀錄，每跑一輪約 ${usd(e1)}（重複 3 次約 ${usd(e1 * 3)}）。`}
+            檢索召回：不經模型，只花查詢向量的費用（極小，不計入）。提問身分是評測 worker 的帳號，結果只反映該帳號看得到的文件。
+            {list.budget_usd > 0 && ` 本月已用 ${usd(list.month_cost_usd)}／額度 ${usd(list.budget_usd)}。`}
+          </>
+        ),
+        confirmText: '排入佇列',
+        fields: [
+          {
+            name: 'kind',
+            label: '類型',
+            defaultValue: 'answer',
+            options: [
+              { value: 'answer', label: '回答品質', hint: 'LLM 評審打分，花額度' },
+              { value: 'retrieval', label: '檢索召回', hint: '只看標註文件排第幾，結果固定' },
+            ],
+          },
+          { name: 'repeat', label: '每題重複次數（1–5，回答品質用；取中位數降低雜訊）', defaultValue: '1', pattern: /^[1-5]$/ },
+          { name: 'baseline', label: '存成基準線', defaultValue: '', options: [{ value: 'yes', label: '之後的評測都和這次比較' }] },
+        ],
+      })
+      if (!v) return
+      await api.admin.send('POST', '/v1/admin/evals/queue', { suite: s.name, kind: csv(v.kind).includes('retrieval') ? 'retrieval' : 'answer', repeat: Number(v.repeat) || 1, baseline: v.baseline === 'yes' })
+      await load()
+    })
+  const cancel = (r: EvalRun) =>
+    guard(async () => {
+      await api.admin.send('POST', `/v1/admin/evals/${r.id}/cancel`, {})
+      await load()
+    })
+  // latest baseline of the same suite and kind, other than the run itself (items are newest first)
+  const baseOf = (r: EvalRun) => items.find((b) => b.baseline && b.status === 'done' && b.id !== r.id && b.suite === r.suite && b.kind === r.kind)
+  const show = (r: EvalRun) =>
+    guard(async () => {
+      const b = baseOf(r)
+      const [run, base] = await Promise.all([api.admin.get<EvalRun>(`/v1/admin/evals/${r.id}`), b ? api.admin.get<EvalRun>(`/v1/admin/evals/${b.id}`) : undefined])
+      setOpen(null)
+      setSel({ run, base })
+    })
+  const answer = sel?.run.kind === 'answer'
+  const baseCase = Object.fromEntries((sel?.base?.results ?? []).map((c) => [c.id, c]))
+  const failed = (c: EvalCase) => (answer ? !c.passed : (c['R@10'] ?? 0) < 1)
+  const cases = (sel?.run.results ?? []).filter((c) => onlyFailed === 'all' || failed(c))
+  return (
+    <Paper p="md">
+      <Group mb="sm">
+        <Text fw={600}>問答品質</Text>
+        <Text size="sm" c="dimmed">
+          ▲▼ 是與同一題庫最近一次基準線的差距
+        </Text>
+        <Text size="sm" ml="auto" c={overBudget ? 'red' : undefined}>
+          本月評測花費 {usd(list.month_cost_usd)}
+          {list.budget_usd > 0 ? `／額度 ${usd(list.budget_usd)}` : '（未設額度）'}
+        </Text>
+      </Group>
+      <Group gap="xs" mb="md" wrap="wrap">
+        {list.suites.map((s) => (
+          <Paper key={s.name} withBorder px="sm" py={6} radius="md">
+            <Group gap="xs" wrap="nowrap">
+              <Text size="sm" fw={500}>
+                {s.name}
+              </Text>
+              <Text size="xs" c="dimmed">
+                {s.cases} 題
+              </Text>
+              <Button size="compact-xs" onClick={() => void run(s)} disabled={overBudget}>
+                跑評測
+              </Button>
+              <Button size="compact-xs" variant="subtle" color="gray" onClick={() => void dropSuite(s)}>
+                刪除
+              </Button>
+            </Group>
+          </Paper>
+        ))}
+        <Button component="label" variant="default" size="compact-sm">
+          ＋ 上傳題庫 CSV
+          <input type="file" accept=".csv,text/csv" hidden onChange={(e) => (void upload(e.target.files?.[0]), (e.target.value = ''))} />
+        </Button>
+        {list.suites.length === 0 && (
+          <Text size="xs" c="dimmed">
+            欄位：question,答案 或 TITLE,EXPECTED_ANSWER,THRESHOLD,SCORING_CRITERIA；檔名就是題庫名
+          </Text>
+        )}
+      </Group>
+      <Table highlightOnHover verticalSpacing="sm">
+        <Table.Thead>
+          <Table.Tr>
+            <Table.Th>題庫</Table.Th>
+            <Table.Th>類型</Table.Th>
+            <Table.Th>時間</Table.Th>
+            <Table.Th ta="right">題數</Table.Th>
+            <Table.Th ta="right">平均分／R@10</Table.Th>
+            <Table.Th ta="right">通過率／全中率</Table.Th>
+            <Table.Th ta="right">引用命中</Table.Th>
+            <Table.Th ta="right">錯誤</Table.Th>
+            <Table.Th ta="right">花費</Table.Th>
+          </Table.Tr>
+        </Table.Thead>
+        <Table.Tbody>
+          {items.map((r) => {
+            const s = r.summary
+            const b = baseOf(r)?.summary
+            const ans = r.kind === 'answer'
+            if (r.status !== 'done')
+              return (
+                <Table.Tr key={r.id}>
+                  <Table.Td>
+                    {r.suite} {r.baseline && <Badge tone="muted">基準線</Badge>}
+                  </Table.Td>
+                  <Table.Td>{ans ? `回答${(r.params.repeat ?? 1) > 1 ? ` ×${r.params.repeat}` : ''}` : '檢索'}</Table.Td>
+                  <Table.Td>{when(r.ran_at)}</Table.Td>
+                  <Table.Td colSpan={5}>
+                    {r.status === 'failed' ? <Badge tone="bad">失敗</Badge> : r.status === 'running' ? <Badge tone="info">執行中</Badge> : <Badge tone="warn">排隊中</Badge>}
+                    <Text span size="sm" c="dimmed" ml="xs">
+                      {r.status === 'failed' ? r.error : r.status === 'running' ? `以 ${r.meta.run_as ?? '?'} 的身分提問中` : '等待評測 worker 領取（沒有 worker 在跑就會一直排著）'}
+                    </Text>
+                  </Table.Td>
+                  <Table.Td ta="right">
+                    {r.status !== 'failed' && (
+                      <Button size="compact-xs" variant="subtle" color="red" onClick={() => void cancel(r)}>
+                        取消
+                      </Button>
+                    )}
+                  </Table.Td>
+                </Table.Tr>
+              )
+            return (
+              <Table.Tr key={r.id} onClick={() => void show(r)} style={{ cursor: 'pointer' }}>
+                <Table.Td>
+                  {r.suite} {r.baseline && <Badge tone="muted">基準線</Badge>}
+                </Table.Td>
+                <Table.Td>{ans ? `回答${(r.meta.repeat ?? 1) > 1 ? ` ×${r.meta.repeat}` : ''}` : '檢索'}</Table.Td>
+                <Table.Td>{when(r.ran_at)}</Table.Td>
+                <Table.Td ta="right">{s.n}</Table.Td>
+                <Table.Td ta="right">
+                  {ans ? s.mean_score : pct(s['R@10'])}
+                  {ans ? <Delta now={s.mean_score} base={b?.mean_score} /> : <Delta now={s['R@10']} base={b?.['R@10']} unit="%" scale={100} />}
+                </Table.Td>
+                <Table.Td ta="right">
+                  {pct(ans ? s.pass_rate : s['AE@10'])}
+                  <Delta now={ans ? s.pass_rate : s['AE@10']} base={ans ? b?.pass_rate : b?.['AE@10']} unit="%" scale={100} />
+                </Table.Td>
+                <Table.Td ta="right">{ans ? pct(s.citation_recall) : '—'}</Table.Td>
+                <Table.Td ta="right">{s.errors || ''}</Table.Td>
+                <Table.Td ta="right" title={ans && s.tokens_in != null ? `助理 ${s.tokens_in} in / ${s.tokens_out} out；評審 ${s.judge_tokens_in} in / ${s.judge_tokens_out} out tokens` : undefined}>
+                  {ans ? usd(s.cost_usd) : '—'}
+                </Table.Td>
+              </Table.Tr>
+            )
+          })}
+        </Table.Tbody>
+      </Table>
+      {items.length === 0 && (
+        <Text size="sm" c="dimmed" ta="center" py="lg">
+          還沒有評測結果。上傳題庫後按「跑評測」，或用 scripts/eval.py &lt;題庫.csv&gt; --publish 從命令列上傳
+        </Text>
+      )}
+      <Modal opened={!!sel} onClose={() => setSel(null)} size="90%" title={sel && `${sel.run.suite} · ${answer ? '回答品質' : '檢索召回'} · ${when(sel.run.ran_at)}`}>
+        {sel && (
+          <Stack gap="sm">
+            <Group justify="space-between">
+              <Text size="sm" c="dimmed">
+                {answer ? `agent ${sel.run.meta.agent ?? '?'} · 評審 ${sel.run.meta.judge ?? '?'}` : '不經模型：題目直接送 search_docs，看標註文件排第幾'}
+                {sel.run.meta.run_as ? ` · 提問身分 ${short(sel.run.meta.run_as, 12)}` : ''}
+                {answer && sel.run.summary.cost_usd != null
+                  ? ` · 花費 ${usd(sel.run.summary.cost_usd)}（助理 ${sel.run.summary.tokens_in}/${sel.run.summary.tokens_out}、評審 ${sel.run.summary.judge_tokens_in}/${sel.run.summary.judge_tokens_out} tokens）`
+                  : ''}
+                {sel.base ? ` · 對照基準線 ${when(sel.base.ran_at)}` : ' · 沒有基準線可對照'}
+              </Text>
+              <SegmentedControl
+                size="xs"
+                value={onlyFailed}
+                onChange={setOnlyFailed}
+                data={[
+                  { value: 'all', label: `全部 ${sel.run.results?.length ?? 0}` },
+                  { value: 'failed', label: `未通過 ${(sel.run.results ?? []).filter(failed).length}` },
+                ]}
+              />
+            </Group>
+            <Table verticalSpacing="xs" highlightOnHover>
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th w={110}>id</Table.Th>
+                  <Table.Th>問題</Table.Th>
+                  <Table.Th ta="right" w={110}>
+                    {answer ? '分數' : 'R@10'}
+                  </Table.Th>
+                  <Table.Th w={70}>結果</Table.Th>
+                  <Table.Th>{answer ? '評審意見' : '標註文件 → 名次'}</Table.Th>
+                </Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {cases.map((c) => (
+                  <Fragment key={c.id}>
+                    <Table.Tr onClick={() => setOpen(open === c.id ? null : c.id)} style={{ cursor: 'pointer' }}>
+                      <Table.Td ff="monospace" fz="xs">
+                        {c.id}
+                      </Table.Td>
+                      <Table.Td>{c.question}</Table.Td>
+                      <Table.Td ta="right">
+                        {answer ? c.score : pct(c['R@10'])}
+                        {answer ? <Delta now={c.score} base={baseCase[c.id]?.score} unit=" " /> : <Delta now={c['R@10']} base={baseCase[c.id]?.['R@10']} unit="%" scale={100} />}
+                        {answer && (c.scores?.length ?? 0) > 1 && (
+                          <Text size="xs" c="dimmed">
+                            {c.scores!.join(' / ')}
+                          </Text>
+                        )}
+                      </Table.Td>
+                      <Table.Td>{failed(c) ? <Badge tone="bad">未過</Badge> : <Badge tone="ok">通過</Badge>}</Table.Td>
+                      <Table.Td fz="sm">
+                        {answer
+                          ? (c.error ?? c.explanation)
+                          : Object.entries(c.ranks ?? {})
+                              .map(([t, rk]) => `${short(t, 28)} → ${rk ?? '未進前 20 段'}`)
+                              .join('；')}
+                      </Table.Td>
+                    </Table.Tr>
+                    {open === c.id && (
+                      <Table.Tr>
+                        <Table.Td colSpan={5} bg="var(--mantine-color-default-hover)">
+                          {answer ? (
+                            <Group align="flex-start" grow gap="lg">
+                              <Stack gap={4}>
+                                <Text size="xs" c="dimmed">
+                                  系統回答（引用 {c.expected_hit}/{c.expected_total}；{c.total_ms} ms；工具 {(c.tools ?? []).join(' → ') || '無'}）
+                                </Text>
+                                <Text size="sm" style={{ whiteSpace: 'pre-wrap' }}>
+                                  {c.answer || '（空白）'}
+                                </Text>
+                                {(c.cited_titles ?? []).map((t) => (
+                                  <Mono key={t}>{t}</Mono>
+                                ))}
+                              </Stack>
+                              <Stack gap={4}>
+                                <Text size="xs" c="dimmed">
+                                  參考答案（門檻 {c.threshold}）
+                                </Text>
+                                <Text size="sm" style={{ whiteSpace: 'pre-wrap' }}>
+                                  {c.expected}
+                                </Text>
+                                {(c.issues ?? []).map((i) => (
+                                  <Text key={i} size="xs" c="red">
+                                    • {i}
+                                  </Text>
+                                ))}
+                              </Stack>
+                            </Group>
+                          ) : (
+                            <Stack gap={2}>
+                              <Text size="xs" c="dimmed">
+                                實際排在前面的文件
+                              </Text>
+                              {(c.docs ?? []).map((d, i) => (
+                                <Mono key={d}>{`${i + 1}. ${d}`}</Mono>
+                              ))}
+                            </Stack>
+                          )}
+                        </Table.Td>
+                      </Table.Tr>
+                    )}
+                  </Fragment>
+                ))}
+              </Table.Tbody>
+            </Table>
+          </Stack>
+        )}
+      </Modal>
     </Paper>
   )
 }

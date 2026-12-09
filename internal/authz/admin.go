@@ -111,6 +111,7 @@ func (s *Service) AdminRoutes(mux *http.ServeMux, requireUser func(http.Handler)
 	s.auditRoutes(mux, requireUser)
 	s.ontologyRoutes(mux, requireUser)
 	s.apiKeyRoutes(mux, requireUser)
+	s.evalRoutes(mux, requireUser)
 }
 
 // admin runs f inside one audited transaction after verifying the caller
@@ -130,7 +131,8 @@ func (s *Service) admin(w http.ResponseWriter, r *http.Request, role string, f f
 		if err != nil {
 			return err
 		}
-		if d == nil && role != "" && !slices.Contains(sub.Roles, role) {
+		// role may list alternatives: "platform_admin|evaluator"
+		if d == nil && role != "" && !slices.ContainsFunc(strings.Split(role, "|"), func(x string) bool { return slices.Contains(sub.Roles, x) }) {
 			d = &Denied{CodeAdminRequired, "role " + role + " required", http.StatusForbidden}
 		}
 		if d != nil {

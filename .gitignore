@@ -22,3 +22,4 @@ deploy/ontology/
 deploy/certs/
 # customer eval sets, baselines and reports
 deploy/eval/
+.gstack/
