@@ -49,7 +49,12 @@ LITELLM = os.environ.get("LITELLM_URL", "http://localhost:20400")
 LITELLM_KEY = os.environ.get("LITELLM_API_KEY", "sk-local-master")
 JUDGE = os.environ.get("EVAL_JUDGE_MODEL", "agent-default")
 AGENT_MODEL = os.environ.get("LLM_MODEL", "agent-default")  # the alias bff's agents call; only used to price tokens
-TITLE_RE = re.compile(r"\[([^\[\]|]+?)\s*\|\s*(?:PDF|DOCX?|MD|XLSX?|TXT)\]", re.I)
+TITLE_RE = re.compile(r"\[([^\[\]|]+?)\s*\|\s*(?:PDF|DOCX?|WORD|MD|XLSX?|EXCEL|PPTX?|TXT)\]", re.I)
+# Labels that name a document differently from its title in the KB: {"label": ["KB title", ...]} — any listed title
+# counts as that label. {"label": null} = the document is not in the KB at all: left out of the recall numbers and
+# listed in the report instead, because no retrieval change can find it.
+ALIASES_PATH = os.environ.get("EVAL_ALIASES", "deploy/eval/aliases.json")
+ALIASES = json.load(open(ALIASES_PATH, encoding="utf-8")) if os.path.exists(ALIASES_PATH) else {}
 
 GENERIC_RUBRIC = """你是企業知識庫問答系統的評審。依「參考答案」評分「系統回答」，總分 100：
 - 正確性 50：事實、數字、流程與參考答案一致；捏造或矛盾 0 分。
@@ -90,7 +95,9 @@ def load_cases(path, limit):
                  "threshold": 70, "criteria": "", "category": r.get("category", "")}
         else:
             sys.exit(f"{path}: need question/答案 or TITLE/EXPECTED_ANSWER columns, got {list(r)}")
-        c["expected_titles"] = [t.strip() for t in TITLE_RE.findall(c["expected"])]
+        marks = list(dict.fromkeys(t.strip() for t in TITLE_RE.findall(c["expected"])))  # a document cited twice is one document
+        c["expected_titles"] = [t for t in marks if ALIASES.get(t, ()) is not None]
+        c["missing_titles"] = [t for t in marks if ALIASES.get(t, ()) is None]
         out.append(c)
     return out[:limit] if limit else out
 
@@ -132,6 +139,8 @@ def title_hit(expected, got):
     """Expected marks may be truncated ('前半...後半'); every fragment must appear."""
     norm = lambda s: re.sub(r"\s+", "", s)
     g = norm(got)
+    if ALIASES.get(expected):
+        return any(norm(t) in g for t in ALIASES[expected])
     return all(norm(p) in g for p in expected.split("...") if norm(p))
 
 
@@ -212,6 +221,9 @@ def run_retrieval(a, cases, tok, stem):
          "| | " + " | ".join(f"@{k}" for k in KS) + " |", "|---|" + "---:|" * len(KS)]
     for m in ("R", "AE"):
         L.append(f"| {m} | " + " | ".join(pct(summary[f"{m}@{k}"]) + (f" ({summary[f'{m}@{k}'] - baseline['summary'][f'{m}@{k}']:+.1%})" if baseline else "") for k in KS) + " |")
+    absent = sorted({t for c in cases for t in c["missing_titles"]})
+    if absent:
+        L += ["", f"Not in the knowledge base (aliases: null), left out of the numbers: {'; '.join(absent)}"]
     missed = [r for r in results if r["R@10"] < 1]
     if missed:
         L += ["", "Expected documents outside the first 10 (rank — = not in the top 20 chunks):", "", "| id | question | expected → rank | top document |", "|---|---|---|---|"]

@@ -180,7 +180,7 @@ services:
   eval-worker:
     image: python:3.13-alpine
     restart: unless-stopped
-    volumes: ["./scripts:/scripts:ro"]
+    volumes: ["./scripts:/scripts:ro", "./deploy/eval:/deploy/eval:ro"]   # deploy/eval/aliases.json: label → KB title map (optional)
     environment:
       BFF_URL: http://bff:8080
       KEYCLOAK_URL: http://keycloak:8080
@@ -189,6 +189,7 @@ services:
       LLM_MODEL: ${LLM_MODEL:-agent-default}
       EVAL_JUDGE_MODEL: ${EVAL_JUDGE_MODEL:-agent-default}
       EVAL_API_KEY: ${EVAL_API_KEY:-}     # prod: an API key whose owner has the evaluator role. Empty = local demo users (admin queues, alice asks)
+      EVAL_ALIASES: /deploy/eval/aliases.json
       PYTHONUNBUFFERED: "1"
       PYTHONDONTWRITEBYTECODE: "1"
     command: ["python", "/scripts/eval.py", "--worker"]
