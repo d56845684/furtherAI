@@ -87,6 +87,8 @@ type Service struct {
 	MetricDB *pgxpool.Pool
 	// EvalBudgetUSD caps a tenant's recorded evaluation cost per calendar month; 0 = no cap.
 	EvalBudgetUSD float64
+	// Langfuse backs the observability page (traces.go); zero value = page returns 503.
+	Langfuse Langfuse
 }
 
 // subjectOrDeny loads the subject and applies the checks every endpoint

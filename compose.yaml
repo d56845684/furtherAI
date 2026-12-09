@@ -110,6 +110,8 @@ services:
       <<: *go-env
       DATABASE_URL: postgres://authz_svc:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
       AUDIT_DATABASE_URL: postgres://auditor:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # /v1/audit/* read pool
+      LANGFUSE_URL: http://langfuse-web:3000                                  # P24: the observability page reads traces back from Langfuse
+      LANGFUSE_PUBLIC_URL: http://localhost:${PORT_LANGFUSE:-20300}          # "open in Langfuse" links
       EVAL_MONTHLY_BUDGET_USD: ${EVAL_MONTHLY_BUDGET_USD:-}   # P22: cap on recorded evaluation cost per month; empty = no cap
       METRIC_CHECK_DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # P20: PREPARE metric SQL on certify; unset = skip
       SCIM_TOKEN: ${SCIM_TOKEN:-local-scim-token}      # IdP provisioning bearer (/scim/v2); empty disables SCIM
@@ -131,6 +133,7 @@ services:
     environment:
       <<: *go-env
       DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
+      SEARCH_LEX_WEIGHT: ${SEARCH_LEX_WEIGHT:-}   # P23 hybrid retrieval: lexical boost in cosine-distance units; empty = built-in default, 0 = vectors only
       BUSINESS_DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # prod: the business PG
       AUTHZ_URL: http://authz:8080
       OIDC_PROVIDERS: >-

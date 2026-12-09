@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
 import { ActionIcon, Alert, AppShell, Avatar, Button, Burger, Center, Group, NavLink, ScrollArea, Stack, Text, TextInput, Title, Tooltip } from '@mantine/core'
 import { useDisclosure } from '@mantine/hooks'
-import { BookOpen, Bot, ClipboardCheck, FileText, KeyRound, LogOut, MessageSquare, Pencil, Plus, Receipt, Settings, Trash2 } from 'lucide-react'
+import { Activity, BookOpen, Bot, ClipboardCheck, FileText, KeyRound, LogOut, MessageSquare, Pencil, Plus, Receipt, Settings, Trash2 } from 'lucide-react'
 import { api, ApiError, type Agent, type ChatSummary, type Me } from './api'
 import Admin from './Admin'
+import Observe from './Observe'
 import Chat from './Chat'
 import Docs from './Docs'
 import Keys from './Keys'
@@ -23,8 +24,8 @@ export default function App() {
   // dev: ?view=docs|admin&chat=<id> opens a page directly (screenshots, mock mode)
   const q = import.meta.env.DEV ? new URLSearchParams(window.location.search) : null
   const [current, setCurrent] = useState<string | null>(q?.get('chat') ?? null)
-  const [view, setView] = useState<'chat' | 'admin' | 'docs' | 'keys' | 'approvals'>(
-    (q?.get('view') as 'admin' | 'docs' | 'keys' | 'approvals' | null) ?? 'chat',
+  const [view, setView] = useState<'chat' | 'admin' | 'docs' | 'keys' | 'approvals' | 'observe'>(
+    (q?.get('view') as 'admin' | 'docs' | 'keys' | 'approvals' | 'observe' | null) ?? 'chat',
   )
   const [opened, { toggle, close }] = useDisclosure(false) // mobile navbar
   const [editing, setEditing] = useState<{ id: string; title: string } | null>(null)
@@ -121,7 +122,7 @@ export default function App() {
 
   const me = auth.me
   const name = me.username || me.sub
-  const nav = (v: 'docs' | 'admin' | 'keys' | 'approvals') => () => {
+  const nav = (v: 'docs' | 'admin' | 'keys' | 'approvals' | 'observe') => () => {
     setView(view === v ? 'chat' : v)
     close()
   }
@@ -143,6 +144,7 @@ export default function App() {
           <NavLink label="待核准" leftSection={<ClipboardCheck size={18} />} active={view === 'approvals'} onClick={nav('approvals')} />
           <NavLink label="API 與整合" leftSection={<KeyRound size={18} />} active={view === 'keys'} onClick={nav('keys')} />
           <NavLink label="管理後台" leftSection={<Settings size={18} />} active={view === 'admin'} onClick={nav('admin')} />
+          <NavLink label="可觀測性" leftSection={<Activity size={18} />} active={view === 'observe'} onClick={nav('observe')} />
         </AppShell.Section>
         <AppShell.Section px="sm" pt="sm">
           <Text size="xs" c="dimmed" px="sm" pb={4}>
@@ -236,7 +238,9 @@ export default function App() {
             {error}
           </Alert>
         )}
-        {view === 'admin' ? (
+        {view === 'observe' ? (
+          <Observe />
+        ) : view === 'admin' ? (
           <Admin />
         ) : view === 'docs' ? (
           <Docs />

@@ -28,6 +28,8 @@ Port 衝突時在 `.env` 設 `PORT_*`。
 
 模型：`.env` 的 `LLM_PROVIDER=fake` 用腳本模型跑流程（不需金鑰）；`litellm`（預設）經 LiteLLM 呼叫 `deploy/litellm/config.yaml` 的 `agent-default`。
 
+可觀測性（P24）：左側「可觀測性」頁是 Langfuse 資料的自製前端——列出每一輪對話的 LLM 與工具呼叫、各步驟耗時、token 與花費，點開看步驟時間軸與工具參數，可連回 Langfuse；需要 `developer` 或 `platform_admin` 角色。要先 `docker compose --profile observability up -d`（Langfuse 需要 ClickHouse），並跑一次 `scripts/langfuse-models.sh` 把 LiteLLM 別名的單價登記到 Langfuse，之後的 trace 才有花費。檢索是向量 + 字元 bigram 的混合檢索（P23），`.env` 的 `SEARCH_LEX_WEIGHT` 調詞彙權重（預設 0.1，0 = 純向量），改完用 `scripts/eval.py --retrieval` 量。
+
 外部模型的分級閘（P18）：預設主模型失敗就回錯誤，資料不會送到別的供應商。要開跨供應商備援，在 `.env` 設 `LLM_EXTERNAL_MODEL=agent-external`、`LLM_EXTERNAL_TENANTS=t1`（逗號分隔的租戶白名單）、需要時 `LLM_EXTERNAL_MAX_CLASS`（預設 `internal`）；之後只有白名單租戶、且該次對話的檢索結果沒有高於上限的分級時才會改送，放行與擋下都在稽核查得到（`action=llm.call`）。本機要看效果：`LLM_MODEL=agent-nope LLM_EXTERNAL_MODEL=agent-external LLM_EXTERNAL_TENANTS=t1 docker compose up -d bff`。
 **改了 `.env` 的金鑰要 `docker compose up -d --force-recreate litellm`**——環境變數在容器建立時就固定了。
 

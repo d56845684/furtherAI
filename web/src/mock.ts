@@ -259,6 +259,7 @@ window.fetch = async (input, init) => {
   if (path === '/v1/me/api-keys' && method === 'POST')
     return json({ id: 'k2', key_id: 'a1b2c3d4e5', name: JSON.parse(String(init?.body)).name, expires_at: null, key: 'ak_a1b2c3d4e5_' + 'x'.repeat(43) }, 201)
   if (path.startsWith('/v1/me/api-keys/')) return new Response(null, { status: 204 })
+  if (path.startsWith('/v1/admin/traces')) return json({ items: [] })
   if (path.startsWith('/v1/admin/evals')) return json({ items: [], suites: [], month_cost_usd: 0, budget_usd: 0 })
   if (path.startsWith('/v1/admin/api-keys'))
     return json({

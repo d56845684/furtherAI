@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
@@ -77,6 +78,13 @@ func main() {
 	var emb llm.Embedder = llm.FakeEmbedder{D: dim}
 	if envOr("LLM_PROVIDER", "litellm") == "litellm" {
 		emb = llm.NewLiteLLMEmbedder(llm.Config{BaseURL: mustEnv("LITELLM_URL"), APIKey: httpx.Getenv("LITELLM_API_KEY"), Model: envOr("EMBED_MODEL", "embedding")}, dim)
+	}
+	if v := httpx.Getenv("SEARCH_LEX_WEIGHT"); v != "" { // hybrid retrieval knob; 0 = vectors only
+		w, err := strconv.ParseFloat(v, 64)
+		if err != nil || w < 0 {
+			fatal(log, "SEARCH_LEX_WEIGHT", errors.New("must be a non-negative number"))
+		}
+		gateway.LexWeight = w
 	}
 	svc.RegisterPlatform("search_docs", gateway.SearchDocs(emb))
 	svc.RegisterPlatform("search_terms", gateway.SearchTerms)
