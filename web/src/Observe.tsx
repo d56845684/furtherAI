@@ -5,7 +5,9 @@ import { api, ApiError } from './api'
 // 可觀測性 (P24): our own view over Langfuse. Every chat turn is already exported as an OTel trace;
 // authz reads it back from Langfuse's API (GET /v1/admin/traces) and shapes it per turn — which LLM and
 // tool calls it made, how long each took, tokens and cost. Needs the developer or platform_admin role.
+type Child = { depth: number; label: string; service?: string; at_ms: number; ms: number; self_ms: number }
 type Step = {
+  id: string
   type: 'llm' | 'tool'
   name?: string
   ms: number
@@ -65,6 +67,22 @@ export default function Observe() {
   const [chat, setChat] = useState('')
   const [sel, setSel] = useState<Trace | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // what happened inside a step, fetched per trace the first time one of its steps is unfolded
+  const [inner, setInner] = useState<Record<string, Record<string, Child[]>>>({})
+  const [open, setOpen] = useState<Set<string>>(new Set())
+  const toggle = async (t: Trace, s: Step) => {
+    const next = new Set(open)
+    if (next.has(s.id)) next.delete(s.id)
+    else next.add(s.id)
+    setOpen(next)
+    if (inner[t.trace_id]) return
+    try {
+      const d = await api.admin.get<{ steps: Record<string, Child[]> }>(`/v1/admin/traces/${t.trace_id}`)
+      setInner((m) => ({ ...m, [t.trace_id]: d.steps }))
+    } catch (e) {
+      setError(e instanceof ApiError ? `${e.problem.reason_code ?? e.problem.status}: ${e.problem.detail ?? ''}` : String(e))
+    }
+  }
   const load = async () => {
     setError(null)
     try {
@@ -224,7 +242,7 @@ export default function Observe() {
             <Table verticalSpacing="xs">
               <Table.Thead>
                 <Table.Tr>
-                  <Table.Th w={36}>#</Table.Th>
+                  <Table.Th w={52}>#</Table.Th>
                   <Table.Th w={170}>步驟</Table.Th>
                   <Table.Th w="30%">耗時</Table.Th>
                   <Table.Th ta="right">token 入／出</Table.Th>
@@ -235,8 +253,10 @@ export default function Observe() {
               <Table.Tbody>
                 {sel.steps.map((s, i) => (
                   <Fragment key={i}>
-                    <Table.Tr>
-                      <Table.Td c="dimmed">{i + 1}</Table.Td>
+                    <Table.Tr onClick={() => void toggle(sel, s)} style={{ cursor: 'pointer' }} title="點一下展開／收合這一步的內部細項">
+                      <Table.Td c="dimmed" style={{ whiteSpace: 'nowrap' }}>
+                        {open.has(s.id) ? '▾' : '▸'} {i + 1}
+                      </Table.Td>
                       <Table.Td>
                         <Badge variant="light" color={s.type === 'llm' ? 'blue' : s.status === 'ok' ? 'teal' : 'red'} mr={6}>
                           {s.type === 'llm' ? 'LLM' : '工具'}
@@ -265,6 +285,41 @@ export default function Observe() {
                           : `${s.status} · 回傳 ${num(s.result_chars ?? 0)} 字`}
                       </Table.Td>
                     </Table.Tr>
+                    {open.has(s.id) &&
+                      (inner[sel.trace_id]?.[s.id] ?? []).map((c, k) => (
+                        <Table.Tr key={k} bg="var(--mantine-color-default-hover)">
+                          <Table.Td />
+                          <Table.Td colSpan={1} pl={12 + c.depth * 14} fz="xs" c="dimmed">
+                            {c.service}
+                          </Table.Td>
+                          <Table.Td>
+                            <Group gap="xs" wrap="nowrap">
+                              <Box w="70%" h={5} pos="relative">
+                                <Box pos="absolute" h={5} left={`${Math.min(98, (c.at_ms / total) * 100)}%`} w={`${Math.max(1, (c.ms / total) * 100)}%`} bg="gray.5" style={{ borderRadius: 3 }} />
+                              </Box>
+                              <Text size="xs" style={{ whiteSpace: 'nowrap' }}>
+                                {secs(c.ms)}
+                              </Text>
+                            </Group>
+                          </Table.Td>
+                          <Table.Td colSpan={3} fz="xs" ff="monospace" pl={c.depth * 14}>
+                            {c.label}
+                            {c.self_ms !== c.ms && c.self_ms > 0 && (
+                              <Text span size="xs" c="dimmed" ff="sans-serif">
+                                {'　'}其中自身 {secs(c.self_ms)}
+                              </Text>
+                            )}
+                          </Table.Td>
+                        </Table.Tr>
+                      ))}
+                    {open.has(s.id) && inner[sel.trace_id] && (inner[sel.trace_id][s.id] ?? []).length === 0 && (
+                      <Table.Tr bg="var(--mantine-color-default-hover)">
+                        <Table.Td />
+                        <Table.Td colSpan={5} fz="xs" c="dimmed">
+                          這一步沒有更細的紀錄
+                        </Table.Td>
+                      </Table.Tr>
+                    )}
                     {s.args && (
                       <Table.Tr>
                         <Table.Td />

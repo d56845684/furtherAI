@@ -40,6 +40,8 @@ type Langfuse struct {
 
 type lfObs struct {
 	ID        string          `json:"id"`
+	ParentID  string          `json:"parentObservationId"`
+	Metadata  map[string]any  `json:"metadata"`
 	TraceID   string          `json:"traceId"`
 	ProjectID string          `json:"projectId"`
 	Type      string          `json:"type"`
@@ -96,6 +98,7 @@ func (l Langfuse) list(ctx context.Context, q url.Values, max int) ([]lfObs, err
 }
 
 type traceStep struct {
+	ID          string   `json:"id"`   // Langfuse observation id; key into GET /v1/admin/traces/{trace_id}
 	Type        string   `json:"type"` // llm | tool
 	Name        string   `json:"name,omitempty"`
 	At          int64    `json:"at_ms"` // offset from the turn's start
@@ -130,6 +133,9 @@ type turnTrace struct {
 func (s *Service) traceRoutes(mux *http.ServeMux, requireUser func(http.Handler) http.Handler) {
 	mux.Handle("GET /v1/admin/traces", requireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.admin(w, r, RoleAdmin+"|"+RoleDeveloper, s.listTraces)
+	})))
+	mux.Handle("GET /v1/admin/traces/{trace_id}", requireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.admin(w, r, RoleAdmin+"|"+RoleDeveloper, s.traceDetail)
 	})))
 }
 
@@ -190,17 +196,24 @@ func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject
 				steps[o.TraceID] = append(steps[o.TraceID], o)
 			}
 		}
-		names := map[string]*string{}
+		names, foreign := map[string]*string{}, map[string]bool{}
 		for _, t := range turns {
 			tt := turnTrace{TraceID: t.TraceID, UserID: t.UserID, ChatID: t.SessionID, StartedAt: t.Start, DurationMs: int64(t.Latency * 1000),
 				Failed: t.Level == "ERROR", Question: traceText(t.Input, 500), Steps: []traceStep{}}
 			if s.Langfuse.PublicURL != "" {
 				tt.TraceURL = s.Langfuse.PublicURL + "/project/" + t.ProjectID + "/traces/" + t.TraceID
 			}
-			if _, ok := names[t.UserID]; !ok && t.UserID != "" {
+			// Langfuse has no notion of our tenants: only turns of users in the caller's tenant are shown
+			if _, ok := names[t.UserID]; !ok {
 				var n *string
-				_ = tx.QueryRow(ctx, `SELECT display_name FROM authz.subjects WHERE id = $1 AND tenant_id = $2`, t.UserID, sub.TenantID).Scan(&n)
-				names[t.UserID] = n
+				if tx.QueryRow(ctx, `SELECT display_name FROM authz.subjects WHERE id = $1 AND tenant_id = $2`, t.UserID, sub.TenantID).Scan(&n) == nil {
+					names[t.UserID] = n
+				} else {
+					foreign[t.UserID] = true
+				}
+			}
+			if foreign[t.UserID] {
+				continue
 			}
 			tt.UserName = names[t.UserID]
 			obs := steps[t.TraceID]
@@ -208,7 +221,7 @@ func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject
 			var cost float64
 			priced := false
 			for _, o := range obs {
-				st := traceStep{At: o.Start.Sub(t.Start).Milliseconds(), Ms: int64(o.Latency * 1000)}
+				st := traceStep{ID: o.ID, At: o.Start.Sub(t.Start).Milliseconds(), Ms: int64(o.Latency * 1000)}
 				if o.Type == "AGENT" {
 					tt.AgentID = strings.TrimPrefix(o.Name, "invoke_agent ")
 					continue
@@ -242,5 +255,77 @@ func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject
 		}
 	}
 	httpx.WriteJSON(w, 200, map[string]any{"items": items, "langfuse_url": s.Langfuse.PublicURL})
+	return nil
+}
+
+// traceChild is one span underneath an LLM or tool step: the HTTP calls it made
+// and the handlers that served them (authorize, embeddings, the tool itself).
+type traceChild struct {
+	Depth   int    `json:"depth"`
+	Label   string `json:"label"`
+	Service string `json:"service,omitempty"`
+	At      int64  `json:"at_ms"`
+	Ms      int64  `json:"ms"`
+	SelfMs  int64  `json:"self_ms"` // its own time: duration minus its direct children (e.g. the DB query inside a tool handler)
+}
+
+// traceDetail: what happened inside each step of one turn, keyed by step id.
+// Loaded when someone unfolds a step, so the list stays three calls.
+// ponytail: only what the services export — HTTP client/server spans. PG
+// queries are not instrumented, so database time shows up as a handler's self time.
+func (s *Service) traceDetail(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
+	if s.Langfuse.URL == "" {
+		return bad(http.StatusServiceUnavailable, "observability.not_configured", "LANGFUSE_URL is not set")
+	}
+	obs, err := s.Langfuse.list(r.Context(), url.Values{"traceId": {r.PathValue("trace_id")}, "fields": {"core,basic,metadata"}, "limit": {"100"}}, 500)
+	if err != nil {
+		return bad(http.StatusBadGateway, "observability.unavailable", err.Error())
+	}
+	var start time.Time
+	owner := ""
+	kids := map[string][]lfObs{}
+	for _, o := range obs {
+		if o.Name == "chat turn" {
+			start, owner = o.Start, o.UserID
+		}
+		kids[o.ParentID] = append(kids[o.ParentID], o)
+	}
+	var inTenant bool
+	if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM authz.subjects WHERE id = $1 AND tenant_id = $2)`, owner, sub.TenantID).Scan(&inTenant); err != nil {
+		return err
+	}
+	if !inTenant {
+		return bad(http.StatusNotFound, "observability.not_found", "no such trace")
+	}
+	str := func(o lfObs, k string) string { v, _ := o.Metadata[k].(string); return v }
+	steps := map[string][]traceChild{}
+	var walk func(step string, o lfObs, depth int)
+	walk = func(step string, o lfObs, depth int) {
+		cs := kids[o.ID]
+		sort.Slice(cs, func(i, j int) bool { return cs[i].Start.Before(cs[j].Start) })
+		for _, c := range cs {
+			ms := int64(c.Latency * 1000)
+			self := ms
+			for _, g := range kids[c.ID] {
+				self -= int64(g.Latency * 1000)
+			}
+			label := c.Name
+			if u := str(c, "attributes.url.full"); u != "" { // outgoing call: say where to
+				if p, err := url.Parse(u); err == nil {
+					label = strings.TrimPrefix(c.Name, "HTTP ") + " → " + p.Host + p.Path
+				}
+			}
+			steps[step] = append(steps[step], traceChild{Depth: depth, Label: label, Service: str(c, "resourceAttributes.service.name"),
+				At: c.Start.Sub(start).Milliseconds(), Ms: ms, SelfMs: max(self, 0)})
+			walk(step, c, depth+1)
+		}
+	}
+	for _, o := range obs {
+		if o.Type == "GENERATION" || o.Type == "TOOL" {
+			steps[o.ID] = []traceChild{}
+			walk(o.ID, o, 0)
+		}
+	}
+	httpx.WriteJSON(w, 200, map[string]any{"steps": steps})
 	return nil
 }
