@@ -30,6 +30,17 @@ router_settings:
   timeout: 60
 
 litellm_settings:
+  # #5: query vectors are cached in Valkey, so a repeated question skips the
+  # ~290 ms provider round trip. Embeddings only: chat answers are never cached.
+  # The key covers model + input + dimensions, so swapping the model needs no flush.
+  # ponytail: LiteLLM's own cache, no cache code in gateway; the hop to LiteLLM stays.
+  cache: true
+  cache_params:
+    type: redis
+    host: os.environ/VALKEY_HOST
+    password: os.environ/VALKEY_PASSWORD
+    ttl: 604800                        # 7 days
+    supported_call_types: ["embedding", "aembedding"]
   drop_params: false                   # staging/local: surface unsupported params (DESIGN §19.1)
   callbacks: []                        # add "otel" once Langfuse profile is up (docs/06)
 
