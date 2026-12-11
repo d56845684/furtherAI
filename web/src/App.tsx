@@ -99,6 +99,11 @@ export default function App() {
     window.location.href = r?.logout_url ?? '/'
   }
 
+  // sign-in choices for the login screen; empty = the single default button
+  const [providers, setProviders] = useState<{ id: string; label: string }[]>([])
+  useEffect(() => {
+    if (auth.state === 'anonymous') api.loginProviders().then((r) => setProviders(r.providers), () => setProviders([]))
+  }, [auth.state])
   if (auth.state === 'loading')
     return (
       <Center h="100vh">
@@ -111,10 +116,17 @@ export default function App() {
         <Stack align="center" gap="sm">
           <Bot size={36} />
           <Title order={2}>Agent Platform</Title>
-          <Text c="dimmed">請使用公司帳號登入。</Text>
-          <Button component="a" href={api.loginUrl()} size="md">
-            登入
-          </Button>
+          <Text c="dimmed">選擇登入方式</Text>
+          <Stack gap="xs" w={280}>
+            {providers.map((p) => (
+              <Button key={p.id} component="a" href={api.loginUrl(p.id)} size="md" variant="default" fullWidth>
+                使用 {p.label} 登入
+              </Button>
+            ))}
+            <Button component="a" href={api.loginUrl()} size="md" fullWidth>
+              {providers.length ? '使用帳號密碼登入' : '登入'}
+            </Button>
+          </Stack>
           {error && <Alert color="red">{error}</Alert>}
         </Stack>
       </Center>

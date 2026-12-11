@@ -20,6 +20,8 @@ flowchart LR
     end
 ```
 
+**登入畫面**：平台前端有自己的登入入口。bff 的 `LOGIN_OPTIONS`（JSON：`[{"id":"google","label":"Google"}]`，`id` = Keycloak realm 裡已啟用的 identity provider alias）決定要多列哪些按鈕；按下後 bff 以 `kc_idp_hint` 讓瀏覽器直接到該 provider，不經 Keycloak 的登入頁。「帳號密碼登入」仍到 Keycloak 輸入——密碼不經過平台。Keycloak 那一頁用登入主題 `agent-platform`（`deploy/keycloak/themes/`，只有 CSS 與繁中字串，樣板沿用 Keycloak 的，所以 MFA、強制改密碼、忘記密碼照常運作）改成與平台相同的外觀；realm 的 `loginTheme` 已在 `realm.json` 設定，已匯入過的 realm 要用 `kcadm.sh update realms/agent-platform -s loginTheme=agent-platform` 或在管理介面改。只適用接法 A；接法 B（直接多 issuer）的 bff 登入目前只走第一個 provider。
+
 | | A. Keycloak broker | B. 直接多 issuer |
 |---|---|---|
 | 平台設定 | `OIDC_ISSUER` 一個 | `OIDC_PROVIDERS` JSON 陣列 |

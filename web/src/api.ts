@@ -129,7 +129,8 @@ export const api = {
   setLabels: (docId: string, concept_ids: string[], dismiss: string[] = []) =>
     call<{ doc_id: string; concept_ids: string[] }>('PUT', `/v1/me/documents/${docId}/labels`, { concept_ids, dismiss }),
   documentUrl: (docId: string) => call<{ doc_id: string; title: string; url: string; expires_at: string }>('GET', `/v1/documents/${docId}/url`),
-  loginUrl: () => `/auth/login?next=${encodeURIComponent(window.location.href)}`,
+  loginUrl: (provider?: string) => `/auth/login?next=${encodeURIComponent(window.location.href)}${provider ? `&provider=${encodeURIComponent(provider)}` : ''}`,
+  loginProviders: () => call<{ providers: { id: string; label: string }[] }>('GET', '/auth/providers'),
   // admin + audit: bff proxies to authz (docs/openapi/authz.yaml 管理 API)
   admin: {
     get: <T>(path: string) => call<T>('GET', path),

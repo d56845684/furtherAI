@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -98,6 +99,16 @@ func main() {
 		fatal(log, "oidc login provider", err)
 	}
 	oidcLogin.Secure = strings.HasPrefix(public, "https://")
+	if v := httpx.Getenv("LOGIN_OPTIONS"); v != "" { // [{"id":"google","label":"Google"}]: broker IdP aliases shown on our login screen
+		if err := json.Unmarshal([]byte(v), &oidcLogin.Options); err != nil {
+			fatal(log, "LOGIN_OPTIONS", err)
+		}
+		for _, o := range oidcLogin.Options {
+			if o.ID == "" || o.Label == "" {
+				fatal(log, "LOGIN_OPTIONS", errors.New("every entry needs id and label"))
+			}
+		}
+	}
 	if d, err := time.ParseDuration(envOr("SESSION_IDLE_TTL", "2h")); err == nil {
 		oidcLogin.IdleTTL = d
 	}

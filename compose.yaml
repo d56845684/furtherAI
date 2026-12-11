@@ -81,7 +81,9 @@ services:
       MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
       MICROSOFT_TENANT_ID: ${MICROSOFT_TENANT_ID:-}
     ports: ["${PORT_KEYCLOAK:-20180}:8080"]
-    volumes: ["./deploy/keycloak/realm.json:/opt/keycloak/data/import/realm.json:ro"]
+    volumes:
+      - ./deploy/keycloak/realm.json:/opt/keycloak/data/import/realm.json:ro
+      - ./deploy/keycloak/themes:/opt/keycloak/themes:ro          # login theme "agent-platform"
     depends_on:
       postgres: { condition: service_healthy }
 
@@ -156,6 +158,7 @@ services:
       OIDC_CLIENT_SECRET: bff-local-secret
       PUBLIC_URL: http://localhost:${PORT_BFF:-20080}
       BFF_SIGNING_KEY_PEM: ${BFF_SIGNING_KEY_PEM:-}   # RSA PEM for API-key tokens; empty = ephemeral dev key
+      LOGIN_OPTIONS: ${LOGIN_OPTIONS:-}                # login screen buttons, e.g. [{"id":"google","label":"Google"}]; id = Keycloak identity-provider alias (must be enabled in the realm)
       SESSION_IDLE_TTL: ${SESSION_IDLE_TTL:-2h}      # idle timeout on top of the 12h absolute session lifetime
       LLM_PROVIDER: ${LLM_PROVIDER:-litellm}          # fake | litellm
       WEB_DIR: /web                                    # built React app (Dockerfile web stage)

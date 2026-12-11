@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -133,6 +134,17 @@ type OIDC struct {
 	Public     string
 	// AllowedNextOrigins may receive post-login redirects besides relative paths (dev: the Vite origin).
 	AllowedNextOrigins []string
+	// Options are the sign-in choices our own login screen offers besides the
+	// default account form: each ID is an identity-provider alias at the broker
+	// (Keycloak), sent as kc_idp_hint so the browser goes straight to that
+	// provider. Credentials are still only ever typed at the provider.
+	Options []LoginOption
+}
+
+// LoginOption is one button on the login screen (LOGIN_OPTIONS).
+type LoginOption struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
 }
 
 func NewOIDC(ctx context.Context, p auth.Provider, clientSecret, publicURL string, v auth.TokenVerifier, st *Store) (*OIDC, error) {
@@ -162,18 +174,34 @@ func NewOIDC(ctx context.Context, p auth.Provider, clientSecret, publicURL strin
 
 func (o *OIDC) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /auth/login", o.login)
+	mux.HandleFunc("GET /auth/providers", func(w http.ResponseWriter, _ *http.Request) { // public: the login screen is shown before any session exists
+		opts := o.Options
+		if opts == nil {
+			opts = []LoginOption{}
+		}
+		httpx.WriteJSON(w, 200, map[string]any{"providers": opts})
+	})
 	mux.HandleFunc("GET /auth/callback", o.callback)
 	mux.HandleFunc("POST /auth/logout", o.logout)
 }
 
 func (o *OIDC) login(w http.ResponseWriter, r *http.Request) {
 	state, verifier := httpx.NewUUID(), oauth2.GenerateVerifier()
+	opts := []oauth2.AuthCodeOption{oauth2.S256ChallengeOption(verifier)}
+	// only a configured alias is forwarded: the value comes from the browser
+	if p := r.URL.Query().Get("provider"); p != "" {
+		if !slices.ContainsFunc(o.Options, func(x LoginOption) bool { return x.ID == p }) {
+			httpx.WriteProblem(w, r, http.StatusBadRequest, "auth.unknown_provider", "unknown login provider")
+			return
+		}
+		opts = append(opts, oauth2.SetAuthURLParam("kc_idp_hint", p))
+	}
 	next := o.safeNext(r.URL.Query().Get("next"))
 	if err := o.Store.putLogin(r.Context(), state, loginState{Verifier: verifier, Next: next}); err != nil {
 		httpx.WriteProblem(w, r, http.StatusServiceUnavailable, "upstream.cache_unavailable", "login temporarily unavailable")
 		return
 	}
-	http.Redirect(w, r, o.OAuth.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier)), http.StatusFound)
+	http.Redirect(w, r, o.OAuth.AuthCodeURL(state, opts...), http.StatusFound)
 }
 
 func (o *OIDC) callback(w http.ResponseWriter, r *http.Request) {

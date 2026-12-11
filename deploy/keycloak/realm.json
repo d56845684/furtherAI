@@ -1,5 +1,9 @@
 {
   "realm": "agent-platform",
+  "loginTheme": "agent-platform",
+  "internationalizationEnabled": true,
+  "supportedLocales": ["zh-TW", "en"],
+  "defaultLocale": "zh-TW",
   "enabled": true,
   "roles": {
     "realm": [

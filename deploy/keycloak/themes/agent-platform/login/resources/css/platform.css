@@ -1,0 +1,101 @@
+/* Agent Platform login: same tokens as web/src/theme.ts — white page, one
+   bordered card, dark pill buttons, system font. Loaded after Keycloak's own
+   styles.css; only overrides, no template changes. */
+:root {
+  --ap-text: #1f1f1f;
+  --ap-dimmed: #868e96;
+  --ap-border: #dee2e6;
+  --ap-font: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+  --pf-v5-global--FontFamily--text: var(--ap-font);
+  --pf-v5-global--FontFamily--heading: var(--ap-font);
+  --pf-v5-global--primary-color--100: var(--ap-text);
+  --pf-v5-global--primary-color--200: #000;
+  --pf-v5-global--active-color--100: var(--ap-text);
+  --pf-v5-global--link--Color: var(--ap-text);
+  --pf-v5-global--link--Color--hover: #000;
+}
+html, body, #keycloak-bg, .pf-v5-c-login {
+  background: #fff !important;
+  background-image: none !important;
+  font-family: var(--ap-font);
+  color: var(--ap-text);
+}
+.pf-v5-c-login__container {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  width: 100%;
+  max-width: 400px;
+  margin: 0 auto;
+  padding: 12vh 16px 32px;
+  min-height: 100vh;
+}
+/* header: product name with the app's mark instead of the realm id */
+#kc-header { padding: 0 0 20px; text-align: center; }
+#kc-header-wrapper {
+  font-size: 0;                    /* hides the realm name text */
+  letter-spacing: 0;
+  text-transform: none;
+}
+#kc-header-wrapper::before {
+  content: "";
+  display: block;
+  width: 36px;
+  height: 36px;
+  margin: 0 auto 8px;
+  background: no-repeat center / contain url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231f1f1f' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 8V4H8'/%3E%3Crect width='16' height='12' x='4' y='8' rx='2'/%3E%3Cpath d='M2 14h2M20 14h2M15 13v2M9 13v2'/%3E%3C/svg%3E");
+}
+#kc-header-wrapper::after {
+  content: "Agent Platform";
+  font-size: 26px;
+  font-weight: 600;
+  color: var(--ap-text);
+}
+.pf-v5-c-login__main {
+  width: 100%;
+  background: #fff;
+  border: 1px solid var(--ap-border);
+  border-radius: 16px;
+  box-shadow: none;
+  margin: 0;
+}
+.pf-v5-c-login__main-header { padding: 24px 24px 4px; border: 0; }
+.pf-v5-c-login__main-body { padding: 12px 24px 24px; }
+.pf-v5-c-login__main-footer { padding: 0; }
+#kc-page-title {
+  font-size: 15px;
+  font-weight: 400;
+  color: var(--ap-dimmed);
+  text-align: center;
+}
+.pf-v5-c-form__label-text { font-size: 14px; font-weight: 500; }
+.pf-v5-c-form-control {
+  --pf-v5-c-form-control--BorderRadius: 8px;
+  border: 1px solid var(--ap-border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.pf-v5-c-form-control::before, .pf-v5-c-form-control::after { border: 0 !important; }
+.pf-v5-c-form-control:focus-within { border-color: var(--ap-text); }
+.pf-v5-c-form-control > input { height: 42px; outline: 0; }
+.pf-v5-c-input-group { gap: 6px; }
+.pf-v5-c-button.pf-m-control { border: 1px solid var(--ap-border); border-radius: 8px; }
+.pf-v5-c-button.pf-m-control::after { border: 0; }
+.pf-v5-c-button.pf-m-primary {
+  background: var(--ap-text);
+  border-radius: 999px;
+  height: 42px;
+  font-weight: 600;
+}
+.pf-v5-c-button.pf-m-primary:hover { background: #000; }
+.pf-v5-c-button.pf-m-secondary, #kc-social-providers a {
+  border-radius: 999px;
+  color: var(--ap-text);
+}
+.pf-v5-c-button.pf-m-secondary::after { border-color: var(--ap-border); }
+.pf-v5-c-alert { border-radius: 8px; box-shadow: none; }
+a { color: var(--ap-text); }
+/* language follows the browser (zh-TW / en); the picker crowded the card title */
+.pf-v5-c-login__main-header-utilities, #kc-locale { display: none; }
+.pf-v5-c-login__main-header { display: block; }

@@ -254,3 +254,20 @@ func TestUnauthenticated(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginProviderHint(t *testing.T) {
+	o := &OIDC{Store: nil, Options: []LoginOption{{ID: "google", Label: "Google"}}}
+	mux := http.NewServeMux()
+	o.Routes(mux)
+	// the list is public; an alias that is not configured never reaches the broker
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/auth/providers", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"id":"google"`) {
+		t.Fatalf("providers: %d %s", rec.Code, rec.Body)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/auth/login?provider=evil", nil))
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "auth.unknown_provider") {
+		t.Fatalf("unknown provider: %d %s", rec.Code, rec.Body)
+	}
+}
