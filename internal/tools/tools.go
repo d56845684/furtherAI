@@ -23,8 +23,41 @@ type Tool struct {
 	Risk         string         `yaml:"risk" json:"risk"`                   // low | high (high = user confirmation)
 	InputSchema  map[string]any `yaml:"input_schema" json:"input_schema"`
 	Limits       *Limits        `yaml:"limits,omitempty" json:"limits,omitempty"`
+	// Versions are implementations of the same tool under one name and one
+	// input schema; the first is the default. A caller pins one as name@id
+	// (an agent's tool list, an MCP call). Not a permission: whoever may use
+	// the tool may use any version.
+	Versions []Version `yaml:"versions,omitempty" json:"versions,omitempty"`
 
 	schema *jsonschema.Schema
+}
+
+type Version struct {
+	ID          string `yaml:"id" json:"id"`
+	Description string `yaml:"description,omitempty" json:"description,omitempty"` // replaces the tool's description for the model when set
+}
+
+// SplitName cuts "search_docs@v2" into name and version ("" = default).
+func SplitName(s string) (name, version string) {
+	name, version, _ = strings.Cut(s, "@")
+	return
+}
+
+// ResolveVersion returns the version a call runs: the default when none is
+// asked for, and false when the asked one does not exist.
+func (t *Tool) ResolveVersion(v string) (Version, bool) {
+	if v == "" {
+		if len(t.Versions) == 0 {
+			return Version{}, true
+		}
+		return t.Versions[0], true
+	}
+	for _, x := range t.Versions {
+		if x.ID == v {
+			return x, true
+		}
+	}
+	return Version{}, false
 }
 
 // Limits bound a high-risk tool by the amount carried in one of its arguments
@@ -66,7 +99,8 @@ type Registry struct {
 }
 
 var (
-	nameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	nameRe    = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	versionRe = regexp.MustCompile(`^v[0-9]+$`)
 	// IdentityFields may never appear as a tool parameter (DESIGN §19.1).
 	IdentityFields = []string{"user_id", "uid", "sub", "subject", "owner", "owner_id",
 		"dept", "dept_id", "dept_ids", "role", "roles", "tenant", "tenant_id", "actor"}
@@ -126,6 +160,11 @@ func (t *Tool) validateDefinition() error {
 	}
 	if f := findIdentityField(t.InputSchema); f != "" {
 		return fmt.Errorf("input_schema declares identity field %q; identity comes from the token only", f)
+	}
+	for i, v := range t.Versions {
+		if !versionRe.MatchString(v.ID) || slices.ContainsFunc(t.Versions[:i], func(x Version) bool { return x.ID == v.ID }) {
+			return fmt.Errorf("versions: id %q must match ^v[0-9]+$ and be unique", v.ID)
+		}
 	}
 	if l := t.Limits; l != nil {
 		props, _ := t.InputSchema["properties"].(map[string]any)

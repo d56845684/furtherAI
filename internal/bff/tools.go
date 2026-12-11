@@ -26,6 +26,7 @@ import (
 	"github.com/ikala/agent-platform/internal/auth"
 	"github.com/ikala/agent-platform/internal/httpx"
 	"github.com/ikala/agent-platform/internal/otelx"
+	"github.com/ikala/agent-platform/internal/tools"
 )
 
 // Clients talks to gateway and authz on behalf of the current user.
@@ -41,12 +42,13 @@ type Clients struct {
 }
 
 type ToolDef struct {
-	Name         string         `json:"name"`
-	Description  string         `json:"description"`
-	Action       string         `json:"action"`
-	ResourceType string         `json:"resource_type"`
-	Risk         string         `json:"risk"`
-	InputSchema  map[string]any `json:"input_schema"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	Action       string          `json:"action"`
+	ResourceType string          `json:"resource_type"`
+	Risk         string          `json:"risk"`
+	InputSchema  map[string]any  `json:"input_schema"`
+	Versions     []tools.Version `json:"versions"`
 }
 
 func NewClients(gatewayURL, authzURL, serviceToken string) *Clients {
@@ -219,6 +221,7 @@ type remoteTool struct {
 	def     ToolDef
 	c       *Clients
 	agentID string
+	version string // pinned by the agent's tool list ("search_docs@v2"); "" = gateway's default
 }
 
 func (t *remoteTool) Name() string        { return t.def.Name }
@@ -261,7 +264,11 @@ func (t *remoteTool) Run(ctx agent.ToolContext, args any) (map[string]any, error
 	if token == "" {
 		return nil, fmt.Errorf("no user token in context")
 	}
-	return t.c.Invoke(ctx, token, t.agentID, ctx.SessionID(), t.def.Name, m)
+	name := t.def.Name // the model only ever sees the plain name; the version rides on the gateway call
+	if t.version != "" {
+		name += "@" + t.version
+	}
+	return t.c.Invoke(ctx, token, t.agentID, ctx.SessionID(), name, m)
 }
 
 // userToolset computes, per LLM call, the tools this agent may expose to this
@@ -289,10 +296,22 @@ func (s *userToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 		return nil, fmt.Errorf("allowed tools: %w", err)
 	}
 	var out []tool.Tool
+	pin := map[string]string{} // tool → pinned version ("" = default)
+	for _, a := range s.allow {
+		n, v := tools.SplitName(a)
+		pin[n] = v
+	}
 	for _, d := range defs {
-		if slices.Contains(s.allow, d.Name) && slices.Contains(allowed, d.Name) {
-			out = append(out, &remoteTool{def: d, c: s.c, agentID: s.agentID})
+		v, ok := pin[d.Name]
+		if !ok || !slices.Contains(allowed, d.Name) {
+			continue
 		}
+		for _, x := range d.Versions { // a version may describe itself differently to the model
+			if x.ID == v && x.Description != "" {
+				d.Description = x.Description
+			}
+		}
+		out = append(out, &remoteTool{def: d, c: s.c, agentID: s.agentID, version: v})
 	}
 	return out, nil
 }

@@ -159,6 +159,7 @@ services:
       PUBLIC_URL: http://localhost:${PORT_BFF:-20080}
       BFF_SIGNING_KEY_PEM: ${BFF_SIGNING_KEY_PEM:-}   # RSA PEM for API-key tokens; empty = ephemeral dev key
       LOGIN_OPTIONS: ${LOGIN_OPTIONS:-}                # login screen buttons, e.g. [{"id":"google","label":"Google"}]; id = Keycloak identity-provider alias (must be enabled in the realm)
+      AGENT_TOOL_VERSIONS: ${AGENT_TOOL_VERSIONS:-}    # pin an agent to a tools.yaml version, e.g. doc_assistant:search_docs@v2 (keyword search, no embedding)
       SESSION_IDLE_TTL: ${SESSION_IDLE_TTL:-2h}      # idle timeout on top of the 12h absolute session lifetime
       LLM_PROVIDER: ${LLM_PROVIDER:-litellm}          # fake | litellm
       WEB_DIR: /web                                    # built React app (Dockerfile web stage)

@@ -157,7 +157,11 @@ func main() {
 	if db != nil {
 		sessions = bff.NewPGSessions(db) // chat schema: RLS-owned, append-only, audited
 	}
-	chat, err := bff.NewChat(m, clients, bff.DefaultAgents, sessions)
+	agents, err := bff.PinVersions(bff.DefaultAgents, httpx.Getenv("AGENT_TOOL_VERSIONS"))
+	if err != nil {
+		fatal(log, "agents", err)
+	}
+	chat, err := bff.NewChat(m, clients, agents, sessions)
 	if err != nil {
 		fatal(log, "agents", err)
 	}

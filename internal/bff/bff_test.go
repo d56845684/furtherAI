@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -269,5 +270,20 @@ func TestLoginProviderHint(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/auth/login?provider=evil", nil))
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "auth.unknown_provider") {
 		t.Fatalf("unknown provider: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestPinVersions(t *testing.T) {
+	got, err := PinVersions(DefaultAgents, "doc_assistant:search_docs@v2")
+	if err != nil || !slices.Contains(got[1].Tools, "search_docs@v2") || slices.Contains(got[1].Tools, "search_docs") {
+		t.Fatalf("pinned = %v, %v", got[1].Tools, err)
+	}
+	if !slices.Contains(DefaultAgents[1].Tools, "search_docs") {
+		t.Error("PinVersions changed DefaultAgents")
+	}
+	for _, bad := range []string{"nobody:search_docs@v2", "doc_assistant:query_orders@v2", "doc_assistant:search_docs"} {
+		if _, err := PinVersions(DefaultAgents, bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
 	}
 }

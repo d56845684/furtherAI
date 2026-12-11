@@ -39,6 +39,7 @@ const (
 // just write plain SQL and let RLS do the filtering.
 type Invocation struct {
 	Tool    *tools.Tool
+	Version string // tools.yaml versions id the call runs ("" when the tool has none)
 	Subject authz.Subject
 	Args    map[string]any
 }
@@ -133,9 +134,14 @@ func (s *Service) Check() error {
 }
 
 func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID string, meta CallMeta, name string, args map[string]any) (*InvokeResponse, error) {
+	name, asked := tools.SplitName(name) // "search_docs@v2": authz, audit and limits all see the plain name
 	tool, ok := s.Tools.Get(name)
 	if !ok {
 		return nil, &Failure{CodeToolUnknown, "tool not registered", http.StatusNotFound, nil}
+	}
+	ver, ok := tool.ResolveVersion(asked)
+	if !ok {
+		return nil, &Failure{CodeToolUnknown, "tool version not registered", http.StatusNotFound, nil}
 	}
 	h, ok := s.handlers[name]
 	if !ok {
@@ -179,7 +185,7 @@ func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID st
 	}
 	runErr := audit.WithContext(ctx, db, ac, func(tx pgx.Tx) error {
 		var err error
-		res, err = h(ctx, tx, Invocation{Tool: tool, Subject: sub, Args: args})
+		res, err = h(ctx, tx, Invocation{Tool: tool, Version: ver.ID, Subject: sub, Args: args})
 		return err
 	})
 
@@ -202,6 +208,9 @@ func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID st
 		ActorRoles: sub.Roles, ActorDepts: sub.DeptIDs, TenantID: sub.TenantID,
 		DecisionBasis: toAny(ar.DecisionBasis),
 		Details:       map[string]any{"action": tool.Action, "arg_keys": keys(args), "row_count": len(res.ResourceIDs)},
+	}
+	if ver.ID != "" {
+		ev.Details["version"] = ver.ID
 	}
 	if runErr != nil {
 		ev.Outcome, ev.ReasonCode = audit.OutcomeFailed, CodeToolFailed

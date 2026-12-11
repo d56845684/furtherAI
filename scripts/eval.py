@@ -25,7 +25,7 @@ retrieval: --retrieval skips the model and the judge: each question goes straigh
        share of a question's expected documents among the first k distinct documents of the top 20 chunks,
        AE@k = share of questions with all of them, chunk@8 = same recall over the 8 chunks the agent gets by
        default. Deterministic, so any drop in R@10 against the baseline is a regression (exit 2). Cases
-       without a [Title | PDF] mark are skipped. Files: <out>/retrieval.{md,json}, baseline-<stem>-retrieval.json.
+       without a [Title | PDF] mark are skipped. EVAL_SEARCH_TOOL=search_docs@v2 measures another tool version. Files: <out>/retrieval.{md,json}, baseline-<stem>-retrieval.json.
 
 publish: --publish also stores the run in the platform (POST /v1/admin/evals as --publish-user, a platform_admin)
        so it shows in the admin 「問答品質」 tab with the delta against the latest baseline run of the same suite;
@@ -48,6 +48,7 @@ KC = os.environ.get("KEYCLOAK_URL", "http://localhost:20180")
 LITELLM = os.environ.get("LITELLM_URL", "http://localhost:20400")
 LITELLM_KEY = os.environ.get("LITELLM_API_KEY", "sk-local-master")
 JUDGE = os.environ.get("EVAL_JUDGE_MODEL", "agent-default")
+TOOL = os.environ.get("EVAL_SEARCH_TOOL", "search_docs")  # --retrieval: name@version picks a tools.yaml version
 AGENT_MODEL = os.environ.get("LLM_MODEL", "agent-default")  # the alias bff's agents call; only used to price tokens
 TITLE_RE = re.compile(r"\[([^\[\]|]+?)\s*\|\s*(?:PDF|DOCX?|WORD|MD|XLSX?|EXCEL|PPTX?|TXT)\]", re.I)
 # Labels that name a document differently from its title in the KB: {"label": ["KB title", ...]} — any listed title
@@ -185,7 +186,7 @@ def publish(report, kind, baseline, user):
 
 def retrieve(tok, case):
     """search_docs with the question as the query; ranks of the expected documents, no model involved."""
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_docs", "arguments": {"query": case["question"], "top_k": 20}}}
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": TOOL, "arguments": {"query": case["question"], "top_k": 20}}}
     try:
         with http("POST", f"{BFF}/mcp", body, {"Authorization": f"Bearer {tok}"}) as r:
             res = json.load(r)

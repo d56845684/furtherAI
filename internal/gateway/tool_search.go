@@ -29,7 +29,8 @@ var LexWeight = 0.1
 // document, the (external) model never sees it (P17).
 const withheldNote = "（限閱文件：內容不提供給模型，請使用者由來源連結自行開啟）"
 
-// SearchDocs implements tools.yaml `search_docs`: embed the query, nearest
+// SearchDocs implements tools.yaml `search_docs`. v2 is searchLexical below;
+// v1 (default): embed the query, nearest
 // chunks by cosine distance. No ACL predicate in the SQL — kb.chunks RLS
 // joins authz.document_acl against app.user_id (DESIGN §8). Optional
 // `concepts` boosts documents carrying a manual label under any of those
@@ -38,6 +39,9 @@ const withheldNote = "（限閱文件：內容不提供給模型，請使用者�
 // id, card), restricted content is withheld (P17).
 func SearchDocs(emb llm.Embedder) Handler {
 	return func(ctx context.Context, tx pgx.Tx, in Invocation) (Result, error) {
+		if in.Version == "v2" {
+			return searchLexical(ctx, tx, in)
+		}
 		query, _ := in.Args["query"].(string)
 		topK := 8
 		if v, ok := in.Args["top_k"].(float64); ok && v > 0 {
@@ -96,37 +100,71 @@ func SearchDocs(emb llm.Embedder) Handler {
 		if err != nil {
 			return Result{}, err
 		}
-		type hit struct {
-			DocID    string  `json:"doc_id"`
-			Title    string  `json:"title"`
-			Seq      int     `json:"seq"`
-			Content  string  `json:"content"`
-			Distance float64 `json:"distance"`
-			Class    string  `json:"classification"`
-		}
-		hits, err := pgx.CollectRows(rows, pgx.RowToStructByPos[hit])
-		if err != nil {
-			return Result{}, err
-		}
-		out := make([]any, len(hits))
-		seen := map[string]bool{}
-		var ids []string
-		var masked, withheld int
-		for i, h := range hits {
-			switch h.Class {
-			case dlp.Restricted:
-				h.Content, withheld = withheldNote, withheld+1
-			case dlp.Confidential:
-				var n int
-				h.Content, n = dlp.MaskText(h.Content, h.Class)
-				masked += n
-			}
-			out[i] = h
-			if !seen[h.DocID] {
-				seen[h.DocID] = true
-				ids = append(ids, h.DocID)
-			}
-		}
-		return Result{Data: out, ResourceIDs: ids, Masked: masked, Withheld: withheld}, nil
+		return hitsResult(rows)
 	}
+}
+
+// searchLexical is search_docs v2: the lexical half on its own — no embedding
+// call, no model at all. The caller (an agent) does what SAG2 does with a
+// scoring model: read the passages, pick the terms that matter, search again.
+// Same RLS, masking and withholding as v1; `concepts` is ignored.
+// ponytail: score = idf-weighted share of the query's bigrams a chunk contains;
+// no term frequency or length normalisation (BM25) — add when measurement asks.
+func searchLexical(ctx context.Context, tx pgx.Tx, in Invocation) (Result, error) {
+	query, _ := in.Args["query"].(string)
+	topK := 8
+	if v, ok := in.Args["top_k"].(float64); ok && v > 0 {
+		topK = int(v)
+	}
+	rows, err := tx.Query(ctx, `
+		WITH q AS (
+		  SELECT b, ln(1 + (SELECT count(*) FROM kb.chunks)::float8 / (1 + (SELECT count(*) FROM kb.chunks d WHERE d.bigrams @> ARRAY[b]))) AS w
+		    FROM unnest(kb.bigrams($1)) b
+		), lex AS (
+		  SELECT c.id, sum(q.w) / (SELECT sum(w) FROM q) AS score
+		    FROM q JOIN kb.chunks c ON c.bigrams @> ARRAY[q.b] GROUP BY c.id ORDER BY 2 DESC, c.id LIMIT $2
+		)
+		SELECT c.doc_id::text, coalesce(a.title, a.s3_key), c.seq, c.content, 1 - lex.score, a.classification
+		  FROM lex JOIN kb.chunks c ON c.id = lex.id JOIN authz.document_acl a ON a.doc_id = c.doc_id
+		 ORDER BY lex.score DESC, c.id`, query, topK)
+	if err != nil {
+		return Result{}, err
+	}
+	return hitsResult(rows)
+}
+
+// hitsResult turns chunk rows into a tool result, applying the classification rules (P17).
+func hitsResult(rows pgx.Rows) (Result, error) {
+	type hit struct {
+		DocID    string  `json:"doc_id"`
+		Title    string  `json:"title"`
+		Seq      int     `json:"seq"`
+		Content  string  `json:"content"`
+		Distance float64 `json:"distance"`
+		Class    string  `json:"classification"`
+	}
+	hits, err := pgx.CollectRows(rows, pgx.RowToStructByPos[hit])
+	if err != nil {
+		return Result{}, err
+	}
+	out := make([]any, len(hits))
+	seen := map[string]bool{}
+	var ids []string
+	var masked, withheld int
+	for i, h := range hits {
+		switch h.Class {
+		case dlp.Restricted:
+			h.Content, withheld = withheldNote, withheld+1
+		case dlp.Confidential:
+			var n int
+			h.Content, n = dlp.MaskText(h.Content, h.Class)
+			masked += n
+		}
+		out[i] = h
+		if !seen[h.DocID] {
+			seen[h.DocID] = true
+			ids = append(ids, h.DocID)
+		}
+	}
+	return Result{Data: out, ResourceIDs: ids, Masked: masked, Withheld: withheld}, nil
 }

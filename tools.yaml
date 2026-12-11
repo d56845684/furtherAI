@@ -28,6 +28,10 @@
           pattern: "^[a-z][a-z0-9_]{0,63}$"
         description: 優先回傳標了這些概念（含子概念）的文件，但不會排除其他相關文件；概念 id 先用 search_terms 查。不確定時省略
     required: [query]
+  versions:                            # first = default; an agent pins one as search_docs@v2
+    - id: v1                           # vectors + character bigrams (P23)
+    - id: v2                           # bigrams only: no embedding call; the agent supplies the keywords
+      description: 以關鍵字搜尋公司內部文件（字面比對）。query 填文件裡會出現的詞：表單名稱、制度名稱、專有名詞、條文用語，可多個、空白分隔；不要整句口語問句。結果不夠時，從回傳段落裡挑新的關鍵詞再搜一次。只會搜尋目前使用者有權限的文件。每段附 classification；restricted（限閱）的段落只有標題沒有內容，請使用者自行開啟來源；內容中的 *** 是已遮罩的個資。distance 越小表示命中的關鍵詞越多；concepts 參數在這個版本無作用。
 
 - name: search_terms
   description: 查詢公司知識庫的主題分類與指標（ontology）。回傳符合關鍵字的概念 id、名稱、同義詞、kind（topic 主題 / entity 實體 / metric 指標，含參數與欄位說明 / rule 業務規則，description 是必須遵守的規則內容）與目前使用者看得到的文件數；query 留空或找不到時回傳整份清單（matched=false），請從清單裡挑最接近的。主題 id 給 search_docs 的 concepts，指標 id 給 run_metric。
