@@ -372,7 +372,8 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 	finish := "stop"
 	var output strings.Builder
 	metrics := map[string]bool{} // metrics that returned ok in this turn
-	for ev, err := range run.Run(withToolBudget(ctx), cl.Subject, s.ID(), genai.NewContentFromText(req.Text, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeNone}) {
+	streamed := false            // text of the current model call already went out as fragments
+	for ev, err := range run.Run(withToolBudget(ctx), cl.Subject, s.ID(), genai.NewContentFromText(req.Text, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeSSE}) {
 		if err != nil {
 			finish = "error"
 			span.RecordError(err)
@@ -394,12 +395,27 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 		if ev.Content == nil || ev.Author == "user" {
 			continue
 		}
+		// streaming (#4): text arrives as partial events and once more, whole, in the
+		// final event of the same model call — forward the fragments, not the repeat
+		if ev.Partial {
+			for _, p := range ev.Content.Parts {
+				if p != nil && p.Text != "" {
+					streamed = true
+					sse.send("message.delta", map[string]any{"message_id": messageID, "text": p.Text})
+				}
+			}
+			continue
+		}
+		repeat := streamed
+		streamed = false
 		for _, p := range ev.Content.Parts {
 			switch {
 			case p == nil:
 			case p.Text != "":
 				output.WriteString(p.Text)
-				sse.send("message.delta", map[string]any{"message_id": messageID, "text": p.Text})
+				if !repeat {
+					sse.send("message.delta", map[string]any{"message_id": messageID, "text": p.Text})
+				}
 			case p.FunctionCall != nil:
 				sse.send("tool.call", map[string]any{"tool_call_id": callID(p.FunctionCall.ID, p.FunctionCall.Name), "tool": p.FunctionCall.Name,
 					"summary": "呼叫 " + p.FunctionCall.Name}) // never the full args (docs/02-api §7)

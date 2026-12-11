@@ -196,3 +196,74 @@ func TestExternalFallbackGate(t *testing.T) {
 		}
 	}
 }
+
+func TestLiteLLMStream(t *testing.T) {
+	var got oaRequest
+	chunks := []string{
+		`{"model":"gemini-x","choices":[{"delta":{"role":"assistant","content":"特休"}}]}`,
+		`{"choices":[{"delta":{"content":"七天"}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"query_orders","arguments":"{\"sta"},"provider_specific_fields":{"thought_signature":"c2lnLTE="}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"tus\":\"paid\"}"}}]},"finish_reason":"tool_calls"}]}`,
+		`{"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, c := range chunks {
+			_, _ = w.Write([]byte("data: " + c + "\n\n"))
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	m := NewLiteLLM(Config{BaseURL: srv.URL, Model: "agent-default"})
+	var parts []string
+	var final *model.LLMResponse
+	for r, err := range m.GenerateContent(context.Background(), declaredReq(genai.NewContentFromText("q", genai.RoleUser)), true) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Partial {
+			parts = append(parts, r.Content.Parts[0].Text)
+		} else {
+			final = r
+		}
+	}
+	if !got.Stream || len(parts) != 2 || parts[0]+parts[1] != "特休七天" {
+		t.Fatalf("stream=%v partials=%v", got.Stream, parts)
+	}
+	if final == nil || !final.TurnComplete || final.Content.Parts[0].Text != "特休七天" || final.UsageMetadata.PromptTokenCount != 42 {
+		t.Fatalf("final: %+v", final)
+	}
+	fc := final.Content.Parts[1].FunctionCall
+	if fc == nil || fc.ID != "call_1" || fc.Name != "query_orders" || fc.Args["status"] != "paid" || string(final.Content.Parts[1].ThoughtSignature) != "sig-1" {
+		t.Fatalf("tool call assembled wrong: %+v", final.Content.Parts[1])
+	}
+
+	// an error before any text falls back (P18); after text has been sent it must not
+	for _, tc := range []struct {
+		body      string
+		wantModel int
+	}{{`data: {"error":{"message":"overloaded"}}` + "\n\n", 2}, {`data: {"choices":[{"delta":{"content":"半句"}}]}` + "\n\n" + `data: {"error":{"message":"overloaded"}}` + "\n\n", 1}} {
+		var models []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var in oaRequest
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			models = append(models, in.Model)
+			if in.Model == "agent-external" {
+				_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\n"))
+				return
+			}
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		m := NewLiteLLM(Config{BaseURL: srv.URL, Model: "agent-default", External: "agent-external", ExternalTenants: []string{"t1"}})
+		ctx := auth.WithClaims(context.Background(), auth.Claims{Subject: "u", Tenant: "t1"}, "tok")
+		var err error
+		for _, e := range m.GenerateContent(ctx, declaredReq(genai.NewContentFromText("q", genai.RoleUser)), true) {
+			err = e
+		}
+		srv.Close()
+		if len(models) != tc.wantModel || (err == nil) != (tc.wantModel == 2) {
+			t.Fatalf("models=%v err=%v", models, err)
+		}
+	}
+}

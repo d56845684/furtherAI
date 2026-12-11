@@ -4,6 +4,7 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -49,8 +50,9 @@ type ExternalDecision struct {
 	Reason            string // why not, when !Allowed
 }
 
-// LiteLLM is a non-streaming model.LLM. ponytail: one response per call;
-// token streaming (stream=true) when the UI needs it.
+// LiteLLM is a model.LLM over LiteLLM's chat completions. With stream=true it
+// yields each text delta as a Partial response and then the complete one (text,
+// tool calls, usage), which is the only one the runner acts on and stores.
 type LiteLLM struct{ cfg Config }
 
 func NewLiteLLM(cfg Config) *LiteLLM {
@@ -62,13 +64,28 @@ func NewLiteLLM(cfg Config) *LiteLLM {
 
 func (m *LiteLLM) Name() string { return "litellm/" + m.cfg.Model }
 
-func (m *LiteLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+func (m *LiteLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		resp, err := m.call(ctx, req, "")
-		if err != nil && m.cfg.External != "" && ctx.Err() == nil {
-			resp, err = m.external(ctx, req, err)
+		var delta func(string) bool // nil = not streaming
+		sent, stopped := false, false
+		if stream {
+			delta = func(text string) bool {
+				sent = true
+				if !yield(&model.LLMResponse{Content: genai.NewContentFromText(text, genai.RoleModel), Partial: true}, nil) {
+					stopped = true
+				}
+				return !stopped
+			}
 		}
-		yield(resp, err)
+		resp, err := m.call(ctx, req, "", delta)
+		// the external fallback only replaces a call that produced nothing: once
+		// text has reached the user the answer cannot switch models halfway
+		if err != nil && !sent && m.cfg.External != "" && ctx.Err() == nil {
+			resp, err = m.external(ctx, req, err, delta)
+		}
+		if !stopped {
+			yield(resp, err)
+		}
 	}
 }
 
@@ -108,12 +125,14 @@ type oaFuncDef struct {
 }
 
 type oaRequest struct {
-	Model       string      `json:"model"`
-	Messages    []oaMessage `json:"messages"`
-	Tools       []oaTool    `json:"tools,omitempty"`
-	Temperature *float32    `json:"temperature,omitempty"`
-	MaxTokens   *int32      `json:"max_tokens,omitempty"`
-	User        string      `json:"user,omitempty"`
+	Model         string         `json:"model"`
+	Messages      []oaMessage    `json:"messages"`
+	Tools         []oaTool       `json:"tools,omitempty"`
+	Temperature   *float32       `json:"temperature,omitempty"`
+	MaxTokens     *int32         `json:"max_tokens,omitempty"`
+	User          string         `json:"user,omitempty"`
+	Stream        bool           `json:"stream,omitempty"`
+	StreamOptions map[string]any `json:"stream_options,omitempty"`
 }
 
 type oaResponse struct {
@@ -132,7 +151,7 @@ type oaResponse struct {
 // external retries on the out-of-boundary alias, only for opted-in tenants and
 // only when nothing in the request is classified above ExternalMaxClass.
 // Otherwise the primary's error stands.
-func (m *LiteLLM) external(ctx context.Context, req *model.LLMRequest, cause error) (*model.LLMResponse, error) {
+func (m *LiteLLM) external(ctx context.Context, req *model.LLMRequest, cause error, delta func(string) bool) (*model.LLMResponse, error) {
 	c, _ := auth.ClaimsFrom(ctx)
 	limit := m.cfg.ExternalMaxClass
 	if limit == "" {
@@ -155,7 +174,7 @@ func (m *LiteLLM) external(ctx context.Context, req *model.LLMRequest, cause err
 	if !d.Allowed {
 		return nil, cause
 	}
-	return m.call(ctx, req, m.cfg.External)
+	return m.call(ctx, req, m.cfg.External, delta)
 }
 
 // maxClass is the highest `classification` label on any tool result in the
@@ -200,7 +219,9 @@ func maxClass(contents []*genai.Content) string {
 }
 
 // call sends the request to alias, or to the configured model when alias is "".
-func (m *LiteLLM) call(ctx context.Context, req *model.LLMRequest, alias string) (*model.LLMResponse, error) {
+// With delta set the response is streamed: every text fragment goes to delta
+// (false = the consumer is gone) and the assembled response is returned.
+func (m *LiteLLM) call(ctx context.Context, req *model.LLMRequest, alias string, delta func(string) bool) (*model.LLMResponse, error) {
 	oa := oaRequest{Model: m.cfg.Model}
 	if alias != "" {
 		oa.Model = alias
@@ -233,6 +254,9 @@ func (m *LiteLLM) call(ctx context.Context, req *model.LLMRequest, alias string)
 		}
 	}
 	oa.Messages = append(oa.Messages, toMessages(req.Contents)...)
+	if delta != nil {
+		oa.Stream, oa.StreamOptions = true, map[string]any{"include_usage": true}
+	}
 
 	body, err := json.Marshal(oa)
 	if err != nil {
@@ -254,6 +278,13 @@ func (m *LiteLLM) call(ctx context.Context, req *model.LLMRequest, alias string)
 		return nil, fmt.Errorf("litellm: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK && delta != nil {
+		out, err := readStream(resp.Body, delta)
+		if err != nil {
+			return nil, err
+		}
+		return fromChoice(out), nil
+	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("litellm: status %d: %s", resp.StatusCode, snippet(raw))
@@ -266,6 +297,109 @@ func (m *LiteLLM) call(ctx context.Context, req *model.LLMRequest, alias string)
 		return nil, fmt.Errorf("litellm: no choices")
 	}
 	return fromChoice(out), nil
+}
+
+// readStream assembles an OpenAI-style SSE stream into one response. Text
+// fragments are handed to delta as they arrive; tool calls come in pieces
+// keyed by index (id and name once, arguments in fragments, Gemini's
+// thought_signature in provider_specific_fields) and are only complete at the end.
+func readStream(body io.Reader, delta func(string) bool) (oaResponse, error) {
+	var out oaResponse
+	var text strings.Builder
+	calls := map[int]*oaToolCall{}
+	finish := ""
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	for sc.Scan() {
+		line, ok := strings.CutPrefix(sc.Text(), "data: ")
+		if !ok || line == "[DONE]" {
+			continue
+		}
+		var ch struct {
+			Model   string `json:"model"`
+			Choices []struct {
+				Delta struct {
+					Content   string `json:"content"`
+					ToolCalls []struct {
+						Index int `json:"index"`
+						oaToolCall
+					} `json:"tool_calls"`
+				} `json:"delta"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens     int32 `json:"prompt_tokens"`
+				CompletionTokens int32 `json:"completion_tokens"`
+				TotalTokens      int32 `json:"total_tokens"`
+			} `json:"usage"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &ch); err != nil {
+			return out, fmt.Errorf("litellm: decode stream: %w", err)
+		}
+		if ch.Error != nil {
+			return out, fmt.Errorf("litellm: stream: %s", snippet([]byte(ch.Error.Message)))
+		}
+		if ch.Model != "" {
+			out.Model = ch.Model
+		}
+		if ch.Usage != nil {
+			out.Usage.PromptTokens, out.Usage.CompletionTokens, out.Usage.TotalTokens = ch.Usage.PromptTokens, ch.Usage.CompletionTokens, ch.Usage.TotalTokens
+		}
+		for _, c := range ch.Choices {
+			if c.FinishReason != "" {
+				finish = c.FinishReason
+			}
+			if c.Delta.Content != "" {
+				text.WriteString(c.Delta.Content)
+				if !delta(c.Delta.Content) {
+					return out, context.Canceled
+				}
+			}
+			for _, tc := range c.Delta.ToolCalls {
+				cur := calls[tc.Index]
+				if cur == nil {
+					cur = &oaToolCall{Type: "function"}
+					calls[tc.Index] = cur
+				}
+				if tc.ID != "" {
+					cur.ID = tc.ID
+				}
+				if tc.Function.Name != "" {
+					cur.Function.Name = tc.Function.Name
+				}
+				cur.Function.Arguments += tc.Function.Arguments
+				for k, v := range tc.Extra {
+					if cur.Extra == nil {
+						cur.Extra = map[string]any{}
+					}
+					cur.Extra[k] = v
+				}
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return out, fmt.Errorf("litellm: stream: %w", err)
+	}
+	if finish == "" && text.Len() == 0 && len(calls) == 0 {
+		return out, fmt.Errorf("litellm: no choices")
+	}
+	msg := oaMessage{Role: "assistant"}
+	if text.Len() > 0 {
+		msg.Content = text.String()
+	}
+	for i := 0; i < len(calls); i++ {
+		if c := calls[i]; c != nil {
+			msg.ToolCalls = append(msg.ToolCalls, *c)
+		}
+	}
+	out.Choices = append(out.Choices, struct {
+		Message      oaMessage `json:"message"`
+		FinishReason string    `json:"finish_reason"`
+	}{msg, finish})
+	return out, nil
 }
 
 // toMessages flattens genai contents to OpenAI messages, keeping tool call
