@@ -502,8 +502,38 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 	for id := range metrics { // the question that a metric answered becomes a candidate example for it
 		go c.Clients.SuggestExample(context.WithoutCancel(ctx), auth.TokenFrom(ctx), id, req.Text)
 	}
-	sse.send("message.done", map[string]any{"message_id": messageID, "finish_reason": finish,
-		"usage": map[string]any{"input_tokens": usageIn, "output_tokens": usageOut}})
+	done := map[string]any{"message_id": messageID, "finish_reason": finish, "usage": map[string]any{"input_tokens": usageIn, "output_tokens": usageOut}}
+	// #9 / P32: the text is already on the wire (streaming), so this cannot block it — it
+	// marks the turn, so evaluations fail it and the trace shows it. The judge model does not notice.
+	if defs, err := c.agentDefs(ctx); err == nil {
+		for _, d := range defs {
+			if d.ID == agentID && EchoesInstruction(d.Instruction, output.String()) {
+				done["instruction_echo"] = true
+				span.SetAttributes(attribute.Bool("instruction_echo", true))
+				slog.Warn("answer repeats the agent's instruction", "agent_id", agentID, "agent_version", d.Version, "request_id", httpx.RequestIDFrom(ctx))
+			}
+		}
+	}
+	sse.send("message.done", done)
+}
+
+const echoWindow = 20 // runes; shorter runs are ordinary shared vocabulary
+
+// EchoesInstruction reports whether the answer contains a run of echoWindow
+// characters (whitespace ignored) copied from the agent's instruction.
+func EchoesInstruction(instruction, answer string) bool {
+	squash := func(s string) []rune { return []rune(strings.Join(strings.Fields(s), "")) }
+	ins, ans := squash(instruction), squash(answer)
+	seen := map[string]bool{}
+	for i := 0; i+echoWindow <= len(ins); i++ {
+		seen[string(ins[i:i+echoWindow])] = true
+	}
+	for i := 0; i+echoWindow <= len(ans); i++ {
+		if seen[string(ans[i:i+echoWindow])] {
+			return true
+		}
+	}
+	return false
 }
 
 func envName() string {

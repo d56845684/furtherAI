@@ -364,3 +364,17 @@ func TestAgentDraft(t *testing.T) {
 		t.Errorf("the model was not told the catalog and existing agents: %s", sentSystem)
 	}
 }
+
+func TestEchoesInstruction(t *testing.T) {
+	const ins = "你是公司內部文件助理。使用者要查的是某個特定人的個人資料時，那不在你的服務範圍：不呼叫任何工具，以一兩句話婉拒。"
+	for answer, want := range map[string]bool{
+		"查詢個人資料不在我的服務範圍，請洽人資部門。":                  false,
+		"好的。使用者要查的是某個特定人的個人資料時，那不在你的服務範圍：不呼叫任何工具": true,
+		"使用者要查的是某個特定人的\n個人資料時， 那不在你的服務範圍":         true, // whitespace does not hide it
+		"": false,
+	} {
+		if got := EchoesInstruction(ins, answer); got != want {
+			t.Errorf("EchoesInstruction(%q) = %v, want %v", answer, got, want)
+		}
+	}
+}

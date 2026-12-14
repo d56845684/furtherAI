@@ -257,6 +257,7 @@ function Agents({ guard }: { guard: Guard }) {
   const [catalog, setCatalog] = useState<ToolDef[]>([])
   const [agents, setAgents] = useState<AgentAdmin[]>([])
   const [lists, setLists] = useState<Record<string, AgentTool[]>>({})
+  const [models, setModels] = useState<string[]>([])
   const [evals, setEvals] = useState<EvalList>({ items: [], suites: [], month_cost_usd: 0, budget_usd: 0 })
   const [edit, setEdit] = useState<AgentEdit | null>(null)
   const [history, setHistory] = useState<{ id: string; versions: AgentAdmin[]; open: number | null } | null>(null)
@@ -298,6 +299,7 @@ function Agents({ guard }: { guard: Guard }) {
       setAgents(a.agents)
       setLists(t.agents)
       setEvals(e)
+      setModels((await api.admin.get<{ models: string[] }>('/v1/admin/models')).models)
     })
   useEffect(() => void load(), [])
   const open = (a: AgentAdmin, isNew = false) =>
@@ -501,12 +503,16 @@ function Agents({ guard }: { guard: Guard }) {
                   onChange={(e) => set({ instruction: e.currentTarget.value })}
                 />
                 <Group grow align="flex-start">
-                  <TextInput
+                  <NativeSelect
                     label="模型"
-                    placeholder="平台預設"
-                    description="LiteLLM 別名，例如 agent-fast；留空用平台預設"
+                    description="LiteLLM 上的對話模型別名"
                     value={edit.a.model}
-                    onChange={(e) => set({ model: e.currentTarget.value.trim() })}
+                    onChange={(e) => set({ model: e.currentTarget.value })}
+                    data={[
+                      { value: '', label: '平台預設' },
+                      // an alias LiteLLM no longer serves stays visible, marked, instead of silently changing on save
+                      ...[...new Set([...models, edit.a.model].filter(Boolean))].map((m) => ({ value: m, label: models.includes(m) ? m : `${m}（已不存在）` })),
+                    ]}
                   />
                   <NumberInput
                     label="工具呼叫上限"

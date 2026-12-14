@@ -62,6 +62,36 @@ var draftFormat = map[string]any{"type": "json_schema", "json_schema": map[strin
 // Routes mounts POST /v1/admin/agents/draft. It is more specific than the
 // /v1/admin/ proxy to authz, so it is served here.
 func (d *Drafter) Routes(mux *http.ServeMux, c *Clients, requireUser func(http.Handler) http.Handler) {
+	// the chat model aliases LiteLLM serves, for the agent form's model picker (P32):
+	// picking from the list is what keeps a mistyped alias out of an agent
+	mux.Handle("GET /v1/admin/models", requireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ignored struct{}
+		if err := c.get(r.Context(), c.AuthzURL+"/v1/admin/agents", auth.TokenFrom(r.Context()), &ignored); err != nil {
+			httpx.WriteProblem(w, r, http.StatusForbidden, "authz.admin_required", "platform_admin required")
+			return
+		}
+		models := []string{}
+		if d.BaseURL != "" {
+			var info struct {
+				Data []struct {
+					Name string `json:"model_name"`
+					Info struct {
+						Mode string `json:"mode"`
+					} `json:"model_info"`
+				} `json:"data"`
+			}
+			if err := c.get(r.Context(), d.BaseURL+"/model/info", d.APIKey, &info); err != nil {
+				httpx.WriteProblem(w, r, http.StatusBadGateway, "llm.unavailable", "model list unavailable")
+				return
+			}
+			for _, m := range info.Data {
+				if m.Info.Mode != "embedding" && !slices.Contains(models, m.Name) {
+					models = append(models, m.Name)
+				}
+			}
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"models": models})
+	})))
 	mux.Handle("POST /v1/admin/agents/draft", requireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, token := r.Context(), auth.TokenFrom(r.Context())
 		// the admin list doubles as the role check: authz answers it only for a platform_admin (and audits the refusal)

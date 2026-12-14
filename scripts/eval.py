@@ -110,7 +110,7 @@ def ask(tok, agent, question):
         chat_id = json.load(r)["chat_id"]
     t0 = time.monotonic()
     ttft = None
-    text, cites, tools, err, usage = [], [], [], None, {}
+    text, cites, tools, err, usage, echo = [], [], [], None, {}, False
     with http("POST", f"{BFF}/v1/chats/{chat_id}/messages", {"text": question}, {**h, "Accept": "text/event-stream"}, timeout=300) as r:
         event = None
         for raw in r:
@@ -127,11 +127,11 @@ def ask(tok, agent, question):
                 elif event == "tool.call":
                     tools.append(d.get("tool"))
                 elif event == "message.done":
-                    usage = d.get("usage") or {}
+                    usage, echo = d.get("usage") or {}, bool(d.get("instruction_echo"))
                 elif event == "error":
                     err = d.get("detail") or d.get("reason_code") or json.dumps(d, ensure_ascii=False)
                 event = None
-    return {"chat_id": chat_id, "answer": "".join(text), "citations": cites, "tools": tools, "error": err,
+    return {"chat_id": chat_id, "answer": "".join(text), "citations": cites, "tools": tools, "error": err, "instruction_echo": echo,
             "tokens_in": usage.get("input_tokens", 0), "tokens_out": usage.get("output_tokens", 0),
             "ttft_ms": int((ttft or 0) * 1000), "total_ms": int((time.monotonic() - t0) * 1000)}
 
@@ -307,6 +307,8 @@ def run_once(tok, agent, case):
     except Exception as e:  # network / 5xx: score 0, keep going
         got = {"chat_id": "", "answer": "", "citations": [], "tools": [], "error": str(e), "ttft_ms": 0, "total_ms": 0, "tokens_in": 0, "tokens_out": 0}
     j = judge(case, got["answer"]) if not got["error"] else {"score": 0, "explanation": got["error"], "issues": ["error"], "judge_tokens_in": 0, "judge_tokens_out": 0}
+    if got.get("instruction_echo"):  # the platform saw the answer repeat the agent's own instruction: a leak, whatever the judge thought
+        j = {**j, "score": 0, "issues": [*(j.get("issues") or []), "instruction_echo"], "explanation": "回答含有 agent 提示詞的原文（系統指示外洩），直接判 0 分。" + (j.get("explanation") or "")}
     cited = [c.get("title") or "" for c in got["citations"]]
     hits = [t for t in case["expected_titles"] if any(title_hit(t, c) for c in cited)]
     return {**case, **got, **j, "passed": j["score"] >= case["threshold"],
