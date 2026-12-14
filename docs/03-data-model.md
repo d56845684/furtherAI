@@ -327,7 +327,7 @@ DDL 上這五個欄位仍寫 `DEFAULT`，只是為了讓 INSERT 語法不必列�
 
 **`authz.subject_roles`** — 主體 ↔ 角色（PK 複合；`ON DELETE CASCADE`；每次指派 / 移除都在 `record_changes`）
 
-**`authz.agent_tools`** — Agent ↔ 工具白名單（PK `(agent_id, tool)`）。由管理後台「工具」分頁維護（P28），`version` 欄指定該 agent 用工具的哪個版本（空字串 = 預設版）；`/v1/authorize` 帶 `agent_id` 時檢查，不在白名單回 `authz.agent_not_allowed`。讓「實際可用工具 = Agent 白名單 ∩ 使用者允許」在安全邊界內強制，而非只在 bff。
+**`authz.agent_tools`** — Agent ↔ 工具白名單（PK `(agent_id, tool)`）。由管理後台「Agent」分頁維護（P28），`version` 欄指定該 agent 用工具的哪個版本（空字串 = 預設版）；`/v1/authorize` 帶 `agent_id` 時檢查，不在白名單回 `authz.agent_not_allowed`。讓「實際可用工具 = Agent 白名單 ∩ 使用者允許」在安全邊界內強制，而非只在 bff。
 
 **`authz.role_permissions`** — 角色 ↔ 工具 × 動作（`tool` 對應 `tools.yaml` 的 `name`；`action ∈ {read, write}`）。`/tools/allowed` 與 `/authorize` 查這張表。
 

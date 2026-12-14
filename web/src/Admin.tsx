@@ -1,6 +1,24 @@
 import { Fragment, useEffect, useState } from 'react'
-import { Alert, Badge as MBadge, Button, Code, Group, Modal, NativeSelect, Paper, Pill, SegmentedControl, Stack, Table, Tabs, Text, TextInput, Title } from '@mantine/core'
-import { Compass, FileText, Gauge, KeyRound, ScrollText, Shield, Users, Wrench, type LucideIcon } from 'lucide-react'
+import {
+  Alert,
+  Badge as MBadge,
+  Button,
+  Checkbox,
+  Code,
+  Group,
+  Modal,
+  NativeSelect,
+  Paper,
+  Pill,
+  SegmentedControl,
+  Stack,
+  Table,
+  Tabs,
+  Text,
+  TextInput,
+  Title,
+} from '@mantine/core'
+import { Compass, FileText, Gauge, KeyRound, Bot, ScrollText, Shield, Users, Wrench, type LucideIcon } from 'lucide-react'
 import {
   api,
   ApiError,
@@ -30,10 +48,11 @@ import { Badge, classification, dialog } from './ui'
 // else's change. Pickers are checkbox lists built from data the page already
 // has (roles, subjects, agents' tools); free text stays possible.
 
-type Tab = 'roles' | 'tools' | 'subjects' | 'documents' | 'concepts' | 'quality' | 'keys' | 'audit'
+type Tab = 'roles' | 'tools' | 'agents' | 'subjects' | 'documents' | 'concepts' | 'quality' | 'keys' | 'audit'
 const tabs: [Tab, string, LucideIcon][] = [
   ['roles', '角色', Shield],
   ['tools', '工具', Wrench],
+  ['agents', 'Agent', Bot],
   ['subjects', '使用者', Users],
   ['documents', '文件 ACL', FileText],
   ['concepts', '概念', Compass],
@@ -114,6 +133,7 @@ export default function Admin() {
       )}
       {tab === 'roles' && <Roles {...ctx} />}
       {tab === 'tools' && <Tools guard={guard} />}
+      {tab === 'agents' && <Agents guard={guard} />}
       {tab === 'subjects' && <Subjects {...ctx} />}
       {tab === 'documents' && <Documents {...ctx} />}
       {tab === 'concepts' && <Concepts guard={guard} opts={opts} />}
@@ -128,135 +148,246 @@ type Guard = (f: () => Promise<void>) => Promise<void>
 type Ctx = { guard: Guard; opts: Options; refreshOptions: () => Promise<void> }
 
 // Tools: the catalog (tools.yaml, read-only — a tool's code ships with a
-// deployment), who may use each tool (roles, edited on the 角色 tab) and what
-// each agent may call, in which version. A cell is 不使用 / 預設版 / a version;
-// 儲存 sends that agent's whole list with a reason.
-const OFF = '-'
+// deployment), the roles that may use each tool (edited on the 角色 tab) and
+// the agents that call it (edited on the Agent tab).
+const pinned = (t: AgentTool) => t.tool + (t.version ? '@' + t.version : '')
 function Tools({ guard }: { guard: Guard }) {
   const [catalog, setCatalog] = useState<ToolDef[]>([])
-  const [agents, setAgents] = useState<Agent[]>([])
   const [admin, setAdmin] = useState<ToolAdmin>({ agents: {}, roles: {} })
-  const [draft, setDraft] = useState<Record<string, Record<string, string>>>({}) // agent → tool → version | OFF
-  const load = () =>
-    guard(async () => {
-      const [c, a, t] = await Promise.all([api.tools(), api.agents(), api.admin.get<ToolAdmin>('/v1/admin/tools')])
-      setCatalog(c.tools)
-      setAgents([...a.agents, { id: 'mcp', description: 'MCP 外部用戶端', tools: [] }])
-      setAdmin(t)
-      setDraft({})
-    })
-  useEffect(() => void load(), [])
-  const saved = (agent: string, tool: string) => admin.agents[agent]?.find((x) => x.tool === tool)?.version ?? OFF
-  const value = (agent: string, tool: string) => draft[agent]?.[tool] ?? saved(agent, tool)
-  const dirty = (agent: string) => Object.entries(draft[agent] ?? {}).some(([tool, v]) => v !== saved(agent, tool))
-  const save = (agent: string) =>
-    guard(async () => {
-      // tools no longer in the catalog stay as they are: this page only edits what it shows
-      const kept = (admin.agents[agent] ?? []).filter((x) => !catalog.some((t) => t.name === x.tool))
-      const tools: AgentTool[] = [...kept, ...catalog.filter((t) => value(agent, t.name) !== OFF).map((t) => ({ tool: t.name, version: value(agent, t.name) }))]
-      const v = await dialog.form({
-        title: `${agent} 的工具`,
-        body: `儲存後 ${agent} 可呼叫：${tools.map((t) => t.tool + (t.version ? '@' + t.version : '')).join('、') || '（無）'}。使用者仍需有該工具的角色授權。`,
-        withReason: true,
-        confirmText: '儲存',
-        fields: [],
-      })
-      if (!v) return
-      await api.admin.send('PUT', `/v1/admin/agents/${agent}/tools`, { tools, reason: v.reason })
-      await load()
-    })
+  useEffect(
+    () =>
+      void guard(async () => {
+        const [c, t] = await Promise.all([api.tools(), api.admin.get<ToolAdmin>('/v1/admin/tools')])
+        setCatalog(c.tools)
+        setAdmin(t)
+      }),
+    [],
+  )
+  const users = (tool: string) =>
+    Object.entries(admin.agents).flatMap(([agent, list]) => list.filter((x) => x.tool === tool).map((x) => agent + (x.version ? ` (${x.version})` : '')))
   return (
     <Paper p="md">
       <Group mb="sm">
         <Text fw={600}>工具</Text>
         <MBadge color="gray">{catalog.length}</MBadge>
         <Text size="xs" c="dimmed">
-          工具本身隨部署提供；這裡設定每個 agent 可以呼叫哪些工具、用哪個版本。誰能用由「角色」分頁的工具授權決定。
+          工具隨部署提供，這裡是目錄。誰能用在「角色」分頁授權；哪個 agent 會呼叫在「Agent」分頁設定。
         </Text>
       </Group>
-      <Table.ScrollContainer minWidth={900}>
-        <Table verticalSpacing="sm">
-          <Table.Thead>
-            <Table.Tr>
-              <Table.Th>工具</Table.Th>
-              <Table.Th>可用角色</Table.Th>
-              {agents.map((a) => (
-                <Table.Th key={a.id} w={150}>
-                  <Group gap={6} wrap="nowrap">
-                    <span title={a.description}>{a.id}</span>
-                    {dirty(a.id) && (
-                      <Button size="compact-xs" onClick={() => save(a.id)}>
-                        儲存
-                      </Button>
-                    )}
-                  </Group>
-                </Table.Th>
-              ))}
-            </Table.Tr>
-          </Table.Thead>
-          <Table.Tbody>
-            {catalog.map((t) => (
-              <Table.Tr key={t.name}>
-                <Table.Td maw={420}>
-                  <Group gap={6}>
-                    <Text ff="monospace" fz="sm">
-                      {t.name}
-                    </Text>
-                    <MBadge size="xs" variant="light" color={t.action === 'write' ? 'orange' : 'gray'}>
-                      {t.action}
-                    </MBadge>
-                    {t.risk === 'high' && (
-                      <MBadge size="xs" color="red" variant="light">
-                        高風險
-                      </MBadge>
-                    )}
-                    {(t.versions ?? []).map((v, i) => (
-                      <MBadge key={v.id} size="xs" variant="outline" color="gray" title={v.description}>
-                        {v.id}
-                        {i === 0 ? ' 預設' : ''}
-                      </MBadge>
-                    ))}
-                  </Group>
-                  <Text size="xs" c="dimmed" lineClamp={2} title={t.description}>
-                    {t.description}
+      <Table verticalSpacing="sm">
+        <Table.Thead>
+          <Table.Tr>
+            <Table.Th>工具</Table.Th>
+            <Table.Th w={130}>版本</Table.Th>
+            <Table.Th>可用角色</Table.Th>
+            <Table.Th>使用的 agent</Table.Th>
+          </Table.Tr>
+        </Table.Thead>
+        <Table.Tbody>
+          {catalog.map((t) => (
+            <Table.Tr key={t.name}>
+              <Table.Td maw={460}>
+                <Group gap={6}>
+                  <Text ff="monospace" fz="sm">
+                    {t.name}
                   </Text>
-                </Table.Td>
-                <Table.Td>
+                  <MBadge size="xs" variant="light" color={t.action === 'write' ? 'orange' : 'gray'}>
+                    {t.action}
+                  </MBadge>
+                  {t.risk === 'high' && (
+                    <MBadge size="xs" color="red" variant="light">
+                      高風險
+                    </MBadge>
+                  )}
+                </Group>
+                <Text size="xs" c="dimmed" lineClamp={2} title={t.description}>
+                  {t.description}
+                </Text>
+              </Table.Td>
+              <Table.Td>
+                <Group gap={4}>
+                  {(t.versions ?? []).map((v, i) => (
+                    <MBadge key={v.id} size="sm" variant="outline" color="gray" title={v.description}>
+                      {v.id}
+                      {i === 0 ? ' 預設' : ''}
+                    </MBadge>
+                  ))}
+                  {!t.versions?.length && (
+                    <Text size="xs" c="dimmed">
+                      —
+                    </Text>
+                  )}
+                </Group>
+              </Table.Td>
+              {[admin.roles[t.name] ?? [], users(t.name)].map((list, i) => (
+                <Table.Td key={i}>
                   <Pill.Group>
-                    {(admin.roles[t.name] ?? []).map((r) => (
-                      <Pill key={r}>{r}</Pill>
+                    {list.map((x) => (
+                      <Pill key={x}>{x}</Pill>
                     ))}
-                    {!admin.roles[t.name]?.length && (
+                    {!list.length && (
                       <Text size="xs" c="dimmed">
-                        尚未授權給任何角色
+                        {i === 0 ? '尚未授權' : '沒有 agent 使用'}
                       </Text>
                     )}
                   </Pill.Group>
                 </Table.Td>
-                {agents.map((a) => (
-                  <Table.Td key={a.id}>
-                    <NativeSelect
-                      size="xs"
-                      aria-label={`${a.id} 使用 ${t.name}`}
-                      value={value(a.id, t.name)}
-                      onChange={(e) => {
-                        const v = e.currentTarget.value
-                        setDraft((d) => ({ ...d, [a.id]: { ...d[a.id], [t.name]: v } }))
-                      }}
-                      data={[
-                        { value: OFF, label: '不使用' },
-                        { value: '', label: t.versions?.length ? `預設版（${t.versions[0].id}）` : '使用' },
-                        ...(t.versions ?? []).map((v) => ({ value: v.id, label: `固定 ${v.id}` })),
-                      ]}
-                    />
-                  </Table.Td>
-                ))}
+              ))}
+            </Table.Tr>
+          ))}
+        </Table.Tbody>
+      </Table>
+    </Paper>
+  )
+}
+
+// Agents: what each agent (and MCP) may call. Editing one agent opens its own
+// tool list — tick the tools, pick a version where a tool has several — and
+// saves the whole list with a reason.
+function Agents({ guard }: { guard: Guard }) {
+  const [catalog, setCatalog] = useState<ToolDef[]>([])
+  const [agents, setAgents] = useState<Agent[]>([])
+  const [lists, setLists] = useState<Record<string, AgentTool[]>>({})
+  const [edit, setEdit] = useState<{ agent: Agent; picked: Record<string, string>; reason: string } | null>(null) // picked: tool → version
+  const load = () =>
+    guard(async () => {
+      const [c, a, t] = await Promise.all([api.tools(), api.agents(), api.admin.get<ToolAdmin>('/v1/admin/tools')])
+      setCatalog(c.tools)
+      setAgents([...a.agents, { id: 'mcp', description: 'MCP 外部用戶端直接呼叫工具時的範圍', tools: [] }])
+      setLists(t.agents)
+    })
+  useEffect(() => void load(), [])
+  const save = () =>
+    guard(async () => {
+      if (!edit) return
+      // tools that left the catalog stay as they are: this editor only changes what it shows
+      const kept = (lists[edit.agent.id] ?? []).filter((x) => !catalog.some((t) => t.name === x.tool))
+      const tools = [...kept, ...catalog.filter((t) => t.name in edit.picked).map((t) => ({ tool: t.name, version: edit.picked[t.name] }))]
+      await api.admin.send('PUT', `/v1/admin/agents/${edit.agent.id}/tools`, { tools, reason: edit.reason })
+      setEdit(null)
+      await load()
+    })
+  return (
+    <>
+      <Paper p="md">
+        <Group mb="sm">
+          <Text fw={600}>Agent</Text>
+          <MBadge color="gray">{agents.length}</MBadge>
+          <Text size="xs" c="dimmed">
+            每個 agent 可以呼叫的工具與版本。使用者仍要有該工具的角色授權，兩者都符合才用得到。
+          </Text>
+        </Group>
+        <Table verticalSpacing="sm">
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>Agent</Table.Th>
+              <Table.Th>可呼叫的工具</Table.Th>
+              <Table.Th w={90} />
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            {agents.map((a) => (
+              <Table.Tr key={a.id}>
+                <Table.Td>
+                  <Text ff="monospace" fz="sm">
+                    {a.id}
+                  </Text>
+                  <Text size="xs" c="dimmed">
+                    {a.description}
+                  </Text>
+                </Table.Td>
+                <Table.Td>
+                  <Pill.Group>
+                    {(lists[a.id] ?? []).map((t) => (
+                      <Pill key={t.tool}>{pinned(t)}</Pill>
+                    ))}
+                    {!lists[a.id]?.length && (
+                      <Text size="xs" c="dimmed">
+                        沒有工具
+                      </Text>
+                    )}
+                  </Pill.Group>
+                </Table.Td>
+                <Table.Td>
+                  <Button
+                    size="xs"
+                    variant="default"
+                    onClick={() => setEdit({ agent: a, picked: Object.fromEntries((lists[a.id] ?? []).map((t) => [t.tool, t.version])), reason: '' })}
+                  >
+                    編輯
+                  </Button>
+                </Table.Td>
               </Table.Tr>
             ))}
           </Table.Tbody>
         </Table>
-      </Table.ScrollContainer>
-    </Paper>
+      </Paper>
+      <Modal opened={!!edit} onClose={() => setEdit(null)} title={edit ? `${edit.agent.id} 的工具` : ''} size="lg">
+        {edit && (
+          <Stack gap="sm">
+            {catalog.map((t) => {
+              const on = t.name in edit.picked
+              return (
+                <Group key={t.name} wrap="nowrap" align="flex-start">
+                  <Checkbox
+                    style={{ flex: 1 }}
+                    checked={on}
+                    onChange={(e) => {
+                      const picked = { ...edit.picked }
+                      if (e.currentTarget.checked) picked[t.name] = ''
+                      else delete picked[t.name]
+                      setEdit({ ...edit, picked })
+                    }}
+                    label={
+                      <>
+                        <Text span ff="monospace" fz="sm">
+                          {t.name}
+                        </Text>
+                        {t.risk === 'high' && (
+                          <MBadge ml={6} size="xs" color="red" variant="light">
+                            高風險
+                          </MBadge>
+                        )}
+                      </>
+                    }
+                    description={
+                      <Text size="xs" c="dimmed" lineClamp={2}>
+                        {t.description}
+                      </Text>
+                    }
+                  />
+                  {on && !!t.versions?.length && (
+                    <NativeSelect
+                      size="xs"
+                      w={140}
+                      aria-label={`${t.name} 的版本`}
+                      value={edit.picked[t.name]}
+                      onChange={(e) => setEdit({ ...edit, picked: { ...edit.picked, [t.name]: e.currentTarget.value } })}
+                      data={[{ value: '', label: `預設版（${t.versions[0].id}）` }, ...t.versions.map((v) => ({ value: v.id, label: `固定 ${v.id}` }))]}
+                    />
+                  )}
+                </Group>
+              )
+            })}
+            <TextInput
+              label="變更理由"
+              required
+              placeholder="會寫進稽核紀錄"
+              value={edit.reason}
+              onChange={(e) => setEdit({ ...edit, reason: e.currentTarget.value })}
+            />
+            <Group justify="flex-end">
+              <Button variant="default" onClick={() => setEdit(null)}>
+                取消
+              </Button>
+              <Button disabled={!edit.reason.trim()} onClick={save}>
+                儲存
+              </Button>
+            </Group>
+          </Stack>
+        )}
+      </Modal>
+    </>
   )
 }
 
@@ -723,7 +854,8 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
       label: '指標契約（JSON，選填）',
       defaultValue: contractOf(c),
       multiline: true,
-      placeholder: '{"params":{"status":{"description":"訂單狀態","values":{"paid":"已付款"},"default":"paid"}},"columns":{"amount":{"unit":"TWD"}},"examples":["已付款訂單總金額"]}',
+      placeholder:
+        '{"params":{"status":{"description":"訂單狀態","values":{"paid":"已付款"},"default":"paid"}},"columns":{"amount":{"unit":"TWD"}},"examples":["已付款訂單總金額"]}',
       hint: 'params：每個 :name 的說明、允許值（值→意義）、預設值；columns：結果欄位的說明與單位；examples：這個指標能回答的問句（search_terms 會比對）',
     },
   ]
@@ -774,8 +906,17 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
   const resolveExample = (c: Concept, q: string, accept: boolean) =>
     guard(async () => {
       const m = c.mapping as { examples?: string[]; suggested_examples?: string[] }
-      const mapping = { ...c.mapping, suggested_examples: (m.suggested_examples ?? []).filter((x) => x !== q), ...(accept ? { examples: [...(m.examples ?? []), q] } : {}) }
-      await api.admin.send('PATCH', `/v1/admin/concepts/${c.id}`, { mapping, reason: accept ? '採用使用者問句為指標範例' : '忽略建議的問句' }, { 'If-Match': `"${c.row_version}"` })
+      const mapping = {
+        ...c.mapping,
+        suggested_examples: (m.suggested_examples ?? []).filter((x) => x !== q),
+        ...(accept ? { examples: [...(m.examples ?? []), q] } : {}),
+      }
+      await api.admin.send(
+        'PATCH',
+        `/v1/admin/concepts/${c.id}`,
+        { mapping, reason: accept ? '採用使用者問句為指標範例' : '忽略建議的問句' },
+        { 'If-Match': `"${c.row_version}"` },
+      )
       await load()
     })
   const certify = (c: Concept) =>
@@ -1162,7 +1303,12 @@ function Quality({ guard }: { guard: Guard }) {
         ],
       })
       if (!v) return
-      await api.admin.send('POST', '/v1/admin/evals/queue', { suite: s.name, kind: csv(v.kind).includes('retrieval') ? 'retrieval' : 'answer', repeat: Number(v.repeat) || 1, baseline: v.baseline === 'yes' })
+      await api.admin.send('POST', '/v1/admin/evals/queue', {
+        suite: s.name,
+        kind: csv(v.kind).includes('retrieval') ? 'retrieval' : 'answer',
+        repeat: Number(v.repeat) || 1,
+        baseline: v.baseline === 'yes',
+      })
       await load()
     })
   const markBaseline = (r: EvalRun, on: boolean) =>
@@ -1181,7 +1327,10 @@ function Quality({ guard }: { guard: Guard }) {
   const show = (r: EvalRun) =>
     guard(async () => {
       const b = baseOf(r)
-      const [run, base] = await Promise.all([api.admin.get<EvalRun>(`/v1/admin/evals/${r.id}`), b ? api.admin.get<EvalRun>(`/v1/admin/evals/${b.id}`) : undefined])
+      const [run, base] = await Promise.all([
+        api.admin.get<EvalRun>(`/v1/admin/evals/${r.id}`),
+        b ? api.admin.get<EvalRun>(`/v1/admin/evals/${b.id}`) : undefined,
+      ])
       setOpen(null)
       setSel({ run, base })
     })
@@ -1258,9 +1407,19 @@ function Quality({ guard }: { guard: Guard }) {
                   <Table.Td>{ans ? `回答${(r.params.repeat ?? 1) > 1 ? ` ×${r.params.repeat}` : ''}` : '檢索'}</Table.Td>
                   <Table.Td>{when(r.ran_at)}</Table.Td>
                   <Table.Td colSpan={5}>
-                    {r.status === 'failed' ? <Badge tone="bad">失敗</Badge> : r.status === 'running' ? <Badge tone="info">執行中</Badge> : <Badge tone="warn">排隊中</Badge>}
+                    {r.status === 'failed' ? (
+                      <Badge tone="bad">失敗</Badge>
+                    ) : r.status === 'running' ? (
+                      <Badge tone="info">執行中</Badge>
+                    ) : (
+                      <Badge tone="warn">排隊中</Badge>
+                    )}
                     <Text span size="sm" c="dimmed" ml="xs">
-                      {r.status === 'failed' ? r.error : r.status === 'running' ? `以 ${r.meta.run_as ?? '?'} 的身分提問中` : '等待評測 worker 領取（沒有 worker 在跑就會一直排著）'}
+                      {r.status === 'failed'
+                        ? r.error
+                        : r.status === 'running'
+                          ? `以 ${r.meta.run_as ?? '?'} 的身分提問中`
+                          : '等待評測 worker 領取（沒有 worker 在跑就會一直排著）'}
                     </Text>
                   </Table.Td>
                   <Table.Td ta="right">
@@ -1290,7 +1449,14 @@ function Quality({ guard }: { guard: Guard }) {
                 </Table.Td>
                 <Table.Td ta="right">{ans ? pct(s.citation_recall) : '—'}</Table.Td>
                 <Table.Td ta="right">{s.errors || ''}</Table.Td>
-                <Table.Td ta="right" title={ans && s.tokens_in != null ? `助理 ${s.tokens_in} in / ${s.tokens_out} out；評審 ${s.judge_tokens_in} in / ${s.judge_tokens_out} out tokens` : undefined}>
+                <Table.Td
+                  ta="right"
+                  title={
+                    ans && s.tokens_in != null
+                      ? `助理 ${s.tokens_in} in / ${s.tokens_out} out；評審 ${s.judge_tokens_in} in / ${s.judge_tokens_out} out tokens`
+                      : undefined
+                  }
+                >
                   {ans ? usd(s.cost_usd) : '—'}
                 </Table.Td>
               </Table.Tr>
@@ -1303,7 +1469,12 @@ function Quality({ guard }: { guard: Guard }) {
           還沒有評測結果。上傳題庫後按「跑評測」，或用 scripts/eval.py &lt;題庫.csv&gt; --publish 從命令列上傳
         </Text>
       )}
-      <Modal opened={!!sel} onClose={() => setSel(null)} size="90%" title={sel && `${sel.run.suite} · ${answer ? '回答品質' : '檢索召回'} · ${when(sel.run.ran_at)}`}>
+      <Modal
+        opened={!!sel}
+        onClose={() => setSel(null)}
+        size="90%"
+        title={sel && `${sel.run.suite} · ${answer ? '回答品質' : '檢索召回'} · ${when(sel.run.ran_at)}`}
+      >
         {sel && (
           <Stack gap="sm">
             <Group justify="space-between">
@@ -1350,7 +1521,11 @@ function Quality({ guard }: { guard: Guard }) {
                       <Table.Td>{c.question}</Table.Td>
                       <Table.Td ta="right">
                         {answer ? c.score : pct(c['R@10'])}
-                        {answer ? <Delta now={c.score} base={baseCase[c.id]?.score} unit=" " /> : <Delta now={c['R@10']} base={baseCase[c.id]?.['R@10']} unit="%" scale={100} />}
+                        {answer ? (
+                          <Delta now={c.score} base={baseCase[c.id]?.score} unit=" " />
+                        ) : (
+                          <Delta now={c['R@10']} base={baseCase[c.id]?.['R@10']} unit="%" scale={100} />
+                        )}
                         {answer && (c.scores?.length ?? 0) > 1 && (
                           <Text size="xs" c="dimmed">
                             {c.scores!.join(' / ')}
