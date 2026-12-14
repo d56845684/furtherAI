@@ -26,7 +26,6 @@ import (
 	"github.com/ikala/agent-platform/internal/auth"
 	"github.com/ikala/agent-platform/internal/httpx"
 	"github.com/ikala/agent-platform/internal/otelx"
-	"github.com/ikala/agent-platform/internal/tools"
 )
 
 // Clients talks to gateway and authz on behalf of the current user.
@@ -39,16 +38,47 @@ type Clients struct {
 	mu       sync.Mutex
 	defs     []ToolDef
 	defsTime time.Time
+
+	atMu       sync.Mutex
+	agentTools map[string][]AgentTool
+	atTime     time.Time
+}
+
+// AgentTool mirrors authz: a tool an agent may call and the version it calls ("" = default).
+type AgentTool struct {
+	Tool    string `json:"tool"`
+	Version string `json:"version"`
+}
+
+// AgentTools is every agent's tool list as managed in the admin UI (authz).
+// Cached 5 s: a change there reaches running chats almost at once.
+func (c *Clients) AgentTools(ctx context.Context, token string) (map[string][]AgentTool, error) {
+	c.atMu.Lock()
+	defer c.atMu.Unlock()
+	if c.agentTools != nil && time.Since(c.atTime) < 5*time.Second {
+		return c.agentTools, nil
+	}
+	var out struct {
+		Agents map[string][]AgentTool `json:"agents"`
+	}
+	if err := c.get(ctx, c.AuthzURL+"/v1/agents/tools", token, &out); err != nil {
+		return nil, err
+	}
+	if out.Agents == nil {
+		out.Agents = map[string][]AgentTool{}
+	}
+	c.agentTools, c.atTime = out.Agents, time.Now()
+	return c.agentTools, nil
 }
 
 type ToolDef struct {
-	Name         string          `json:"name"`
-	Description  string          `json:"description"`
-	Action       string          `json:"action"`
-	ResourceType string          `json:"resource_type"`
-	Risk         string          `json:"risk"`
-	InputSchema  map[string]any  `json:"input_schema"`
-	Versions     []tools.Version `json:"versions"`
+	Name         string         `json:"name"`
+	Description  string         `json:"description"`
+	Action       string         `json:"action"`
+	ResourceType string         `json:"resource_type"`
+	Risk         string         `json:"risk"`
+	InputSchema  map[string]any `json:"input_schema"`
+	Versions     []ToolVersion  `json:"versions,omitempty"`
 }
 
 func NewClients(gatewayURL, authzURL, serviceToken string) *Clients {
@@ -215,13 +245,18 @@ func (c *Clients) Confirm(ctx context.Context, token, agentID, chatID, tool stri
 	return resp.StatusCode, out, err
 }
 
+type ToolVersion struct {
+	ID          string `json:"id"`
+	Description string `json:"description,omitempty"`
+}
+
 // remoteTool is an ADK tool whose execution is a gateway call. It carries no
 // identity itself: the user's token comes from the request context.
 type remoteTool struct {
 	def     ToolDef
 	c       *Clients
 	agentID string
-	version string // pinned by the agent's tool list ("search_docs@v2"); "" = gateway's default
+	version string // pinned in the agent's tool list (admin UI); "" = gateway's default
 }
 
 func (t *remoteTool) Name() string        { return t.def.Name }
@@ -272,12 +307,11 @@ func (t *remoteTool) Run(ctx agent.ToolContext, args any) (map[string]any, error
 }
 
 // userToolset computes, per LLM call, the tools this agent may expose to this
-// user: gateway declarations ∩ agent allow-list ∩ authz /v1/tools/allowed.
+// user: gateway declarations ∩ the agent's tool list (authz, admin UI) ∩ authz /v1/tools/allowed.
 // Visibility only — gateway and authz enforce again on every call.
 type userToolset struct {
 	c       *Clients
 	agentID string
-	allow   []string
 }
 
 func (s *userToolset) Name() string { return "user-tools:" + s.agentID }
@@ -296,10 +330,13 @@ func (s *userToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 		return nil, fmt.Errorf("allowed tools: %w", err)
 	}
 	var out []tool.Tool
+	agents, err := s.c.AgentTools(ctx, token)
+	if err != nil {
+		return nil, fmt.Errorf("agent tools: %w", err)
+	}
 	pin := map[string]string{} // tool → pinned version ("" = default)
-	for _, a := range s.allow {
-		n, v := tools.SplitName(a)
-		pin[n] = v
+	for _, a := range agents[s.agentID] {
+		pin[a.Tool] = a.Version
 	}
 	for _, d := range defs {
 		v, ok := pin[d.Name]

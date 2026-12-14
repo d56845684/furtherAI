@@ -117,6 +117,34 @@ func TestIntegrationAdmin(t *testing.T) {
 		t.Fatalf("reason %v", out["reason_code"])
 	}
 
+	// agent tool lists (P28): admin only to change, reason required, set-replace with versions
+	ag := "ag_" + run
+	t.Cleanup(func() {
+		_ = audit.WithContext(context.Background(), pool, seed, func(tx pgx.Tx) error {
+			_, _ = tx.Exec(context.Background(), `DELETE FROM authz.agent_tools WHERE agent_id = $1`, ag)
+			return nil
+		})
+	})
+	put := func(as string, body map[string]any) (int, map[string]any) {
+		st, out, _ := call(as, "PUT", "/v1/admin/agents/"+ag+"/tools", body)
+		return st, out
+	}
+	st, out = put(alice, map[string]any{"tools": []any{}, "reason": "x"})
+	want("alice put agent tools", st, 403, out)
+	st, out = put(admin, map[string]any{"tools": []any{map[string]any{"tool": "search_docs"}}})
+	want("agent tools without reason", st, 400, out)
+	st, out = put(admin, map[string]any{"tools": []any{map[string]any{"tool": "search_docs", "version": "latest"}}, "reason": "OPS-2"})
+	want("agent tools bad version", st, 400, out)
+	st, out = put(admin, map[string]any{"tools": []any{map[string]any{"tool": "search_docs"}, map[string]any{"tool": "search_terms"}}, "reason": "OPS-2"})
+	want("agent tools grant", st, 200, out)
+	st, out = put(admin, map[string]any{"tools": []any{map[string]any{"tool": "search_docs", "version": "v2"}}, "reason": "OPS-3"})
+	want("agent tools pin + revoke", st, 200, out)
+	st, out, _ = call(alice, "GET", "/v1/agents/tools", nil) // any user may read the lists
+	want("alice reads agent tools", st, 200, out)
+	if got, _ := json.Marshal(out["agents"].(map[string]any)[ag]); string(got) != `[{"tool":"search_docs","version":"v2"}]` {
+		t.Fatalf("agent tools = %s", got)
+	}
+
 	// create role, missing reason → 400; with reason → 201 + ETag
 	role := "r_" + run
 	st, out, _ = call(admin, "POST", "/v1/admin/roles", map[string]any{"id": role})

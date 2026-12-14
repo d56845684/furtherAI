@@ -23,6 +23,7 @@
 | `0019_eval_runs` | `authz.eval_runs`（評測結果，後台「問答品質」，P21）；authz_svc 只能 SELECT／INSERT | `migrator` |
 | `0020_eval_queue` | `authz.eval_suites`（題庫 CSV）；`eval_runs` 加 `status`／`params`／`error`／`requested_by`，authz_svc 可 UPDATE（P22 後台發動評測） | `migrator` |
 | `0021_chunk_bigrams` | `kb.bigrams()`、`kb.chunks.bigrams`（generated，GIN）：混合檢索的詞彙候選池（P23） | `migrator` |
+| `0022_agent_tool_version` | `authz.agent_tools.version`：agent 工具清單可指定工具版本，空字串 = 預設版（P28） | `migrator` |
 
 ## 執行
 

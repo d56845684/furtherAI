@@ -94,6 +94,9 @@ func (s *Service) AdminRoutes(mux *http.ServeMux, requireUser func(http.Handler)
 	h := func(f func(http.ResponseWriter, *http.Request, Subject, pgx.Tx) error) http.Handler {
 		return requireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.admin(w, r, RoleAdmin, f) }))
 	}
+	mux.Handle("GET /v1/agents/tools", requireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.admin(w, r, "", s.listAgentTools) })))
+	mux.Handle("GET /v1/admin/tools", h(s.adminTools))
+	mux.Handle("PUT /v1/admin/agents/{agent_id}/tools", h(s.putAgentTools))
 	mux.Handle("GET /v1/admin/roles", h(s.listRoles))
 	mux.Handle("POST /v1/admin/roles", h(s.createRole))
 	mux.Handle("GET /v1/admin/roles/{role_id}", h(s.getRole))

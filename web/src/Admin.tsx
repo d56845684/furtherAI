@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState } from 'react'
-import { Alert, Badge as MBadge, Button, Code, Group, Modal, Paper, Pill, SegmentedControl, Stack, Table, Tabs, Text, TextInput, Title } from '@mantine/core'
-import { Compass, FileText, Gauge, KeyRound, ScrollText, Shield, Users, type LucideIcon } from 'lucide-react'
+import { Alert, Badge as MBadge, Button, Code, Group, Modal, NativeSelect, Paper, Pill, SegmentedControl, Stack, Table, Tabs, Text, TextInput, Title } from '@mantine/core'
+import { Compass, FileText, Gauge, KeyRound, ScrollText, Shield, Users, Wrench, type LucideIcon } from 'lucide-react'
 import {
   api,
   ApiError,
@@ -17,6 +17,10 @@ import {
   type Permission,
   type Role,
   type Subject,
+  type Agent,
+  type AgentTool,
+  type ToolAdmin,
+  type ToolDef,
 } from './api'
 import { Badge, classification, dialog } from './ui'
 
@@ -26,9 +30,10 @@ import { Badge, classification, dialog } from './ui'
 // else's change. Pickers are checkbox lists built from data the page already
 // has (roles, subjects, agents' tools); free text stays possible.
 
-type Tab = 'roles' | 'subjects' | 'documents' | 'concepts' | 'quality' | 'keys' | 'audit'
+type Tab = 'roles' | 'tools' | 'subjects' | 'documents' | 'concepts' | 'quality' | 'keys' | 'audit'
 const tabs: [Tab, string, LucideIcon][] = [
   ['roles', '角色', Shield],
+  ['tools', '工具', Wrench],
   ['subjects', '使用者', Users],
   ['documents', '文件 ACL', FileText],
   ['concepts', '概念', Compass],
@@ -59,16 +64,16 @@ const Link = ({ onClick, children }: { onClick: () => void; children: React.Reac
 
 type Options = { roles: Role[]; subjects: Subject[]; tools: string[]; depts: string[] }
 async function loadOptions(): Promise<Options> {
-  const [roles, subjects, agents, docs] = await Promise.all([
+  const [roles, subjects, catalog, docs] = await Promise.all([
     api.admin.get<Page<Role>>('/v1/admin/roles?limit=500'),
     api.admin.get<Page<Subject>>('/v1/admin/subjects?limit=500'),
-    api.agents(),
+    api.tools(),
     api.admin.get<Page<DocumentACL>>('/v1/admin/documents?limit=500'),
   ])
   return {
     roles: roles.items,
     subjects: subjects.items,
-    tools: uniq(agents.agents.flatMap((a) => a.tools)),
+    tools: catalog.tools.map((t) => t.name),
     depts: uniq([...subjects.items.flatMap((s) => s.dept_ids), ...docs.items.flatMap((d) => d.allow_depts)]),
   }
 }
@@ -108,6 +113,7 @@ export default function Admin() {
         </Alert>
       )}
       {tab === 'roles' && <Roles {...ctx} />}
+      {tab === 'tools' && <Tools guard={guard} />}
       {tab === 'subjects' && <Subjects {...ctx} />}
       {tab === 'documents' && <Documents {...ctx} />}
       {tab === 'concepts' && <Concepts guard={guard} opts={opts} />}
@@ -120,6 +126,139 @@ export default function Admin() {
 
 type Guard = (f: () => Promise<void>) => Promise<void>
 type Ctx = { guard: Guard; opts: Options; refreshOptions: () => Promise<void> }
+
+// Tools: the catalog (tools.yaml, read-only — a tool's code ships with a
+// deployment), who may use each tool (roles, edited on the 角色 tab) and what
+// each agent may call, in which version. A cell is 不使用 / 預設版 / a version;
+// 儲存 sends that agent's whole list with a reason.
+const OFF = '-'
+function Tools({ guard }: { guard: Guard }) {
+  const [catalog, setCatalog] = useState<ToolDef[]>([])
+  const [agents, setAgents] = useState<Agent[]>([])
+  const [admin, setAdmin] = useState<ToolAdmin>({ agents: {}, roles: {} })
+  const [draft, setDraft] = useState<Record<string, Record<string, string>>>({}) // agent → tool → version | OFF
+  const load = () =>
+    guard(async () => {
+      const [c, a, t] = await Promise.all([api.tools(), api.agents(), api.admin.get<ToolAdmin>('/v1/admin/tools')])
+      setCatalog(c.tools)
+      setAgents([...a.agents, { id: 'mcp', description: 'MCP 外部用戶端', tools: [] }])
+      setAdmin(t)
+      setDraft({})
+    })
+  useEffect(() => void load(), [])
+  const saved = (agent: string, tool: string) => admin.agents[agent]?.find((x) => x.tool === tool)?.version ?? OFF
+  const value = (agent: string, tool: string) => draft[agent]?.[tool] ?? saved(agent, tool)
+  const dirty = (agent: string) => Object.entries(draft[agent] ?? {}).some(([tool, v]) => v !== saved(agent, tool))
+  const save = (agent: string) =>
+    guard(async () => {
+      // tools no longer in the catalog stay as they are: this page only edits what it shows
+      const kept = (admin.agents[agent] ?? []).filter((x) => !catalog.some((t) => t.name === x.tool))
+      const tools: AgentTool[] = [...kept, ...catalog.filter((t) => value(agent, t.name) !== OFF).map((t) => ({ tool: t.name, version: value(agent, t.name) }))]
+      const v = await dialog.form({
+        title: `${agent} 的工具`,
+        body: `儲存後 ${agent} 可呼叫：${tools.map((t) => t.tool + (t.version ? '@' + t.version : '')).join('、') || '（無）'}。使用者仍需有該工具的角色授權。`,
+        withReason: true,
+        confirmText: '儲存',
+        fields: [],
+      })
+      if (!v) return
+      await api.admin.send('PUT', `/v1/admin/agents/${agent}/tools`, { tools, reason: v.reason })
+      await load()
+    })
+  return (
+    <Paper p="md">
+      <Group mb="sm">
+        <Text fw={600}>工具</Text>
+        <MBadge color="gray">{catalog.length}</MBadge>
+        <Text size="xs" c="dimmed">
+          工具本身隨部署提供；這裡設定每個 agent 可以呼叫哪些工具、用哪個版本。誰能用由「角色」分頁的工具授權決定。
+        </Text>
+      </Group>
+      <Table.ScrollContainer minWidth={900}>
+        <Table verticalSpacing="sm">
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>工具</Table.Th>
+              <Table.Th>可用角色</Table.Th>
+              {agents.map((a) => (
+                <Table.Th key={a.id} w={150}>
+                  <Group gap={6} wrap="nowrap">
+                    <span title={a.description}>{a.id}</span>
+                    {dirty(a.id) && (
+                      <Button size="compact-xs" onClick={() => save(a.id)}>
+                        儲存
+                      </Button>
+                    )}
+                  </Group>
+                </Table.Th>
+              ))}
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            {catalog.map((t) => (
+              <Table.Tr key={t.name}>
+                <Table.Td maw={420}>
+                  <Group gap={6}>
+                    <Text ff="monospace" fz="sm">
+                      {t.name}
+                    </Text>
+                    <MBadge size="xs" variant="light" color={t.action === 'write' ? 'orange' : 'gray'}>
+                      {t.action}
+                    </MBadge>
+                    {t.risk === 'high' && (
+                      <MBadge size="xs" color="red" variant="light">
+                        高風險
+                      </MBadge>
+                    )}
+                    {(t.versions ?? []).map((v, i) => (
+                      <MBadge key={v.id} size="xs" variant="outline" color="gray" title={v.description}>
+                        {v.id}
+                        {i === 0 ? ' 預設' : ''}
+                      </MBadge>
+                    ))}
+                  </Group>
+                  <Text size="xs" c="dimmed" lineClamp={2} title={t.description}>
+                    {t.description}
+                  </Text>
+                </Table.Td>
+                <Table.Td>
+                  <Pill.Group>
+                    {(admin.roles[t.name] ?? []).map((r) => (
+                      <Pill key={r}>{r}</Pill>
+                    ))}
+                    {!admin.roles[t.name]?.length && (
+                      <Text size="xs" c="dimmed">
+                        尚未授權給任何角色
+                      </Text>
+                    )}
+                  </Pill.Group>
+                </Table.Td>
+                {agents.map((a) => (
+                  <Table.Td key={a.id}>
+                    <NativeSelect
+                      size="xs"
+                      aria-label={`${a.id} 使用 ${t.name}`}
+                      value={value(a.id, t.name)}
+                      onChange={(e) => {
+                        const v = e.currentTarget.value
+                        setDraft((d) => ({ ...d, [a.id]: { ...d[a.id], [t.name]: v } }))
+                      }}
+                      data={[
+                        { value: OFF, label: '不使用' },
+                        { value: '', label: t.versions?.length ? `預設版（${t.versions[0].id}）` : '使用' },
+                        ...(t.versions ?? []).map((v) => ({ value: v.id, label: `固定 ${v.id}` })),
+                      ]}
+                    />
+                  </Table.Td>
+                ))}
+              </Table.Tr>
+            ))}
+          </Table.Tbody>
+        </Table>
+      </Table.ScrollContainer>
+    </Paper>
+  )
+}
 
 function Roles({ guard, opts, refreshOptions }: Ctx) {
   const [roles, setRoles] = useState<Role[]>([])
@@ -169,7 +308,7 @@ function Roles({ guard, opts, refreshOptions }: Ctx) {
               { value: `${t}:write`, label: t, hint: 'write' },
             ]),
             allowOther: true,
-            hint: '清單來自各 agent 宣告的工具；其他工具可手動輸入 tool:action',
+            hint: '清單來自平台的工具目錄；其他工具可手動輸入 tool:action',
           },
         ],
       })

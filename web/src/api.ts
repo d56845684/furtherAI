@@ -38,6 +38,9 @@ export type Me = {
   provider: string
 }
 export type Agent = { id: string; description: string; tools: string[] }
+export type ToolDef = { name: string; description: string; action: 'read' | 'write'; risk: 'low' | 'high'; versions?: { id: string; description?: string }[] }
+export type AgentTool = { tool: string; version: string }
+export type ToolAdmin = { agents: Record<string, AgentTool[]>; roles: Record<string, string[]> }
 export type Approval = {
   id: string
   tool: string
@@ -83,6 +86,7 @@ export type HistoryMessage = {
 export const api = {
   me: () => call<Me>('GET', '/v1/me'),
   agents: () => call<{ agents: Agent[] }>('GET', '/v1/agents'),
+  tools: () => call<{ tools: ToolDef[] }>('GET', '/v1/tools'),
   chats: () => call<{ chats: ChatSummary[] }>('GET', '/v1/chats'),
   createChat: (agent_id: string) =>
     call<{ chat_id: string; agent_id: string }>('POST', '/v1/chats', {

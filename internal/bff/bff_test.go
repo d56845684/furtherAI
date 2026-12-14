@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 
@@ -38,6 +37,9 @@ func newStack(t *testing.T) (*httptest.Server, *[]http.Header) {
 		case r.URL.Path == "/v1/tools": // gateway declarations
 			_ = json.NewEncoder(w).Encode(map[string]any{"tools": []ToolDef{{Name: "query_orders", Description: "q", Action: "read", ResourceType: "order", Risk: "low",
 				InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"status": map[string]any{"type": "string"}}}}}})
+		case r.URL.Path == "/v1/agents/tools": // authz: tool lists from the admin UI
+			_ = json.NewEncoder(w).Encode(map[string]any{"agents": map[string][]AgentTool{
+				"ops_assistant": {{Tool: "query_orders"}}, "doc_assistant": {{Tool: "search_docs"}}, "mcp": {{Tool: "query_orders"}}}})
 		case r.URL.Path == "/v1/tools/allowed": // authz
 			tools := []string{}
 			if r.Header.Get("Authorization") == "Bearer tok-alice" {
@@ -270,20 +272,5 @@ func TestLoginProviderHint(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/auth/login?provider=evil", nil))
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "auth.unknown_provider") {
 		t.Fatalf("unknown provider: %d %s", rec.Code, rec.Body)
-	}
-}
-
-func TestPinVersions(t *testing.T) {
-	got, err := PinVersions(DefaultAgents, "doc_assistant:search_docs@v2")
-	if err != nil || !slices.Contains(got[1].Tools, "search_docs@v2") || slices.Contains(got[1].Tools, "search_docs") {
-		t.Fatalf("pinned = %v, %v", got[1].Tools, err)
-	}
-	if !slices.Contains(DefaultAgents[1].Tools, "search_docs") {
-		t.Error("PinVersions changed DefaultAgents")
-	}
-	for _, bad := range []string{"nobody:search_docs@v2", "doc_assistant:query_orders@v2", "doc_assistant:search_docs"} {
-		if _, err := PinVersions(DefaultAgents, bad); err == nil {
-			t.Errorf("%q accepted", bad)
-		}
 	}
 }

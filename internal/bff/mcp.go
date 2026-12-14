@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"google.golang.org/adk/agent"
@@ -127,6 +128,13 @@ func (m *MCP) dispatch(r *http.Request, req rpcReq) (any, *rpcErr) {
 		if p.Name == "ask_agent" {
 			return m.askAgent(ctx, p.Args)
 		}
+		if at, err := m.Chat.Clients.AgentTools(ctx, token); err == nil && !strings.Contains(p.Name, "@") {
+			for _, t := range at["mcp"] { // the version pinned for MCP in the admin UI, unless the caller names one
+				if t.Tool == p.Name && t.Version != "" {
+					p.Name += "@" + t.Version
+				}
+			}
+		}
 		res, err := m.Chat.Clients.Invoke(ctx, token, "mcp", "", p.Name, p.Args)
 		if err != nil {
 			return nil, &rpcErr{-32603, "gateway unavailable"}
@@ -150,8 +158,15 @@ func (m *MCP) tools(ctx context.Context, token string) ([]map[string]any, error)
 	if err != nil {
 		return nil, err
 	}
+	at, err := m.Chat.Clients.AgentTools(ctx, token)
+	if err != nil {
+		return nil, err
+	}
 	var out []map[string]any
 	for _, d := range defs {
+		if !slices.ContainsFunc(at["mcp"], func(t AgentTool) bool { return t.Tool == d.Name }) {
+			continue // not offered over MCP (admin UI → 工具); authz would deny the call anyway
+		}
 		for _, a := range allowed {
 			if a == d.Name {
 				out = append(out, map[string]any{"name": d.Name, "description": d.Description, "inputSchema": d.InputSchema})

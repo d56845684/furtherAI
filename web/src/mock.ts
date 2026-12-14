@@ -178,6 +178,20 @@ window.fetch = async (input, init) => {
   await new Promise((r) => setTimeout(r, 60))
   if (path === '/v1/me') return json(me)
   if (path === '/v1/agents') return json({ agents })
+  if (path === '/v1/tools')
+    return json({
+      tools: [
+        { name: 'search_docs', description: '搜尋公司內部文件', action: 'read', risk: 'low', versions: [{ id: 'v1' }, { id: 'v2', description: '關鍵字搜尋' }] },
+        { name: 'search_terms', description: '查詢主題分類與指標', action: 'read', risk: 'low' },
+        { name: 'refund_order', description: '退款', action: 'write', risk: 'high' },
+      ],
+    })
+  if (path === '/v1/admin/tools')
+    return json({
+      agents: { doc_assistant: [{ tool: 'search_docs', version: '' }, { tool: 'search_terms', version: '' }], mcp: [{ tool: 'search_docs', version: 'v2' }] },
+      roles: { search_docs: ['sales_rep', 'hr_viewer'], search_terms: ['sales_rep'], refund_order: ['sales_rep'] },
+    })
+  if (path.startsWith('/v1/admin/agents/')) return json({ agent_id: 'x', tools: [] })
   if (path === '/v1/chats' && method === 'GET') return json({ chats })
   if (path === '/v1/chats' && method === 'POST') return json({ chat_id: 'c2', agent_id: 'doc_assistant' })
   const chat = path.match(/^\/v1\/chats\/([^/]+)$/)
