@@ -42,6 +42,29 @@ type Clients struct {
 	atMu       sync.Mutex
 	agentTools map[string][]AgentTool
 	atTime     time.Time
+	agentDefs  []AgentDef
+	adTime     time.Time
+}
+
+// AgentDefs is every agent definition as managed in the admin UI (authz),
+// disabled ones included. Cached 5 s, like the tool lists.
+func (c *Clients) AgentDefs(ctx context.Context, token string) ([]AgentDef, error) {
+	c.atMu.Lock()
+	defer c.atMu.Unlock()
+	if c.agentDefs != nil && time.Since(c.adTime) < 5*time.Second {
+		return c.agentDefs, nil
+	}
+	var out struct {
+		Agents []AgentDef `json:"agents"`
+	}
+	if err := c.get(ctx, c.AuthzURL+"/v1/agents/defs", token, &out); err != nil {
+		return nil, err
+	}
+	if out.Agents == nil {
+		out.Agents = []AgentDef{}
+	}
+	c.agentDefs, c.adTime = out.Agents, time.Now()
+	return c.agentDefs, nil
 }
 
 // AgentTool mirrors authz: a tool an agent may call and the version it calls ("" = default).

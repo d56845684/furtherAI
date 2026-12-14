@@ -174,7 +174,11 @@ func (m *MCP) tools(ctx context.Context, token string) ([]map[string]any, error)
 		}
 	}
 	var ids []string
-	for _, a := range m.Chat.Agents {
+	agents, err := m.Chat.agentDefs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range agents {
 		ids = append(ids, a.ID)
 	}
 	out = append(out, map[string]any{
@@ -198,7 +202,7 @@ func (m *MCP) askAgent(ctx context.Context, args map[string]any) (any, *rpcErr) 
 	agentID, _ := args["agent_id"].(string)
 	text, _ := args["text"].(string)
 	chatID, _ := args["chat_id"].(string)
-	run, ok := m.Chat.runners[agentID]
+	run, ok := m.Chat.runnerFor(ctx, agentID)
 	if !ok || strings.TrimSpace(text) == "" {
 		return nil, &rpcErr{-32602, "agent_id and text required"}
 	}

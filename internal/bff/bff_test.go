@@ -8,6 +8,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"google.golang.org/adk/model"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -37,6 +39,11 @@ func newStack(t *testing.T) (*httptest.Server, *[]http.Header) {
 		case r.URL.Path == "/v1/tools": // gateway declarations
 			_ = json.NewEncoder(w).Encode(map[string]any{"tools": []ToolDef{{Name: "query_orders", Description: "q", Action: "read", ResourceType: "order", Risk: "low",
 				InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"status": map[string]any{"type": "string"}}}}}})
+		case r.URL.Path == "/v1/agents/defs": // authz: agent definitions from the admin UI
+			_ = json.NewEncoder(w).Encode(map[string]any{"agents": []AgentDef{
+				{ID: "ops_assistant", Description: "ops", Instruction: "secret prompt", Enabled: true, Version: 1},
+				{ID: "doc_assistant", Description: "docs", Instruction: "secret prompt", Enabled: true, Version: 1},
+				{ID: "retired", Instruction: "x", Enabled: false, Version: 1}}})
 		case r.URL.Path == "/v1/agents/tools": // authz: tool lists from the admin UI
 			_ = json.NewEncoder(w).Encode(map[string]any{"agents": map[string][]AgentTool{
 				"ops_assistant": {{Tool: "query_orders"}}, "doc_assistant": {{Tool: "search_docs"}}, "mcp": {{Tool: "query_orders"}}}})
@@ -63,10 +70,7 @@ func newStack(t *testing.T) (*httptest.Server, *[]http.Header) {
 	t.Cleanup(backend.Close)
 
 	clients := NewClients(backend.URL, backend.URL, "svc-token")
-	chat, err := NewChat(llm.Fake{}, clients, DefaultAgents, session.InMemoryService())
-	if err != nil {
-		t.Fatal(err)
-	}
+	chat := NewChat(func(string) model.LLM { return llm.Fake{} }, clients, session.InMemoryService())
 	chat.MaxTurns = 1 // one tool call per invocation: a process-wide counter would fail the 2nd turn of any test
 	v := fakeVerifier{
 		"tok-alice": {Subject: "u_alice", Tenant: "t1", Username: "alice"},
@@ -272,5 +276,31 @@ func TestLoginProviderHint(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/auth/login?provider=evil", nil))
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "auth.unknown_provider") {
 		t.Fatalf("unknown provider: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// Agents come from authz (P29): only enabled ones are offered, and the prompt stays in bff.
+func TestAgentsFromAuthz(t *testing.T) {
+	srv, _ := newStack(t)
+	req, _ := http.NewRequest("GET", srv.URL+"/v1/agents", nil)
+	req.Header.Set("Authorization", "Bearer tok-alice")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(res.Body)
+	var out struct {
+		Agents []AgentDef `json:"agents"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	if len(out.Agents) != 2 || out.Agents[0].ID != "ops_assistant" || out.Agents[0].Tools[0] != "query_orders" || strings.Contains(string(raw), "secret prompt") || strings.Contains(string(raw), "retired") {
+		t.Fatalf("agents: %s", raw)
+	}
+	req, _ = http.NewRequest("POST", srv.URL+"/v1/chats", strings.NewReader(`{"agent_id":"retired"}`))
+	req.Header.Set("Authorization", "Bearer tok-alice")
+	req.Header.Set("Content-Type", "application/json")
+	if res, _ := http.DefaultClient.Do(req); res.StatusCode != 404 {
+		t.Fatalf("chat with a disabled agent: status %d", res.StatusCode)
 	}
 }

@@ -145,6 +145,51 @@ func TestIntegrationAdmin(t *testing.T) {
 		t.Fatalf("agent tools = %s", got)
 	}
 
+	// agent definitions (P29): create → update → stale save refused → rollback makes a new version
+	t.Cleanup(func() {
+		_ = audit.WithContext(context.Background(), pool, seed, func(tx pgx.Tx) error {
+			_, _ = tx.Exec(context.Background(), `DELETE FROM authz.agents WHERE id = $1`, ag)
+			return nil
+		})
+	})
+	agent := func(as string, body map[string]any) (int, map[string]any) {
+		st, out, _ := call(as, "PUT", "/v1/admin/agents/"+ag, body)
+		return st, out
+	}
+	st, out = agent(alice, map[string]any{"instruction": "x", "reason": "r"})
+	want("alice saves an agent", st, 403, out)
+	st, out = agent(admin, map[string]any{"instruction": "第一版提示詞", "enabled": true})
+	want("agent without reason", st, 400, out)
+	st, out = agent(admin, map[string]any{"instruction": "", "reason": "r"})
+	want("agent without instruction", st, 400, out)
+	st, out = agent(admin, map[string]any{"instruction": "x", "model": "bad model!", "reason": "r"})
+	want("agent with a bad model alias", st, 400, out)
+	st, out = agent(admin, map[string]any{"description": "測試", "instruction": "第一版提示詞", "enabled": true, "reason": "建立"})
+	want("agent create", st, 200, out)
+	st, out = agent(admin, map[string]any{"instruction": "第二版提示詞", "model": "agent-fast", "max_turns": 5, "enabled": true, "version": 1, "reason": "調整"})
+	want("agent update", st, 200, out)
+	if out["version"] != float64(2) {
+		t.Fatalf("version after update: %v", out)
+	}
+	st, out = agent(admin, map[string]any{"instruction": "過期的編輯", "enabled": true, "version": 1, "reason": "x"})
+	want("stale agent save", st, 409, out)
+	st, out, _ = call(admin, "POST", "/v1/admin/agents/"+ag+"/rollback", map[string]any{"version": 9, "reason": "x"})
+	want("rollback to a missing version", st, 404, out)
+	st, out, _ = call(admin, "POST", "/v1/admin/agents/"+ag+"/rollback", map[string]any{"version": 1, "reason": "新版答得比較差"})
+	want("rollback", st, 200, out)
+	if out["version"] != float64(3) || out["instruction"] != "第一版提示詞" || out["model"] != "" {
+		t.Fatalf("after rollback: %v", out)
+	}
+	st, out, _ = call(admin, "GET", "/v1/admin/agents/"+ag+"/versions", nil)
+	want("agent versions", st, 200, out)
+	if vs := out["versions"].([]any); len(vs) != 3 || vs[0].(map[string]any)["reason"] != "新版答得比較差" || vs[1].(map[string]any)["instruction"] != "第二版提示詞" {
+		t.Fatalf("versions: %v", out)
+	}
+	st, out, _ = call(alice, "GET", "/v1/agents/defs", nil) // bff reads definitions with the user's token
+	want("defs", st, 200, out)
+	st, out, _ = call(admin, "PUT", "/v1/admin/agents/mcp", map[string]any{"instruction": "x", "reason": "r"})
+	want("reserved agent id", st, 400, out)
+
 	// create role, missing reason → 400; with reason → 201 + ETag
 	role := "r_" + run
 	st, out, _ = call(admin, "POST", "/v1/admin/roles", map[string]any{"id": role})

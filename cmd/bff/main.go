@@ -118,7 +118,7 @@ func main() {
 	oidcLogin.DB, oidcLogin.Audit = db, audit.Logger{Service: "bff", Version: version()}
 
 	// model: fake for bring-up, LiteLLM otherwise (DESIGN §17)
-	var m model.LLM = llm.Fake{}
+	newModel := func(string) model.LLM { return llm.Fake{} } // per agent: alias "" = the platform default
 	if envOr("LLM_PROVIDER", "litellm") == "litellm" {
 		cfg := llm.Config{BaseURL: mustEnv("LITELLM_URL"), APIKey: httpx.Getenv("LITELLM_API_KEY"), Model: envOr("LLM_MODEL", "agent-default")}
 		// P18: cross-provider fallback is off unless an external alias is named,
@@ -148,19 +148,22 @@ func main() {
 				})
 			}
 		}
-		m = llm.NewLiteLLM(cfg)
+		newModel = func(alias string) model.LLM {
+			c := cfg
+			if alias != "" {
+				c.Model = alias
+			}
+			return llm.NewLiteLLM(c)
+		}
 	}
-	log.Info("model", "name", m.Name())
+	log.Info("model", "name", newModel("").Name())
 
 	clients := bff.NewClients(mustEnv("GATEWAY_URL"), mustEnv("AUTHZ_URL"), httpx.Getenv("SERVICE_TOKEN"))
 	var sessions session.Service = session.InMemoryService() // tests / no DB
 	if db != nil {
 		sessions = bff.NewPGSessions(db) // chat schema: RLS-owned, append-only, audited
 	}
-	chat, err := bff.NewChat(m, clients, bff.DefaultAgents, sessions)
-	if err != nil {
-		fatal(log, "agents", err)
-	}
+	chat := bff.NewChat(newModel, clients, sessions)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })

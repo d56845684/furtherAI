@@ -178,7 +178,7 @@ def publish(report, kind, baseline, user):
     import datetime
     body = {"suite": os.path.splitext(os.path.basename(report["cases"]))[0], "kind": kind, "baseline": baseline,
             "ran_at": datetime.datetime.fromisoformat(report["at"]).astimezone().isoformat(),
-            "meta": {k: report[k] for k in ("agent", "judge", "repeat") if k in report}, "summary": report["summary"],
+            "meta": {k: report[k] for k in ("agent", "agent_version", "judge", "repeat") if k in report}, "summary": report["summary"],
             "results": [{k: r[k] for k in PUBLISH_KEYS if k in r} for r in report["results"]]}
     with http("POST", f"{BFF}/v1/admin/evals", body, {"Authorization": f"Bearer {token(user, user)}"}) as r:
         print(f"published → 管理後台「問答品質」 ({body['suite']} · {kind}{' · baseline' if baseline else ''}, id {json.load(r)['id']})")
@@ -277,7 +277,7 @@ def worker(a):
             out = os.path.join(d, "retrieval.json" if job["kind"] == "retrieval" else "report.json")
             if os.path.exists(out):
                 rep = json.load(open(out))
-                body = {"summary": rep["summary"], "meta": {k: rep[k] for k in ("agent", "judge", "repeat") if k in rep},
+                body = {"summary": rep["summary"], "meta": {k: rep[k] for k in ("agent", "agent_version", "judge", "repeat") if k in rep},
                         "results": [{k: r[k] for k in PUBLISH_KEYS if k in r} for r in rep["results"]]}
             else:
                 body = {"error": (p.stderr or p.stdout or "no report produced").strip()[-500:]}
@@ -401,6 +401,11 @@ def main():
 
     os.makedirs(a.out, exist_ok=True)
     report = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "cases": a.cases, "agent": a.agent, "judge": JUDGE, "repeat": a.repeat, "summary": summary, "results": results}
+    try:  # which version of the agent's definition (prompt, model…) answered: scores are only comparable within one
+        with http("GET", f"{BFF}/v1/agents", headers={"Authorization": f"Bearer {tok}"}) as r:
+            report["agent_version"] = next(x["version"] for x in json.load(r)["agents"] if x["id"] == a.agent)
+    except Exception:
+        pass
     json.dump(report, open(os.path.join(a.out, "report.json"), "w"), ensure_ascii=False, indent=1)
     md = markdown(summary, results, baseline)
     open(os.path.join(a.out, "report.md"), "w").write(md)

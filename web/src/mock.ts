@@ -181,16 +181,45 @@ window.fetch = async (input, init) => {
   if (path === '/v1/tools')
     return json({
       tools: [
-        { name: 'search_docs', description: '搜尋公司內部文件', action: 'read', risk: 'low', versions: [{ id: 'v1' }, { id: 'v2', description: '關鍵字搜尋' }] },
+        {
+          name: 'search_docs',
+          description: '搜尋公司內部文件',
+          action: 'read',
+          risk: 'low',
+          versions: [{ id: 'v1' }, { id: 'v2', description: '關鍵字搜尋' }],
+        },
         { name: 'search_terms', description: '查詢主題分類與指標', action: 'read', risk: 'low' },
         { name: 'refund_order', description: '退款', action: 'write', risk: 'high' },
       ],
     })
   if (path === '/v1/admin/tools')
     return json({
-      agents: { doc_assistant: [{ tool: 'search_docs', version: '' }, { tool: 'search_terms', version: '' }], mcp: [{ tool: 'search_docs', version: 'v2' }] },
+      agents: {
+        doc_assistant: [
+          { tool: 'search_docs', version: '' },
+          { tool: 'search_terms', version: '' },
+        ],
+        mcp: [{ tool: 'search_docs', version: 'v2' }],
+      },
       roles: { search_docs: ['sales_rep', 'hr_viewer'], search_terms: ['sales_rep'], refund_order: ['sales_rep'] },
     })
+  if (path === '/v1/admin/agents')
+    return json({
+      agents: [
+        {
+          id: 'doc_assistant',
+          description: '內部文件助理',
+          instruction: '你是公司內部文件助理。',
+          model: '',
+          max_turns: 0,
+          enabled: true,
+          version: 2,
+          updated_at: new Date().toISOString(),
+          updated_by: 'user:admin',
+        },
+      ],
+    })
+  if (path.endsWith('/versions')) return json({ versions: [] })
   if (path.startsWith('/v1/admin/agents/')) return json({ agent_id: 'x', tools: [] })
   if (path === '/v1/chats' && method === 'GET') return json({ chats })
   if (path === '/v1/chats' && method === 'POST') return json({ chat_id: 'c2', agent_id: 'doc_assistant' })

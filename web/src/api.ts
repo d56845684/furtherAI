@@ -40,6 +40,18 @@ export type Me = {
 export type Agent = { id: string; description: string; tools: string[] }
 export type ToolDef = { name: string; description: string; action: 'read' | 'write'; risk: 'low' | 'high'; versions?: { id: string; description?: string }[] }
 export type AgentTool = { tool: string; version: string }
+export type AgentAdmin = {
+  id: string
+  description: string
+  instruction: string
+  model: string
+  max_turns: number
+  enabled: boolean
+  version: number
+  reason?: string
+  updated_at: string
+  updated_by: string
+}
 export type ToolAdmin = { agents: Record<string, AgentTool[]>; roles: Record<string, string[]> }
 export type Approval = {
   id: string
@@ -224,7 +236,7 @@ export type EvalRun = {
   error?: string
   params: { repeat?: number }
   requested_by: string
-  meta: { agent?: string; judge?: string; repeat?: number; run_as?: string }
+  meta: { agent?: string; agent_version?: number; judge?: string; repeat?: number; run_as?: string }
   summary: Record<string, number | null>
   results?: EvalCase[]
   created_by: string

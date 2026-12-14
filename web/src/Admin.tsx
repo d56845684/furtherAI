@@ -8,13 +8,16 @@ import {
   Group,
   Modal,
   NativeSelect,
+  NumberInput,
   Paper,
   Pill,
   SegmentedControl,
   Stack,
+  Switch,
   Table,
   Tabs,
   Text,
+  Textarea,
   TextInput,
   Title,
 } from '@mantine/core'
@@ -35,7 +38,7 @@ import {
   type Permission,
   type Role,
   type Subject,
-  type Agent,
+  type AgentAdmin,
   type AgentTool,
   type ToolAdmin,
   type ToolDef,
@@ -241,59 +244,115 @@ function Tools({ guard }: { guard: Guard }) {
   )
 }
 
-// Agents: what each agent (and MCP) may call. Editing one agent opens its own
-// tool list — tick the tools, pick a version where a tool has several — and
-// saves the whole list with a reason.
+// Agents: the definition of each agent — description, prompt, model, tool-call
+// limit, enabled — plus what it may call. Saving makes a new version; 歷史
+// shows every version and can roll back to one (which saves it as the newest).
+// MCP is not an agent: it only has a tool list.
+const MCP = 'mcp'
+type AgentEdit = { isNew: boolean; a: AgentAdmin; picked: Record<string, string>; reason: string } // picked: tool → version
+const blankAgent: AgentAdmin = { id: '', description: '', instruction: '', model: '', max_turns: 0, enabled: true, version: 0, updated_at: '', updated_by: '' }
 function Agents({ guard }: { guard: Guard }) {
   const [catalog, setCatalog] = useState<ToolDef[]>([])
-  const [agents, setAgents] = useState<Agent[]>([])
+  const [agents, setAgents] = useState<AgentAdmin[]>([])
   const [lists, setLists] = useState<Record<string, AgentTool[]>>({})
-  const [edit, setEdit] = useState<{ agent: Agent; picked: Record<string, string>; reason: string } | null>(null) // picked: tool → version
+  const [edit, setEdit] = useState<AgentEdit | null>(null)
+  const [history, setHistory] = useState<{ id: string; versions: AgentAdmin[]; open: number | null } | null>(null)
   const load = () =>
     guard(async () => {
-      const [c, a, t] = await Promise.all([api.tools(), api.agents(), api.admin.get<ToolAdmin>('/v1/admin/tools')])
+      const [c, a, t] = await Promise.all([
+        api.tools(),
+        api.admin.get<{ agents: AgentAdmin[] }>('/v1/admin/agents'),
+        api.admin.get<ToolAdmin>('/v1/admin/tools'),
+      ])
       setCatalog(c.tools)
-      setAgents([...a.agents, { id: 'mcp', description: 'MCP 外部用戶端直接呼叫工具時的範圍', tools: [] }])
+      setAgents(a.agents)
       setLists(t.agents)
     })
   useEffect(() => void load(), [])
+  const open = (a: AgentAdmin, isNew = false) =>
+    setEdit({ isNew, a, picked: Object.fromEntries((lists[a.id] ?? []).map((t) => [t.tool, t.version])), reason: '' })
   const save = () =>
     guard(async () => {
       if (!edit) return
+      const { a, reason } = edit
+      if (a.id !== MCP) await api.admin.send('PUT', `/v1/admin/agents/${a.id}`, { ...a, reason })
       // tools that left the catalog stay as they are: this editor only changes what it shows
-      const kept = (lists[edit.agent.id] ?? []).filter((x) => !catalog.some((t) => t.name === x.tool))
+      const kept = (lists[a.id] ?? []).filter((x) => !catalog.some((t) => t.name === x.tool))
       const tools = [...kept, ...catalog.filter((t) => t.name in edit.picked).map((t) => ({ tool: t.name, version: edit.picked[t.name] }))]
-      await api.admin.send('PUT', `/v1/admin/agents/${edit.agent.id}/tools`, { tools, reason: edit.reason })
+      if (JSON.stringify(tools.map(pinned).sort()) !== JSON.stringify((lists[a.id] ?? []).map(pinned).sort()))
+        await api.admin.send('PUT', `/v1/admin/agents/${a.id}/tools`, { tools, reason })
       setEdit(null)
       await load()
     })
+  const showHistory = (id: string) =>
+    guard(async () => {
+      const r = await api.admin.get<{ versions: AgentAdmin[] }>(`/v1/admin/agents/${id}/versions`)
+      setHistory({ id, versions: r.versions, open: null })
+    })
+  const rollback = (v: AgentAdmin) =>
+    guard(async () => {
+      if (!history) return
+      const id = history.id
+      setHistory(null)
+      const f = await dialog.form({
+        title: `${id} 退回第 ${v.version} 版`,
+        body: `會以第 ${v.version} 版的內容存成最新版本；工具清單不變。`,
+        withReason: true,
+        confirmText: '退回',
+        fields: [],
+      })
+      if (!f) return
+      await api.admin.send('POST', `/v1/admin/agents/${id}/rollback`, { version: v.version, reason: f.reason })
+      await load()
+    })
+  const set = (patch: Partial<AgentAdmin>) => edit && setEdit({ ...edit, a: { ...edit.a, ...patch } })
+  const idOk = !edit?.isNew || (/^[a-z][a-z0-9_]{0,63}$/.test(edit.a.id) && edit.a.id !== MCP && !agents.some((x) => x.id === edit.a.id))
+  const canSave = !!edit && !!edit.reason.trim() && idOk && (edit.a.id === MCP || !!edit.a.instruction.trim())
+  const rows: AgentAdmin[] = [...agents, { ...blankAgent, id: MCP, description: 'MCP 外部用戶端直接呼叫工具時的範圍（不是 agent，只有工具清單）' }]
   return (
     <>
       <Paper p="md">
         <Group mb="sm">
           <Text fw={600}>Agent</Text>
           <MBadge color="gray">{agents.length}</MBadge>
-          <Text size="xs" c="dimmed">
-            每個 agent 可以呼叫的工具與版本。使用者仍要有該工具的角色授權，兩者都符合才用得到。
+          <Text size="xs" c="dimmed" style={{ flex: 1 }}>
+            提示詞、模型與工具都在這裡設定，儲存後對下一則訊息生效。使用者仍要有工具的角色授權才用得到。
           </Text>
+          <Button size="xs" onClick={() => open(blankAgent, true)}>
+            ＋ 新增 Agent
+          </Button>
         </Group>
         <Table verticalSpacing="sm">
           <Table.Thead>
             <Table.Tr>
               <Table.Th>Agent</Table.Th>
+              <Table.Th w={150}>模型</Table.Th>
               <Table.Th>可呼叫的工具</Table.Th>
-              <Table.Th w={90} />
+              <Table.Th w={130}>版本</Table.Th>
+              <Table.Th w={150} />
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
-            {agents.map((a) => (
-              <Table.Tr key={a.id}>
+            {rows.map((a) => (
+              <Table.Tr key={a.id} opacity={a.enabled ? 1 : 0.55}>
                 <Table.Td>
-                  <Text ff="monospace" fz="sm">
-                    {a.id}
-                  </Text>
+                  <Group gap={6}>
+                    <Text ff="monospace" fz="sm">
+                      {a.id}
+                    </Text>
+                    {!a.enabled && (
+                      <MBadge size="xs" color="gray">
+                        已停用
+                      </MBadge>
+                    )}
+                  </Group>
                   <Text size="xs" c="dimmed">
                     {a.description}
+                  </Text>
+                </Table.Td>
+                <Table.Td>
+                  <Text size="sm" c={a.model ? undefined : 'dimmed'}>
+                    {a.id === MCP ? '—' : a.model || '平台預設'}
                   </Text>
                 </Table.Td>
                 <Table.Td>
@@ -308,23 +367,93 @@ function Agents({ guard }: { guard: Guard }) {
                     )}
                   </Pill.Group>
                 </Table.Td>
+                <Table.Td title={a.updated_by}>
+                  {a.id !== MCP && (
+                    <Text size="sm">
+                      v{a.version}
+                      <Text span size="xs" c="dimmed">
+                        {' '}
+                        {when(a.updated_at)}
+                      </Text>
+                    </Text>
+                  )}
+                </Table.Td>
                 <Table.Td>
-                  <Button
-                    size="xs"
-                    variant="default"
-                    onClick={() => setEdit({ agent: a, picked: Object.fromEntries((lists[a.id] ?? []).map((t) => [t.tool, t.version])), reason: '' })}
-                  >
-                    編輯
-                  </Button>
+                  <Group gap={6} justify="flex-end" wrap="nowrap">
+                    {a.id !== MCP && (
+                      <Button size="xs" variant="subtle" onClick={() => showHistory(a.id)}>
+                        歷史
+                      </Button>
+                    )}
+                    <Button size="xs" variant="default" onClick={() => open(a)}>
+                      編輯
+                    </Button>
+                  </Group>
                 </Table.Td>
               </Table.Tr>
             ))}
           </Table.Tbody>
         </Table>
       </Paper>
-      <Modal opened={!!edit} onClose={() => setEdit(null)} title={edit ? `${edit.agent.id} 的工具` : ''} size="lg">
+      <Modal opened={!!edit} onClose={() => setEdit(null)} title={edit ? (edit.isNew ? '新增 Agent' : `編輯 ${edit.a.id}`) : ''} size="xl">
         {edit && (
           <Stack gap="sm">
+            {edit.isNew && (
+              <TextInput
+                label="id"
+                required
+                placeholder="hr_assistant"
+                description="小寫英數與底線，建立後不能改"
+                error={edit.a.id && !idOk ? '格式不符或已存在' : undefined}
+                value={edit.a.id}
+                onChange={(e) => set({ id: e.currentTarget.value })}
+              />
+            )}
+            {edit.a.id !== MCP && (
+              <>
+                <TextInput
+                  label="說明"
+                  placeholder="使用者在選單看到的名稱"
+                  value={edit.a.description}
+                  onChange={(e) => set({ description: e.currentTarget.value })}
+                />
+                <Textarea
+                  label="提示詞"
+                  required
+                  autosize
+                  minRows={6}
+                  maxRows={16}
+                  description="給模型的工作指示；不會顯示給使用者"
+                  value={edit.a.instruction}
+                  onChange={(e) => set({ instruction: e.currentTarget.value })}
+                />
+                <Group grow align="flex-start">
+                  <TextInput
+                    label="模型"
+                    placeholder="平台預設"
+                    description="LiteLLM 別名，例如 agent-fast；留空用平台預設"
+                    value={edit.a.model}
+                    onChange={(e) => set({ model: e.currentTarget.value.trim() })}
+                  />
+                  <NumberInput
+                    label="工具呼叫上限"
+                    description="每次回答最多呼叫幾次工具；0 = 平台預設"
+                    min={0}
+                    max={50}
+                    value={edit.a.max_turns}
+                    onChange={(v) => set({ max_turns: Number(v) || 0 })}
+                  />
+                </Group>
+                <Switch
+                  label="啟用（停用後不出現在選單，既有對話無法繼續）"
+                  checked={edit.a.enabled}
+                  onChange={(e) => set({ enabled: e.currentTarget.checked })}
+                />
+              </>
+            )}
+            <Text size="sm" fw={500}>
+              可呼叫的工具
+            </Text>
             {catalog.map((t) => {
               const on = t.name in edit.picked
               return (
@@ -351,7 +480,7 @@ function Agents({ guard }: { guard: Guard }) {
                       </>
                     }
                     description={
-                      <Text size="xs" c="dimmed" lineClamp={2}>
+                      <Text size="xs" c="dimmed" lineClamp={1}>
                         {t.description}
                       </Text>
                     }
@@ -372,7 +501,7 @@ function Agents({ guard }: { guard: Guard }) {
             <TextInput
               label="變更理由"
               required
-              placeholder="會寫進稽核紀錄"
+              placeholder="會寫進稽核紀錄與版本歷史"
               value={edit.reason}
               onChange={(e) => setEdit({ ...edit, reason: e.currentTarget.value })}
             />
@@ -380,10 +509,43 @@ function Agents({ guard }: { guard: Guard }) {
               <Button variant="default" onClick={() => setEdit(null)}>
                 取消
               </Button>
-              <Button disabled={!edit.reason.trim()} onClick={save}>
-                儲存
+              <Button disabled={!canSave} onClick={save}>
+                {edit.a.id === MCP || edit.isNew ? '儲存' : `儲存為 v${edit.a.version + 1}`}
               </Button>
             </Group>
+          </Stack>
+        )}
+      </Modal>
+      <Modal opened={!!history} onClose={() => setHistory(null)} title={history ? `${history.id} 的版本歷史` : ''} size="xl">
+        {history && (
+          <Stack gap="xs">
+            {history.versions.map((v, i) => (
+              <Paper key={v.version} p="sm" withBorder>
+                <Group gap="sm" wrap="nowrap">
+                  <MBadge color={i === 0 ? 'dark' : 'gray'}>v{v.version}</MBadge>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <Text size="sm">{v.reason || '（沒有理由）'}</Text>
+                    <Text size="xs" c="dimmed">
+                      {when(v.updated_at)} · {v.updated_by} · 模型 {v.model || '平台預設'} · 上限 {v.max_turns || '預設'}
+                      {v.enabled ? '' : ' · 停用'}
+                    </Text>
+                  </div>
+                  <Button size="xs" variant="subtle" onClick={() => setHistory({ ...history, open: history.open === v.version ? null : v.version })}>
+                    {history.open === v.version ? '收合' : '看提示詞'}
+                  </Button>
+                  {i > 0 && (
+                    <Button size="xs" variant="default" onClick={() => rollback(v)}>
+                      退回此版
+                    </Button>
+                  )}
+                </Group>
+                {history.open === v.version && (
+                  <Code block mt="xs" style={{ whiteSpace: 'pre-wrap' }}>
+                    {v.instruction}
+                  </Code>
+                )}
+              </Paper>
+            ))}
           </Stack>
         )}
       </Modal>
@@ -1479,7 +1641,9 @@ function Quality({ guard }: { guard: Guard }) {
           <Stack gap="sm">
             <Group justify="space-between">
               <Text size="sm" c="dimmed">
-                {answer ? `agent ${sel.run.meta.agent ?? '?'} · 評審 ${sel.run.meta.judge ?? '?'}` : '不經模型：題目直接送 search_docs，看標註文件排第幾'}
+                {answer
+                  ? `agent ${sel.run.meta.agent ?? '?'}${sel.run.meta.agent_version ? ' v' + sel.run.meta.agent_version : ''} · 評審 ${sel.run.meta.judge ?? '?'}`
+                  : '不經模型：題目直接送 search_docs，看標註文件排第幾'}
                 {sel.run.meta.run_as ? ` · 提問身分 ${short(sel.run.meta.run_as, 12)}` : ''}
                 {answer && sel.run.summary.cost_usd != null
                   ? ` · 花費 ${usd(sel.run.summary.cost_usd)}（助理 ${sel.run.summary.tokens_in}/${sel.run.summary.tokens_out}、評審 ${sel.run.summary.judge_tokens_in}/${sel.run.summary.judge_tokens_out} tokens）`
