@@ -71,3 +71,24 @@ func TestScoreLLM(t *testing.T) {
 		t.Error("confidential text reached the scorer unmasked")
 	}
 }
+
+func TestScoreJEV(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Questions map[string]json.RawMessage `json:"questions"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		answers := map[string]any{}
+		for k := range req.Questions {
+			answers[k] = map[string]any{"type": "noul", "noul": 0.25}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers, "usage": map[string]any{"input_tokens": 50, "cost": 0.001}})
+	}))
+	defer srv.Close()
+	g := SAG{JevURL: srv.URL, JevKey: "k", JevModel: "m", HTTP: srv.Client()}
+	cands := make([]sagPassage, jevBatch+1) // two requests
+	scores, u, err := g.scoreJEV(context.Background(), "q", nil, cands)
+	if err != nil || len(scores) != jevBatch+1 || scores[0] != 0.25 || scores[jevBatch] != 0.25 || u.Requests != 2 || u.Cost != 0.002 {
+		t.Fatalf("scores[0] = %v, usage = %+v, err = %v", scores[0], u, err)
+	}
+}

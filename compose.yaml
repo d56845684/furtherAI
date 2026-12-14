@@ -137,6 +137,8 @@ services:
       DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
       SEARCH_LEX_WEIGHT: ${SEARCH_LEX_WEIGHT:-}   # P23 hybrid retrieval: lexical boost in cosine-distance units; empty = built-in default, 0 = vectors only
       SAG_SCORE_MODEL: ${SAG_SCORE_MODEL:-}       # search_evidence (SAG2-style retrieval): LiteLLM alias that scores passages; empty = agent-fast
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}  # set = search_evidence scores with the JEV decision model (external; only public/internal passages are sent) instead of SAG_SCORE_MODEL
+      JEV_MODEL: ${JEV_MODEL:-}
       SAG_CANDIDATES: ${SAG_CANDIDATES:-}         # passages scored per round (default 60)
       SAG_SEEDS: ${SAG_SEEDS:-}                   # best passages whose terms drive the next round (default 6)
       SAG_HOPS: ${SAG_HOPS:-}                     # expansion rounds, 0–2 (default 1)
