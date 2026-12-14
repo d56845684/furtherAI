@@ -49,8 +49,9 @@ type Invocation struct {
 type Result struct {
 	Data        any
 	ResourceIDs []string
-	Masked      int // P17: tokens the handler already masked (per-document levels)
-	Withheld    int // P17: items whose content the handler withheld (restricted documents)
+	Masked      int            // P17: tokens the handler already masked (per-document levels)
+	Withheld    int            // P17: items whose content the handler withheld (restricted documents)
+	Details     map[string]any // handler-specific facts for the audit event (details.run), e.g. what a search spent on scoring
 }
 
 type Handler func(ctx context.Context, tx pgx.Tx, in Invocation) (Result, error)
@@ -211,6 +212,9 @@ func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID st
 	}
 	if ver.ID != "" {
 		ev.Details["version"] = ver.ID
+	}
+	if res.Details != nil {
+		ev.Details["run"] = res.Details
 	}
 	if runErr != nil {
 		ev.Outcome, ev.ReasonCode = audit.OutcomeFailed, CodeToolFailed

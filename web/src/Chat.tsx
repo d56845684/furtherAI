@@ -38,6 +38,7 @@ const toolLabel: Record<string, string> = {
   run_metric: '執行指標',
   refund_order: '退款',
   search_docs: '搜尋文件',
+  search_evidence: '追查證據',
 }
 const toolIcon: Record<string, typeof Wrench> = {
   query_orders: Receipt,
@@ -45,6 +46,7 @@ const toolIcon: Record<string, typeof Wrench> = {
   run_metric: BarChart3,
   refund_order: Undo2,
   search_docs: Search,
+  search_evidence: Search,
 }
 const agentLabel: Record<string, string> = { ops_assistant: '營運助理', doc_assistant: '文件助理' }
 
@@ -177,7 +179,7 @@ export default function Chat({ chatId, onTurnDone, onMenu }: { chatId: string; o
               const parts = [...(m.content as readonly Part[])]
               for (let i = parts.length - 1; i >= 0; i--) {
                 const p = parts[i]
-                if (p.type === 'tool-call' && p.toolName === 'search_docs') {
+                if (p.type === 'tool-call' && (p.toolName === 'search_docs' || p.toolName === 'search_evidence')) {
                   const r = (p.result ?? {}) as ToolResult
                   const cites = r.citations ?? []
                   if (!cites.some((c) => c.doc_id === d.doc_id))
@@ -387,7 +389,7 @@ function AssistantMessage() {
     <MessagePrimitive.Root className="aui-msg assistant">
       {thinking && <Loader type="dots" size="sm" color="gray" />}
       <MessagePrimitive.Parts
-        components={{ Text: MarkdownText, tools: { by_name: { search_docs: SearchDocsTool, refund_order: ConfirmTool }, Fallback: ToolLine } }}
+        components={{ Text: MarkdownText, tools: { by_name: { search_docs: SearchDocsTool, search_evidence: SearchDocsTool, refund_order: ConfirmTool }, Fallback: ToolLine } }}
       />
       {status?.type === 'incomplete' && status.reason === 'error' && (
         <Text size="sm" c="red">

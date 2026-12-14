@@ -500,7 +500,7 @@ func toolResult(fr *genai.FunctionResponse) map[string]any {
 // citations extracts unique source documents from a search_docs result so
 // the UI can show them; the URL is fetched on click (docs/02-api §7).
 func citations(fr *genai.FunctionResponse) []map[string]any {
-	if fr.Name != "search_docs" {
+	if fr.Name != "search_docs" && fr.Name != "search_evidence" { // both return the same hit shape
 		return nil
 	}
 	rows, _ := fr.Response["result"].([]any)

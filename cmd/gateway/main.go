@@ -88,6 +88,9 @@ func main() {
 	}
 	svc.RegisterPlatform("search_docs", gateway.SearchDocs(emb))
 	svc.RegisterPlatform("search_terms", gateway.SearchTerms)
+	sag := gateway.SAG{BaseURL: httpx.Getenv("LITELLM_URL"), APIKey: httpx.Getenv("LITELLM_API_KEY"), ScoreModel: envOr("SAG_SCORE_MODEL", "agent-fast"),
+		Candidates: envInt(log, "SAG_CANDIDATES", 60), Seeds: envInt(log, "SAG_SEEDS", 6), Hops: envInt(log, "SAG_HOPS", 1), Terms: envInt(log, "SAG_TERMS", 12)}
+	svc.RegisterPlatform("search_evidence", sag.SearchEvidence())
 	if err := svc.Check(); err != nil {
 		fatal(log, "tool registry", err)
 	}
@@ -190,4 +193,17 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// envInt reads a non-negative integer knob; a bad value stops the deployment.
+func envInt(log *slog.Logger, name string, def int) int {
+	v := httpx.Getenv(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		fatal(log, name, errors.New("must be a non-negative integer"))
+	}
+	return n
 }

@@ -24,11 +24,12 @@ INSERT INTO authz.subject_roles VALUES ('$ALICE','sales_rep'), ('$BOB','hr_viewe
 INSERT INTO authz.role_permissions (role_id, tool, action) VALUES
   ('sales_rep','search_docs','read'), ('sales_rep','search_terms','read'), ('sales_rep','query_orders','read'), ('sales_rep','run_metric','read'), ('sales_rep','refund_order','write'),
   ('hr_viewer','search_docs','read'), ('hr_viewer','search_terms','read'),
+  ('sales_rep','search_evidence','read'), ('hr_viewer','search_evidence','read'), ('platform_admin','search_evidence','read'),
   ('platform_admin','search_docs','read'), ('platform_admin','search_terms','read'), ('platform_admin','query_orders','read'), ('platform_admin','run_metric','read')
   ON CONFLICT DO NOTHING;
 -- 'mcp' is the agent id bff uses for direct tool calls from MCP clients: what it declares is what MCP exposes
 INSERT INTO authz.agent_tools (agent_id, tool) VALUES ('doc_assistant','search_docs'), ('doc_assistant','search_terms'), ('ops_assistant','query_orders'), ('ops_assistant','refund_order'), ('ops_assistant','search_terms'), ('ops_assistant','run_metric'),
-  ('mcp','search_docs'), ('mcp','search_terms'), ('mcp','query_orders'), ('mcp','run_metric'), ('mcp','refund_order')
+  ('mcp','search_docs'), ('mcp','search_terms'), ('mcp','search_evidence'), ('mcp','query_orders'), ('mcp','run_metric'), ('mcp','refund_order')
   ON CONFLICT DO NOTHING;
 -- ontology: an entity node with two certified metrics over business.orders (RLS still applies when they run)
 INSERT INTO kb.concepts (tenant_id, id, parent_id, path, label, synonyms, description, kind, mapping, status, certified_by, certified_at) VALUES

@@ -136,6 +136,11 @@ services:
       <<: *go-env
       DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres
       SEARCH_LEX_WEIGHT: ${SEARCH_LEX_WEIGHT:-}   # P23 hybrid retrieval: lexical boost in cosine-distance units; empty = built-in default, 0 = vectors only
+      SAG_SCORE_MODEL: ${SAG_SCORE_MODEL:-}       # search_evidence (SAG2-style retrieval): LiteLLM alias that scores passages; empty = agent-fast
+      SAG_CANDIDATES: ${SAG_CANDIDATES:-}         # passages scored per round (default 60)
+      SAG_SEEDS: ${SAG_SEEDS:-}                   # best passages whose terms drive the next round (default 6)
+      SAG_HOPS: ${SAG_HOPS:-}                     # expansion rounds, 0–2 (default 1)
+      SAG_TERMS: ${SAG_TERMS:-}                   # expansion terms per round (default 12)
       BUSINESS_DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # prod: the business PG
       AUTHZ_URL: http://authz:8080
       OIDC_PROVIDERS: >-
