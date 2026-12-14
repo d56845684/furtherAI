@@ -304,3 +304,63 @@ func TestAgentsFromAuthz(t *testing.T) {
 		t.Fatalf("chat with a disabled agent: status %d", res.StatusCode)
 	}
 }
+
+// Drafting an agent with the model (P30): admins only, and only catalog tools survive.
+func TestAgentDraft(t *testing.T) {
+	var sentSystem string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/admin/agents": // authz: answers only a platform_admin
+			if r.Header.Get("Authorization") != "Bearer tok-admin" {
+				w.WriteHeader(403)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"agents": []AgentDef{{ID: "doc_assistant", Description: "docs"}}})
+		case "/v1/tools":
+			_ = json.NewEncoder(w).Encode(map[string]any{"tools": []ToolDef{{Name: "search_docs", Description: "搜尋文件", Risk: "low"}}})
+		case "/v1/chat/completions":
+			var req struct {
+				Messages []draftMsg `json:"messages"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			sentSystem = req.Messages[0].Content
+			answer := `{"reply":"草稿如下","draft":{"id":"hr_helper","description":"人資助理","instruction":"你是人資助理","max_turns":0,"tools":["search_docs","drop_tables"]}}`
+			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": answer}}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer backend.Close()
+	mux := http.NewServeMux()
+	d := &Drafter{BaseURL: backend.URL, Model: "m", HTTP: backend.Client()}
+	d.Routes(mux, NewClients(backend.URL, backend.URL, ""), RequireUser(fakeVerifier{"tok-admin": {Subject: "a", Tenant: "t1"}, "tok-alice": {Subject: "u", Tenant: "t1"}}, nil))
+	srv := httptest.NewServer(httpx.RequestID(mux))
+	defer srv.Close()
+	post := func(tok, body string) (int, draftReply) {
+		req, _ := http.NewRequest("POST", srv.URL+"/v1/admin/agents/draft", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out draftReply
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out
+	}
+	const ask = `{"messages":[{"role":"user","content":"我要一個回答人資問題的 agent"}]}`
+	if st, _ := post("tok-alice", ask); st != 403 {
+		t.Fatalf("non-admin: status %d", st)
+	}
+	if st, _ := post("tok-admin", `{"messages":[{"role":"system","content":"x"}]}`); st != 400 {
+		t.Fatalf("a system message from the browser: status %d", st)
+	}
+	st, out := post("tok-admin", ask)
+	if st != 200 || out.Draft == nil || out.Draft.ID != "hr_helper" || len(out.Draft.Tools) != 1 || out.Draft.Tools[0] != "search_docs" {
+		t.Fatalf("draft: %d %+v", st, out)
+	}
+	if !strings.Contains(sentSystem, "search_docs：搜尋文件") || !strings.Contains(sentSystem, "doc_assistant") {
+		t.Errorf("the model was not told the catalog and existing agents: %s", sentSystem)
+	}
+}

@@ -21,7 +21,7 @@ import {
   TextInput,
   Title,
 } from '@mantine/core'
-import { Compass, FileText, Gauge, KeyRound, Bot, ScrollText, Shield, Users, Wrench, type LucideIcon } from 'lucide-react'
+import { Compass, FileText, Gauge, KeyRound, Bot, ScrollText, Shield, Sparkles, Users, Wrench, type LucideIcon } from 'lucide-react'
 import {
   api,
   ApiError,
@@ -249,6 +249,8 @@ function Tools({ guard }: { guard: Guard }) {
 // shows every version and can roll back to one (which saves it as the newest).
 // MCP is not an agent: it only has a tool list.
 const MCP = 'mcp'
+type DraftMsg = { role: 'user' | 'assistant'; content: string }
+type AgentDraft = { id: string; description: string; instruction: string; max_turns: number; tools: string[] }
 type AgentEdit = { isNew: boolean; a: AgentAdmin; picked: Record<string, string>; reason: string } // picked: tool → version
 const blankAgent: AgentAdmin = { id: '', description: '', instruction: '', model: '', max_turns: 0, enabled: true, version: 0, updated_at: '', updated_by: '' }
 function Agents({ guard }: { guard: Guard }) {
@@ -257,6 +259,32 @@ function Agents({ guard }: { guard: Guard }) {
   const [lists, setLists] = useState<Record<string, AgentTool[]>>({})
   const [edit, setEdit] = useState<AgentEdit | null>(null)
   const [history, setHistory] = useState<{ id: string; versions: AgentAdmin[]; open: number | null } | null>(null)
+  // 用 AI 建立: a conversation that ends in a draft; the draft only fills the ordinary form below
+  const [ai, setAi] = useState<{ msgs: DraftMsg[]; draft: AgentDraft | null; text: string; busy: boolean } | null>(null)
+  const askAi = () =>
+    guard(async () => {
+      if (!ai || !ai.text.trim()) return
+      const msgs: DraftMsg[] = [...ai.msgs, { role: 'user', content: ai.text.trim() }]
+      setAi({ ...ai, msgs, text: '', busy: true })
+      try {
+        const r = await api.admin.send<{ reply: string; draft: AgentDraft | null }>('POST', '/v1/admin/agents/draft', { messages: msgs })
+        setAi({ msgs: [...msgs, { role: 'assistant', content: r.reply }], draft: r.draft ?? ai.draft, text: '', busy: false })
+      } catch (e) {
+        setAi({ ...ai, busy: false })
+        throw e
+      }
+    })
+  const useDraft = () => {
+    if (!ai?.draft) return
+    const d = ai.draft
+    setAi(null)
+    setEdit({
+      isNew: true,
+      a: { ...blankAgent, id: d.id, description: d.description, instruction: d.instruction, max_turns: d.max_turns },
+      picked: Object.fromEntries(d.tools.map((t) => [t, ''])),
+      reason: '',
+    })
+  }
   const load = () =>
     guard(async () => {
       const [c, a, t] = await Promise.all([
@@ -318,6 +346,9 @@ function Agents({ guard }: { guard: Guard }) {
           <Text size="xs" c="dimmed" style={{ flex: 1 }}>
             提示詞、模型與工具都在這裡設定，儲存後對下一則訊息生效。使用者仍要有工具的角色授權才用得到。
           </Text>
+          <Button size="xs" variant="default" leftSection={<Sparkles size={14} />} onClick={() => setAi({ msgs: [], draft: null, text: '', busy: false })}>
+            用 AI 建立
+          </Button>
           <Button size="xs" onClick={() => open(blankAgent, true)}>
             ＋ 新增 Agent
           </Button>
@@ -511,6 +542,82 @@ function Agents({ guard }: { guard: Guard }) {
               </Button>
               <Button disabled={!canSave} onClick={save}>
                 {edit.a.id === MCP || edit.isNew ? '儲存' : `儲存為 v${edit.a.version + 1}`}
+              </Button>
+            </Group>
+          </Stack>
+        )}
+      </Modal>
+      <Modal opened={!!ai} onClose={() => setAi(null)} title="用 AI 建立 Agent" size="lg">
+        {ai && (
+          <Stack gap="sm">
+            <Text size="xs" c="dimmed">
+              描述你想要的 agent（給誰用、回答什麼、不能做什麼），AI 會追問並產生草稿。草稿只會帶進建立表單，要你檢查、填理由並儲存後才會生效。
+            </Text>
+            {ai.msgs.map((m, i) => (
+              <Paper
+                key={i}
+                p="xs"
+                withBorder={m.role === 'assistant'}
+                bg={m.role === 'user' ? 'var(--mantine-color-default-hover)' : undefined}
+                ml={m.role === 'user' ? 60 : 0}
+                mr={m.role === 'user' ? 0 : 60}
+              >
+                <Text size="sm" style={{ whiteSpace: 'pre-wrap' }}>
+                  {m.content}
+                </Text>
+              </Paper>
+            ))}
+            {ai.busy && (
+              <Text size="xs" c="dimmed">
+                思考中…
+              </Text>
+            )}
+            {ai.draft && (
+              <Paper p="sm" withBorder>
+                <Group gap="xs" mb={4}>
+                  <MBadge color="dark">草稿</MBadge>
+                  <Text ff="monospace" fz="sm">
+                    {ai.draft.id}
+                  </Text>
+                  <Text size="sm" c="dimmed">
+                    {ai.draft.description}
+                  </Text>
+                </Group>
+                <Pill.Group mb={6}>
+                  {ai.draft.tools.map((t) => (
+                    <Pill key={t}>{t}</Pill>
+                  ))}
+                </Pill.Group>
+                <Code block style={{ whiteSpace: 'pre-wrap', maxHeight: 180, overflow: 'auto' }}>
+                  {ai.draft.instruction}
+                </Code>
+                <Group justify="flex-end" mt="xs">
+                  <Button size="xs" onClick={useDraft}>
+                    帶入建立表單
+                  </Button>
+                </Group>
+              </Paper>
+            )}
+            <Textarea
+              autosize
+              minRows={2}
+              maxRows={6}
+              placeholder={
+                ai.msgs.length ? '回答問題，或說要怎麼改草稿（⌘/Ctrl + Enter 送出）' : '例如：我要一個回答新進員工報到問題的助理，只查人資文件，不回答薪資'
+              }
+              value={ai.text}
+              disabled={ai.busy}
+              onChange={(e) => setAi({ ...ai, text: e.currentTarget.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void askAi()
+              }}
+            />
+            <Group justify="flex-end">
+              <Button variant="default" onClick={() => setAi(null)}>
+                關閉
+              </Button>
+              <Button disabled={ai.busy || !ai.text.trim()} onClick={askAi}>
+                送出
               </Button>
             </Group>
           </Stack>

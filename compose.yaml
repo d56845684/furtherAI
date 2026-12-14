@@ -166,6 +166,7 @@ services:
       PUBLIC_URL: http://localhost:${PORT_BFF:-20080}
       BFF_SIGNING_KEY_PEM: ${BFF_SIGNING_KEY_PEM:-}   # RSA PEM for API-key tokens; empty = ephemeral dev key
       LOGIN_OPTIONS: ${LOGIN_OPTIONS:-}                # login screen buttons, e.g. [{"id":"google","label":"Google"}]; id = Keycloak identity-provider alias (must be enabled in the realm)
+      AGENT_DRAFT_MODEL: ${AGENT_DRAFT_MODEL:-}        # P30: LiteLLM alias that drafts agents in the admin UI; empty = LLM_MODEL
       SESSION_IDLE_TTL: ${SESSION_IDLE_TTL:-2h}      # idle timeout on top of the 12h absolute session lifetime
       LLM_PROVIDER: ${LLM_PROVIDER:-litellm}          # fake | litellm
       WEB_DIR: /web                                    # built React app (Dockerfile web stage)

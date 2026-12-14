@@ -203,6 +203,7 @@ window.fetch = async (input, init) => {
       },
       roles: { search_docs: ['sales_rep', 'hr_viewer'], search_terms: ['sales_rep'], refund_order: ['sales_rep'] },
     })
+  if (path === '/v1/admin/agents/draft') return json({ reply: '這個 agent 主要給誰用？', draft: null })
   if (path === '/v1/admin/agents')
     return json({
       agents: [

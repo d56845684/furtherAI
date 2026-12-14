@@ -119,6 +119,7 @@ func main() {
 
 	// model: fake for bring-up, LiteLLM otherwise (DESIGN §17)
 	newModel := func(string) model.LLM { return llm.Fake{} } // per agent: alias "" = the platform default
+	drafter := &bff.Drafter{HTTP: &http.Client{Timeout: 90 * time.Second, Transport: otelx.Transport(nil)}}
 	if envOr("LLM_PROVIDER", "litellm") == "litellm" {
 		cfg := llm.Config{BaseURL: mustEnv("LITELLM_URL"), APIKey: httpx.Getenv("LITELLM_API_KEY"), Model: envOr("LLM_MODEL", "agent-default")}
 		// P18: cross-provider fallback is off unless an external alias is named,
@@ -148,6 +149,7 @@ func main() {
 				})
 			}
 		}
+		drafter.BaseURL, drafter.APIKey, drafter.Model = cfg.BaseURL, cfg.APIKey, envOr("AGENT_DRAFT_MODEL", cfg.Model)
 		newModel = func(alias string) model.LLM {
 			c := cfg
 			if alias != "" {
@@ -181,6 +183,7 @@ func main() {
 	issuer.Routes(mux)
 	oidcLogin.Routes(mux)
 	chat.Routes(mux, bff.RequireUser(verifier, oidcLogin))
+	drafter.Routes(mux, clients, bff.RequireUser(verifier, oidcLogin))
 	(&bff.MCP{Chat: chat}).Routes(mux, bff.RequireUser(verifier, oidcLogin))
 	bff.AdminProxy(mux, mustEnv("AUTHZ_URL"), bff.RequireUser(verifier, oidcLogin))
 	bff.GatewayProxy(mux, mustEnv("GATEWAY_URL"), httpx.Getenv("SERVICE_TOKEN"), bff.RequireUser(verifier, oidcLogin))
