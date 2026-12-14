@@ -62,8 +62,18 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 	t.Cleanup(func() {
+		// eval_runs is append-only for the service role, so its rows need the superuser connection to go away
+		if adminURL := os.Getenv("TEST_ADMIN_DATABASE_URL"); adminURL != "" {
+			if admin, err := pgx.Connect(context.Background(), adminURL); err == nil {
+				defer admin.Close(context.Background())
+				_ = audit.WithContext(context.Background(), admin, seed, func(tx pgx.Tx) error {
+					_, err := tx.Exec(context.Background(), `DELETE FROM authz.eval_runs WHERE tenant_id = $1`, tenant)
+					return err
+				})
+			}
+		}
 		_ = audit.WithContext(context.Background(), pool, seed, func(tx pgx.Tx) error {
-			for _, q := range []string{`DELETE FROM authz.eval_runs WHERE tenant_id = $1`, `DELETE FROM authz.eval_suites WHERE tenant_id = $1`,
+			for _, q := range []string{`DELETE FROM authz.eval_suites WHERE tenant_id = $1`,
 				`DELETE FROM kb.concepts WHERE tenant_id = $1`, `DELETE FROM authz.subjects WHERE tenant_id IN ($1, 'other_' || $1)`} {
 				_, _ = tx.Exec(context.Background(), q, tenant)
 			}
@@ -151,11 +161,12 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 		t.Fatalf("cases: %v", out)
 	}
 	expect("queue an unknown suite", 404, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "nope", "kind": "answer"})
+	expect("queue with a bad agent id", 400, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "s1", "kind": "answer", "agent": "Bad Agent"})
 	expect("queue with a bad repeat", 400, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "s1", "kind": "answer", "repeat": 9})
-	id := expect("queue", 201, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "s1", "kind": "answer", "repeat": 3})["id"].(string)
+	id := expect("queue", 201, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "s1", "kind": "answer", "repeat": 3, "agent": "hr_helper"})["id"].(string)
 	expect("baseline before it finished", 409, eva, "POST", "/v1/admin/evals/"+id+"/baseline", map[string]any{"baseline": true})
 	job := expect("claim", 200, eva, "POST", "/v1/admin/evals/claim", map[string]any{})
-	if job["id"] != id || job["kind"] != "answer" || !strings.Contains(job["csv"].(string), "q2,a2") || job["params"].(map[string]any)["repeat"] != float64(3) {
+	if job["id"] != id || job["kind"] != "answer" || !strings.Contains(job["csv"].(string), "q2,a2") || job["params"].(map[string]any)["repeat"] != float64(3) || job["params"].(map[string]any)["agent"] != "hr_helper" {
 		t.Fatalf("claimed job: %v", job)
 	}
 	expect("claim with an empty queue", 204, eva, "POST", "/v1/admin/evals/claim", map[string]any{})

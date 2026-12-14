@@ -130,6 +130,7 @@ func (s *Service) queueEval(w http.ResponseWriter, r *http.Request, sub Subject,
 		Kind     string `json:"kind"`
 		Repeat   int    `json:"repeat"`
 		Baseline bool   `json:"baseline"`
+		Agent    string `json:"agent"` // answer runs: which agent is asked; empty = the worker's default
 	}
 	if err := httpx.DecodeJSON(r, &b); err != nil {
 		return bad(http.StatusBadRequest, "validation.invalid_params", err.Error())
@@ -137,8 +138,8 @@ func (s *Service) queueEval(w http.ResponseWriter, r *http.Request, sub Subject,
 	if b.Repeat == 0 {
 		b.Repeat = 1
 	}
-	if (b.Kind != "answer" && b.Kind != "retrieval") || b.Repeat < 1 || b.Repeat > 5 {
-		return bad(http.StatusBadRequest, "validation.invalid_params", "kind must be answer|retrieval, repeat 1..5")
+	if (b.Kind != "answer" && b.Kind != "retrieval") || b.Repeat < 1 || b.Repeat > 5 || (b.Agent != "" && !toolNameRe.MatchString(b.Agent)) {
+		return bad(http.StatusBadRequest, "validation.invalid_params", "kind must be answer|retrieval, repeat 1..5, agent an agent id")
 	}
 	var exists bool
 	if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM authz.eval_suites WHERE tenant_id = $1 AND name = $2)`, sub.TenantID, b.Suite).Scan(&exists); err != nil {
@@ -158,8 +159,8 @@ func (s *Service) queueEval(w http.ResponseWriter, r *http.Request, sub Subject,
 	}
 	var id string
 	if err := tx.QueryRow(r.Context(), `INSERT INTO authz.eval_runs (tenant_id, suite, kind, ran_at, baseline, status, params, requested_by)
-		VALUES ($1, $2, $3, now(), $4, 'queued', jsonb_build_object('repeat', $5::int), $6) RETURNING id::text`,
-		sub.TenantID, b.Suite, b.Kind, b.Baseline, b.Repeat, "user:"+sub.ID).Scan(&id); err != nil {
+		VALUES ($1, $2, $3, now(), $4, 'queued', jsonb_strip_nulls(jsonb_build_object('repeat', $5::int, 'agent', nullif($7, ''))), $6) RETURNING id::text`,
+		sub.TenantID, b.Suite, b.Kind, b.Baseline, b.Repeat, "user:"+sub.ID, b.Agent).Scan(&id); err != nil {
 		return err
 	}
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"id": id})

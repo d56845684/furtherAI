@@ -234,7 +234,7 @@ export type EvalRun = {
   baseline: boolean
   status: 'queued' | 'running' | 'done' | 'failed'
   error?: string
-  params: { repeat?: number }
+  params: { repeat?: number; agent?: string }
   requested_by: string
   meta: { agent?: string; agent_version?: number; judge?: string; repeat?: number; run_as?: string }
   summary: Record<string, number | null>

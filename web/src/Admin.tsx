@@ -257,6 +257,7 @@ function Agents({ guard }: { guard: Guard }) {
   const [catalog, setCatalog] = useState<ToolDef[]>([])
   const [agents, setAgents] = useState<AgentAdmin[]>([])
   const [lists, setLists] = useState<Record<string, AgentTool[]>>({})
+  const [evals, setEvals] = useState<EvalList>({ items: [], suites: [], month_cost_usd: 0, budget_usd: 0 })
   const [edit, setEdit] = useState<AgentEdit | null>(null)
   const [history, setHistory] = useState<{ id: string; versions: AgentAdmin[]; open: number | null } | null>(null)
   // 用 AI 建立: a conversation that ends in a draft; the draft only fills the ordinary form below
@@ -287,14 +288,16 @@ function Agents({ guard }: { guard: Guard }) {
   }
   const load = () =>
     guard(async () => {
-      const [c, a, t] = await Promise.all([
+      const [c, a, t, e] = await Promise.all([
         api.tools(),
         api.admin.get<{ agents: AgentAdmin[] }>('/v1/admin/agents'),
         api.admin.get<ToolAdmin>('/v1/admin/tools'),
+        api.admin.get<EvalList>('/v1/admin/evals'),
       ])
       setCatalog(c.tools)
       setAgents(a.agents)
       setLists(t.agents)
+      setEvals(e)
     })
   useEffect(() => void load(), [])
   const open = (a: AgentAdmin, isNew = false) =>
@@ -333,6 +336,40 @@ function Agents({ guard }: { guard: Guard }) {
       await api.admin.send('POST', `/v1/admin/agents/${id}/rollback`, { version: v.version, reason: f.reason })
       await load()
     })
+  // answer-quality score of one agent version per suite (newest finished run wins; the list is newest first)
+  const scores = (id: string, version: number) => {
+    const out: Record<string, number> = {}
+    for (const r of evals.items) {
+      const m = r.summary.mean_score
+      if (r.kind === 'answer' && r.status === 'done' && r.meta.agent === id && r.meta.agent_version === version && !(r.suite in out) && m != null)
+        out[r.suite] = m
+    }
+    return out
+  }
+  const pending = (id: string) => evals.items.filter((r) => (r.status === 'queued' || r.status === 'running') && r.params.agent === id).length
+  const runEval = (a: AgentAdmin) =>
+    guard(async () => {
+      if (!evals.suites.length) throw new Error('還沒有題庫：先到「問答品質」分頁上傳')
+      const v = await dialog.form({
+        title: `評測 ${a.id} v${a.version}`,
+        body: '每題真的問一次這個 agent，再由評審模型打分，會花模型額度。跑完後分數會出現在「歷史」裡這一版旁邊，並和前一版比較。',
+        confirmText: '排入佇列',
+        fields: [
+          {
+            name: 'suites',
+            label: '題庫',
+            required: true,
+            defaultValue: evals.suites[0].name,
+            options: evals.suites.map((s) => ({ value: s.name, hint: `${s.cases} 題` })),
+          },
+          { name: 'repeat', label: '每題重複次數（1–5；取中位數降低雜訊）', defaultValue: '1', pattern: /^[1-5]$/ },
+        ],
+      })
+      if (!v) return
+      for (const suite of csv(v.suites))
+        await api.admin.send('POST', '/v1/admin/evals/queue', { suite, kind: 'answer', repeat: Number(v.repeat) || 1, agent: a.id })
+      await load()
+    })
   const set = (patch: Partial<AgentAdmin>) => edit && setEdit({ ...edit, a: { ...edit.a, ...patch } })
   const idOk = !edit?.isNew || (/^[a-z][a-z0-9_]{0,63}$/.test(edit.a.id) && edit.a.id !== MCP && !agents.some((x) => x.id === edit.a.id))
   const canSave = !!edit && !!edit.reason.trim() && idOk && (edit.a.id === MCP || !!edit.a.instruction.trim())
@@ -360,7 +397,7 @@ function Agents({ guard }: { guard: Guard }) {
               <Table.Th w={150}>模型</Table.Th>
               <Table.Th>可呼叫的工具</Table.Th>
               <Table.Th w={130}>版本</Table.Th>
-              <Table.Th w={150} />
+              <Table.Th w={220} />
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
@@ -412,9 +449,14 @@ function Agents({ guard }: { guard: Guard }) {
                 <Table.Td>
                   <Group gap={6} justify="flex-end" wrap="nowrap">
                     {a.id !== MCP && (
-                      <Button size="xs" variant="subtle" onClick={() => showHistory(a.id)}>
-                        歷史
-                      </Button>
+                      <>
+                        <Button size="xs" variant="subtle" disabled={!a.enabled} onClick={() => runEval(a)}>
+                          {pending(a.id) ? `評測中 ${pending(a.id)}` : '跑評測'}
+                        </Button>
+                        <Button size="xs" variant="subtle" onClick={() => showHistory(a.id)}>
+                          歷史
+                        </Button>
+                      </>
                     )}
                     <Button size="xs" variant="default" onClick={() => open(a)}>
                       編輯
@@ -636,6 +678,33 @@ function Agents({ guard }: { guard: Guard }) {
                       {when(v.updated_at)} · {v.updated_by} · 模型 {v.model || '平台預設'} · 上限 {v.max_turns || '預設'}
                       {v.enabled ? '' : ' · 停用'}
                     </Text>
+                    <Group gap={6} mt={4}>
+                      {Object.entries(scores(history.id, v.version)).map(([suite, score]) => {
+                        // compare with the nearest older version that has a score for the same suite
+                        const prev = history.versions
+                          .slice(i + 1)
+                          .map((o) => scores(history.id, o.version)[suite])
+                          .find((x) => x != null)
+                        const d = prev == null ? null : score - prev
+                        return (
+                          <MBadge
+                            key={suite}
+                            variant="light"
+                            tt="none"
+                            color={d != null && d <= -5 ? 'red' : d != null && d >= 5 ? 'green' : 'gray'}
+                            title="回答品質平均分；與前一個有分數的版本比較，差 5 分以上才標色"
+                          >
+                            {suite} {score.toFixed(1)}
+                            {d != null && ` (${d >= 0 ? '+' : ''}${d.toFixed(1)})`}
+                          </MBadge>
+                        )
+                      })}
+                      {!Object.keys(scores(history.id, v.version)).length && (
+                        <Text size="xs" c="dimmed">
+                          這一版還沒有評測
+                        </Text>
+                      )}
+                    </Group>
                   </div>
                   <Button size="xs" variant="subtle" onClick={() => setHistory({ ...history, open: history.open === v.version ? null : v.version })}>
                     {history.open === v.version ? '收合' : '看提示詞'}
@@ -1568,12 +1637,14 @@ function Quality({ guard }: { guard: Guard }) {
             ],
           },
           { name: 'repeat', label: '每題重複次數（1–5，回答品質用；取中位數降低雜訊）', defaultValue: '1', pattern: /^[1-5]$/ },
+          { name: 'agent', label: '要問的 agent（回答品質用；留空 = 文件助理）', placeholder: 'doc_assistant', pattern: /^[a-z][a-z0-9_]{0,63}$/ },
           { name: 'baseline', label: '存成基準線', defaultValue: '', options: [{ value: 'yes', label: '之後的評測都和這次比較' }] },
         ],
       })
       if (!v) return
       await api.admin.send('POST', '/v1/admin/evals/queue', {
         suite: s.name,
+        agent: v.agent,
         kind: csv(v.kind).includes('retrieval') ? 'retrieval' : 'answer',
         repeat: Number(v.repeat) || 1,
         baseline: v.baseline === 'yes',

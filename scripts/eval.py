@@ -270,7 +270,7 @@ def worker(a):
             path = os.path.join(d, job["suite"] + ".csv")
             open(path, "w", encoding="utf-8").write(job["csv"])
             cmd = [sys.executable, os.path.abspath(__file__), path, "--out", d, "--baseline", os.path.join(d, "none.json"),
-                   "--user", a.user, "--agent", a.agent, "--workers", str(a.workers), "--repeat", str(job["params"].get("repeat", 1))]
+                   "--user", a.user, "--agent", job["params"].get("agent") or a.agent, "--workers", str(a.workers), "--repeat", str(job["params"].get("repeat", 1))]
             if job["kind"] == "retrieval":
                 cmd.append("--retrieval")
             p = subprocess.run(cmd, capture_output=True, text=True)
