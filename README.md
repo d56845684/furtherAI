@@ -203,6 +203,7 @@ python3 scripts/eval.py deploy/eval/baseline-eval-sample.json --publish-file # �
 # 也可以不用命令列：管理後台「問答品質」上傳題庫 CSV → 按「跑評測」，由 compose 的 eval-worker 執行（需要 evaluator 或 platform_admin 角色）；
 # 每次回答評測會記錄 token 與花費，.env 設 EVAL_MONTHLY_BUDGET_USD 可定每月上限；正式環境給 worker 一把 EVAL_API_KEY（擁有者要有 evaluator 角色）
 python3 scripts/eval.py scripts/eval-sample.csv --retrieval                # 只量檢索：不經模型與評審，看標註的來源文件排第幾（R@k／AE@k），結果固定 → out/<stem>/retrieval.md
+python3 scripts/test_eval_worker.py                                         # 評測 worker 的自我檢查：用假的 bff 驗證領取、執行、回報，不需要任何服務
 ```
 
 ## 9. 開發
