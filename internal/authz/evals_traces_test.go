@@ -87,7 +87,7 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 	// what the gateway wrote to the audit log for the tool call of that turn (P37): version and the tool's own model cost
 	turnReq := httpx.NewUUID()
 	if err := audit.WithContext(ctx, pool, audit.ForUser(alice, tenant, nil, turnReq), func(tx pgx.Tx) error {
-		_, err := audit.Logger{Service: "gateway", Version: "test"}.Log(ctx, tx, audit.Event{Category: audit.CategoryAccess, Action: "tool.invoke", Outcome: audit.OutcomeSuccess,
+		_, err := audit.Logger{Service: "gateway", Version: "test"}.Log(ctx, tx, audit.Event{Category: audit.CategoryAccess, Action: "tool.invoke", Outcome: audit.OutcomeFailed,
 			Tool: "search_docs", Details: map[string]any{"version": "v2", "run": map[string]any{"cost_usd": 0.004}}})
 		return err
 	}); err != nil {
@@ -291,7 +291,7 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 	wantCost := "0.003"     // the two LLM steps
 	if svc.AuditDB != nil { // plus what the audit log says the tool spent, and which version ran
 		wantCost = "0.007"
-		if s1["version"] != "v2" || fmt.Sprintf("%.3f", turn["tool_cost_usd"]) != "0.004" {
+		if s1["status"] != "failed" || s1["version"] != "v2" || fmt.Sprintf("%.3f", turn["tool_cost_usd"]) != "0.004" {
 			t.Fatalf("tool step from the audit log: %v / %v", s1, turn)
 		}
 	}

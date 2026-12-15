@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"regexp"
@@ -69,6 +70,7 @@ type sagPassage struct {
 type sagUsage struct {
 	Requests, In, Out int
 	Cost              float64 // USD, when the scorer reports it (JEV)
+	Fallbacks         int     // scoring rounds that JEV failed and ScoreModel did instead
 }
 
 func (u *sagUsage) add(v sagUsage) {
@@ -76,6 +78,7 @@ func (u *sagUsage) add(v sagUsage) {
 	u.In += v.In
 	u.Out += v.Out
 	u.Cost += v.Cost
+	u.Fallbacks += v.Fallbacks
 }
 
 // forModel is the text a scoring model may see: restricted content never
@@ -104,7 +107,7 @@ func (g SAG) SearchEvidence() Handler {
 	if score == nil {
 		score = g.scoreLLM
 		if external {
-			score = g.scoreJEV
+			score = g.scoreJEVOrLLM
 		}
 	}
 	// scorable: may this passage's text be shown to the scorer?
@@ -197,6 +200,9 @@ func (g SAG) SearchEvidence() Handler {
 			"score_model": model, "input_tokens": usage.In, "output_tokens": usage.Out}
 		if usage.Cost > 0 {
 			res.Details["cost_usd"] = math.Round(usage.Cost*1e6) / 1e6
+		}
+		if usage.Fallbacks > 0 { // visible in the audit log: these results are the cheaper scorer's
+			res.Details["score_fallback"], res.Details["score_fallback_rounds"] = g.ScoreModel, usage.Fallbacks
 		}
 		return res, nil
 	}
@@ -527,6 +533,21 @@ const (
 	jevFalse = "The candidate is merely related background, refers to the wrong entity or relationship, or the useful fact occurs only in other context passages."
 	jevBatch = 25 // candidates per request
 )
+
+// scoreJEVOrLLM scores with JEV and, when JEV is unavailable (out of credit, down, timing out),
+// with ScoreModel instead: a worse ranking beats a search tool that fails every call.
+// ponytail: every round tries JEV first, so an outage costs one failed request per round; add a
+// cool-down if that request is slow to fail.
+func (g SAG) scoreJEVOrLLM(ctx context.Context, question string, evidence, cands []sagPassage) ([]float64, sagUsage, error) {
+	scores, u, err := g.scoreJEV(ctx, question, evidence, cands)
+	if err == nil || ctx.Err() != nil || g.ScoreModel == "" {
+		return scores, u, err
+	}
+	slog.Warn("search_evidence: JEV failed, scoring with the chat model", "err", err, "model", g.ScoreModel)
+	scores, u, err = g.scoreLLM(ctx, question, evidence, cands)
+	u.Fallbacks = 1
+	return scores, u, err
+}
 
 // scoreJEV asks the JEV decision model for one `noul` (0..1) per candidate.
 func (g SAG) scoreJEV(ctx context.Context, question string, evidence, cands []sagPassage) ([]float64, sagUsage, error) {

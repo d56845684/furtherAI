@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ikala/agent-platform/internal/audit"
 	"github.com/ikala/agent-platform/internal/dlp"
 	"github.com/ikala/agent-platform/internal/httpx"
 )
@@ -116,8 +117,8 @@ type traceStep struct {
 
 // toolRun is what the audit log knows about one tool call that the trace does not (P37).
 type toolRun struct {
-	tool, version string
-	cost          *float64 // models the tool itself called (search_evidence's scorer)
+	tool, version, outcome string
+	cost                   *float64 // models the tool itself called (search_evidence's scorer)
 }
 
 type turnTrace struct {
@@ -266,14 +267,14 @@ func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject
 					ids = append(ids, reqID(t))
 				}
 			}
-			rows, err := s.AuditDB.Query(ctx, `SELECT request_id::text, tool, COALESCE(details->>'version', ''), (details->'run'->>'cost_usd')::float8
-				FROM audit.events WHERE request_id = ANY($1::uuid[]) AND action = 'tool.invoke' AND tenant_id = $2 ORDER BY occurred_at, id`, ids, sub.TenantID)
+			rows, err := s.AuditDB.Query(ctx, `SELECT request_id::text, tool, COALESCE(details->>'version', ''), outcome, (details->'run'->>'cost_usd')::float8
+				FROM audit.events WHERE request_id = ANY($1::uuid[]) AND action IN ('tool.invoke', 'authz.denied') AND tool IS NOT NULL AND tenant_id = $2 ORDER BY occurred_at, id`, ids, sub.TenantID)
 			if err != nil {
 				return err
 			}
 			var id string
 			var tr toolRun
-			if _, err := pgx.ForEachRow(rows, []any{&id, &tr.tool, &tr.version, &tr.cost}, func() error { runs[id] = append(runs[id], tr); return nil }); err != nil {
+			if _, err := pgx.ForEachRow(rows, []any{&id, &tr.tool, &tr.version, &tr.outcome, &tr.cost}, func() error { runs[id] = append(runs[id], tr); return nil }); err != nil {
 				return err
 			}
 		}
@@ -324,10 +325,15 @@ func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject
 					if o.Level == "ERROR" {
 						st.Status = "error"
 					}
-					// ponytail: the k-th audit row of a tool is taken as its k-th span; a call refused before
-					// it ran has a span and no row, which shifts later calls of that tool in the same turn
+					// ponytail: the k-th audit row of a tool (ran, or refused by policy) is taken as its k-th span;
+					// a call stopped by a confirmation or a rate limit has a span and neither row, which shifts
+					// later calls of that tool in the same turn
 					if i := slices.IndexFunc(left, func(x toolRun) bool { return x.tool == o.Name }); i >= 0 {
 						st.Version, st.CostUSD = left[i].version, left[i].cost
+						// the tool span is "ok" whenever the HTTP call returned; what happened is in the audit log
+						if oc := left[i].outcome; oc != "" && oc != audit.OutcomeSuccess {
+							st.Status = oc
+						}
 						if c := left[i].cost; c != nil {
 							cost, priced = cost+*c, true
 							if tt.ToolCost == nil {

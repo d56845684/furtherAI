@@ -72,6 +72,28 @@ func TestScoreLLM(t *testing.T) {
 	}
 }
 
+// JEV out of credit (402): the chat model scores instead, and the usage says so.
+func TestScoreJEVFallsBack(t *testing.T) {
+	jev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusPaymentRequired) }))
+	defer jev.Close()
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"content": `{"scores":[{"id":1,"score":0.7}]}`}}},
+			"usage":   map[string]int{"prompt_tokens": 10, "completion_tokens": 1},
+		})
+	}))
+	defer llm.Close()
+	g := SAG{JevURL: jev.URL, JevKey: "k", JevModel: "j", BaseURL: llm.URL, ScoreModel: "m", HTTP: llm.Client()}
+	scores, u, err := g.scoreJEVOrLLM(context.Background(), "q", nil, []sagPassage{{Title: "a", Content: "x", Class: dlp.Internal}})
+	if err != nil || scores[0] != 0.7 || u.Fallbacks != 1 {
+		t.Fatalf("scores = %v, usage = %+v, err = %v", scores, u, err)
+	}
+	g.ScoreModel = "" // nothing to fall back to: the JEV error stands
+	if _, _, err := g.scoreJEVOrLLM(context.Background(), "q", nil, []sagPassage{{Title: "a", Content: "x", Class: dlp.Internal}}); err == nil {
+		t.Fatal("no fallback model, yet no error")
+	}
+}
+
 func TestScoreJEV(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
