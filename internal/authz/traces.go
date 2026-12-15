@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -110,6 +111,13 @@ type traceStep struct {
 	Args        string   `json:"args,omitempty"`
 	Status      string   `json:"status,omitempty"`
 	ResultChars int      `json:"result_chars,omitempty"`
+	Version     string   `json:"version,omitempty"` // tool: the version that ran, when it was not the default (from the audit log)
+}
+
+// toolRun is what the audit log knows about one tool call that the trace does not (P37).
+type toolRun struct {
+	tool, version string
+	cost          *float64 // models the tool itself called (search_evidence's scorer)
 }
 
 type turnTrace struct {
@@ -119,6 +127,9 @@ type turnTrace struct {
 	UserName   *string     `json:"user_name"`
 	ChatID     string      `json:"chat_id"`
 	AgentID    string      `json:"agent_id"`
+	AgentVer   int         `json:"agent_version,omitempty"`    // turns before P37 have none
+	Echo       bool        `json:"instruction_echo,omitempty"` // the answer repeated the agent's prompt (P32)
+	ToolCost   *float64    `json:"tool_cost_usd,omitempty"`    // part of cost_usd spent inside tools
 	StartedAt  time.Time   `json:"started_at"`
 	DurationMs int64       `json:"duration_ms"`
 	Model      string      `json:"model"`
@@ -155,45 +166,115 @@ func traceText(raw json.RawMessage, n int) string {
 	return v
 }
 
-// listTraces: the latest chat turns (?limit=, default 50, max 200; ?chat_id= one session).
+// listTraces: the latest chat turns (?limit=, default 50, max 200; ?chat_id= one session; ?agent= ?user_id= ?from= ?to= filters).
 func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
 	if s.Langfuse.URL == "" {
 		return bad(http.StatusServiceUnavailable, "observability.not_configured", "LANGFUSE_URL is not set")
 	}
-	limit, _, err := limitCursor(r)
+	limit, cursor, err := limitCursor(r)
 	if err != nil {
 		return err
+	}
+	var before time.Time // cursor = start time of the oldest turn already shown
+	if cursor != "" {
+		if before, err = time.Parse(time.RFC3339Nano, cursor); err != nil {
+			return bad(http.StatusBadRequest, "validation.invalid_params", "cursor is not one this endpoint returned")
+		}
 	}
 	if r.URL.Query().Get("limit") == "" || limit > 200 {
 		limit = 50
 	}
 	ctx := r.Context()
-	q := url.Values{"type": {"SPAN"}, "name": {"chat turn"}, "fields": {"core,basic,io"}, "limit": {fmt.Sprint(limit)}}
+	q := url.Values{"type": {"SPAN"}, "name": {"chat turn"}, "fields": {"core,basic,io,metadata"}, "limit": {fmt.Sprint(limit)}}
 	if c := r.URL.Query().Get("chat_id"); c != "" {
 		q.Set("sessionId", c)
+	}
+	// filters (P40): ?agent= ?user_id= ?from= ?to= (RFC 3339), all applied by Langfuse so pages stay full
+	agent, user := r.URL.Query().Get("agent"), r.URL.Query().Get("user_id")
+	if (agent != "" && !toolNameRe.MatchString(agent)) || (user != "" && !idRe.MatchString(user)) {
+		return bad(http.StatusBadRequest, "validation.invalid_params", "agent: an agent id; user_id: a subject id")
+	}
+	if agent != "" {
+		f, _ := json.Marshal([]map[string]any{{"type": "stringObject", "column": "metadata", "key": "attributes.agent.id", "operator": "=", "value": agent}})
+		q.Set("filter", string(f))
+	}
+	if user != "" {
+		q.Set("userId", user)
+	}
+	for k, name := range map[string]string{"from": "fromStartTime", "to": "toStartTime"} {
+		if v := r.URL.Query().Get(k); v != "" {
+			at, err := time.Parse(time.RFC3339, v)
+			if err != nil {
+				return bad(http.StatusBadRequest, "validation.invalid_params", k+" must be an RFC 3339 time")
+			}
+			if k == "to" && cursor != "" && before.Before(at) {
+				continue // the cursor is already further back than `to`
+			}
+			q.Set(name, at.UTC().Format(time.RFC3339Nano))
+		}
+	}
+	if cursor != "" && q.Get("toStartTime") == "" {
+		q.Set("toStartTime", before.UTC().Format(time.RFC3339Nano))
 	}
 	turns, err := s.Langfuse.list(ctx, q, limit)
 	if err != nil {
 		return bad(http.StatusBadGateway, "observability.unavailable", err.Error())
 	}
+	if len(turns) > limit {
+		turns = turns[:limit]
+	}
+	if cursor != "" { // whether Langfuse's upper bound is inclusive or not, a turn is never shown twice
+		turns = slices.DeleteFunc(turns, func(t lfObs) bool { return !t.Start.Before(before) })
+	}
+	var nextCursor *string
 	items := make([]turnTrace, 0, len(turns))
 	if len(turns) > 0 {
-		oldest := turns[0].Start
+		oldest, newest := turns[0].Start, turns[0].Start
 		for _, t := range turns {
 			if t.Start.Before(oldest) {
 				oldest = t.Start
 			}
+			if t.Start.After(newest) {
+				newest = t.Start
+			}
+		}
+		if len(turns) >= limit {
+			c := oldest.UTC().Format(time.RFC3339Nano)
+			nextCursor = &c
 		}
 		// every LLM and tool span since the oldest turn shown, grouped by trace
 		steps := map[string][]lfObs{}
 		for _, typ := range []string{"GENERATION", "TOOL", "AGENT"} {
 			obs, err := s.Langfuse.list(ctx, url.Values{"type": {typ}, "fields": {"core,basic,io,usage,model"}, "limit": {"1000"},
-				"fromStartTime": {oldest.Add(-time.Second).UTC().Format(time.RFC3339)}}, 5000)
+				"fromStartTime": {oldest.Add(-time.Second).UTC().Format(time.RFC3339)},
+				// ponytail: a turn's steps are assumed to start within 15 minutes of it; this keeps an old page from reading everything since
+				"toStartTime": {newest.Add(15 * time.Minute).UTC().Format(time.RFC3339)}}, 5000)
 			if err != nil {
 				return bad(http.StatusBadGateway, "observability.unavailable", err.Error())
 			}
 			for _, o := range obs {
 				steps[o.TraceID] = append(steps[o.TraceID], o)
+			}
+		}
+		// tool versions and tool-side model cost live in the audit log, joined by the turn's request id
+		reqID := func(t lfObs) string { v, _ := t.Metadata["attributes.request.id"].(string); return v }
+		runs := map[string][]toolRun{}
+		if s.AuditDB != nil {
+			ids := []string{}
+			for _, t := range turns {
+				if uuidRe.MatchString(reqID(t)) {
+					ids = append(ids, reqID(t))
+				}
+			}
+			rows, err := s.AuditDB.Query(ctx, `SELECT request_id::text, tool, COALESCE(details->>'version', ''), (details->'run'->>'cost_usd')::float8
+				FROM audit.events WHERE request_id = ANY($1::uuid[]) AND action = 'tool.invoke' AND tenant_id = $2 ORDER BY occurred_at, id`, ids, sub.TenantID)
+			if err != nil {
+				return err
+			}
+			var id string
+			var tr toolRun
+			if _, err := pgx.ForEachRow(rows, []any{&id, &tr.tool, &tr.version, &tr.cost}, func() error { runs[id] = append(runs[id], tr); return nil }); err != nil {
+				return err
 			}
 		}
 		names, foreign := map[string]*string{}, map[string]bool{}
@@ -216,6 +297,11 @@ func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject
 				continue
 			}
 			tt.UserName = names[t.UserID]
+			if v, ok := t.Metadata["attributes.agent.version"].(float64); ok {
+				tt.AgentVer = int(v)
+			}
+			tt.Echo, _ = t.Metadata["attributes.instruction_echo"].(bool)
+			left := runs[reqID(t)]
 			obs := steps[t.TraceID]
 			sort.Slice(obs, func(i, j int) bool { return obs[i].Start.Before(obs[j].Start) })
 			var cost float64
@@ -238,6 +324,19 @@ func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject
 					if o.Level == "ERROR" {
 						st.Status = "error"
 					}
+					// ponytail: the k-th audit row of a tool is taken as its k-th span; a call refused before
+					// it ran has a span and no row, which shifts later calls of that tool in the same turn
+					if i := slices.IndexFunc(left, func(x toolRun) bool { return x.tool == o.Name }); i >= 0 {
+						st.Version, st.CostUSD = left[i].version, left[i].cost
+						if c := left[i].cost; c != nil {
+							cost, priced = cost+*c, true
+							if tt.ToolCost == nil {
+								tt.ToolCost = new(float64)
+							}
+							*tt.ToolCost += *c
+						}
+						left = slices.Delete(left, i, i+1)
+					}
 					// the LLM step just before a run of tools is the one that asked for them
 					for i := len(tt.Steps) - 1; i >= 0; i-- {
 						if tt.Steps[i].Type == "llm" {
@@ -254,7 +353,7 @@ func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject
 			items = append(items, tt)
 		}
 	}
-	httpx.WriteJSON(w, 200, map[string]any{"items": items, "langfuse_url": s.Langfuse.PublicURL})
+	httpx.WriteJSON(w, 200, map[string]any{"items": items, "next_cursor": nextCursor, "langfuse_url": s.Langfuse.PublicURL})
 	return nil
 }
 

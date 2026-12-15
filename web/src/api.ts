@@ -243,8 +243,9 @@ export type EvalRun = {
   created_by: string
 }
 
-export type EvalSuite = { name: string; cases: number; updated_at: string }
-export type EvalList = { items: EvalRun[]; suites: EvalSuite[]; month_cost_usd: number; budget_usd: number }
+// agents: the agents this suite is for (empty = any); allow_roles: who sees and runs it (empty = everyone on the page)
+export type EvalSuite = { name: string; cases: number; updated_at: string; description: string; agents: string[]; allow_roles: string[] }
+export type EvalList = { items: EvalRun[]; next_cursor: string | null; month_cost_usd: number; budget_usd: number }
 
 export type Concept = Stamp & {
   id: string

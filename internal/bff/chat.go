@@ -482,6 +482,13 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 		attribute.String("request.id", httpx.RequestIDFrom(r.Context())),
 	))
 	defer span.End()
+	var def AgentDef // the version that answers this turn: the observability page shows it (P37)
+	if defs, err := c.agentDefs(ctx); err == nil {
+		if i := slices.IndexFunc(defs, func(d AgentDef) bool { return d.ID == agentID }); i >= 0 {
+			def = defs[i]
+			span.SetAttributes(attribute.Int("agent.version", def.Version))
+		}
+	}
 	if captureContent() {
 		span.SetAttributes(attribute.String("langfuse.trace.input", req.Text), attribute.String("langfuse.observation.input", req.Text))
 	}
@@ -574,14 +581,10 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 	done := map[string]any{"message_id": messageID, "finish_reason": finish, "usage": map[string]any{"input_tokens": usageIn, "output_tokens": usageOut}}
 	// #9 / P32: the text is already on the wire (streaming), so this cannot block it — it
 	// marks the turn, so evaluations fail it and the trace shows it. The judge model does not notice.
-	if defs, err := c.agentDefs(ctx); err == nil {
-		for _, d := range defs {
-			if d.ID == agentID && EchoesInstruction(d.Instruction, output.String()) {
-				done["instruction_echo"] = true
-				span.SetAttributes(attribute.Bool("instruction_echo", true))
-				slog.Warn("answer repeats the agent's instruction", "agent_id", agentID, "agent_version", d.Version, "request_id", httpx.RequestIDFrom(ctx))
-			}
-		}
+	if EchoesInstruction(def.Instruction, output.String()) {
+		done["instruction_echo"] = true
+		span.SetAttributes(attribute.Bool("instruction_echo", true))
+		slog.Warn("answer repeats the agent's instruction", "agent_id", agentID, "agent_version", def.Version, "request_id", httpx.RequestIDFrom(ctx))
 	}
 	sse.send("message.done", done)
 }

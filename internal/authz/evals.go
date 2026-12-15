@@ -75,6 +75,8 @@ func (s *Service) evalRoutes(mux *http.ServeMux, requireUser func(http.Handler) 
 	mux.Handle("POST /v1/admin/evals/{id}/result", ev(s.finishEval))     // worker: done / failed
 	mux.Handle("POST /v1/admin/evals/{id}/cancel", ev(s.cancelEval))     // UI: give up on a queued / stuck run
 	mux.Handle("POST /v1/admin/evals/{id}/baseline", ev(s.markBaseline)) // UI: this finished run is (no longer) the reference
+	mux.Handle("GET /v1/admin/eval-suites", ev(s.listSuites))
+	mux.Handle("GET /v1/admin/eval-suites/{name}", ev(s.getSuite))
 	mux.Handle("PUT /v1/admin/eval-suites/{name}", ev(s.putSuite))
 	mux.Handle("DELETE /v1/admin/eval-suites/{name}", ev(s.deleteSuite))
 }
@@ -141,12 +143,16 @@ func (s *Service) queueEval(w http.ResponseWriter, r *http.Request, sub Subject,
 	if (b.Kind != "answer" && b.Kind != "retrieval") || b.Repeat < 1 || b.Repeat > 5 || (b.Agent != "" && !toolNameRe.MatchString(b.Agent)) {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "kind must be answer|retrieval, repeat 1..5, agent an agent id")
 	}
-	var exists bool
-	if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM authz.eval_suites WHERE tenant_id = $1 AND name = $2)`, sub.TenantID, b.Suite).Scan(&exists); err != nil {
+	var linked []string
+	err := tx.QueryRow(r.Context(), `SELECT agents FROM authz.eval_suites WHERE tenant_id = $1 AND name = $4 AND `+suiteVisible, sub.TenantID, suiteAdmin(sub), orEmpty(sub.Roles), b.Suite).Scan(&linked)
+	if err == pgx.ErrNoRows {
+		return bad(http.StatusNotFound, "eval.suite_not_found", "upload the suite first")
+	}
+	if err != nil {
 		return err
 	}
-	if !exists {
-		return bad(http.StatusNotFound, "eval.suite_not_found", "upload the suite first")
+	if b.Agent != "" && len(linked) > 0 && !slices.Contains(linked, b.Agent) {
+		return bad(http.StatusBadRequest, "eval.suite_not_for_agent", "this suite is linked to other agents: "+strings.Join(linked, ", "))
 	}
 	if s.EvalBudgetUSD > 0 && b.Kind == "answer" {
 		spent, err := monthCost(r, tx, sub.TenantID)
@@ -257,19 +263,22 @@ func (s *Service) markBaseline(w http.ResponseWriter, r *http.Request, sub Subje
 	return nil
 }
 
+// listEvals: runs, newest first, paged (?limit=&cursor=; ?agent= only that agent's runs).
 func (s *Service) listEvals(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
-	rows, _ := tx.Query(r.Context(), `SELECT `+evalCols+` FROM authz.eval_runs WHERE tenant_id = $1 ORDER BY ran_at DESC LIMIT 300`, sub.TenantID)
-	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (evalRun, error) { return scanEval(row, false) })
+	limit, cursor, err := limitCursor(r)
 	if err != nil {
 		return err
 	}
-	type suite struct {
-		Name      string    `json:"name"`
-		Cases     int       `json:"cases"`
-		UpdatedAt time.Time `json:"updated_at"`
+	at, id, _ := strings.Cut(cursor, "|") // keyset over (ran_at, id)
+	if cursor != "" {
+		if _, err := time.Parse(time.RFC3339Nano, at); err != nil || !uuidRe.MatchString(id) {
+			return bad(http.StatusBadRequest, "validation.invalid_params", "cursor is not one this endpoint returned")
+		}
 	}
-	rows, _ = tx.Query(r.Context(), `SELECT name, cases, updated_at FROM authz.eval_suites WHERE tenant_id = $1 ORDER BY name`, sub.TenantID)
-	suites, err := pgx.CollectRows(rows, pgx.RowToStructByPos[suite])
+	rows, _ := tx.Query(r.Context(), `SELECT `+evalCols+` FROM authz.eval_runs r WHERE tenant_id = $1 AND `+runVisible+`
+		AND ($4 = '' OR (ran_at, id) < ($4::timestamptz, $5::uuid)) AND ($7 = '' OR COALESCE(meta->>'agent', params->>'agent') = $7)
+		ORDER BY ran_at DESC, id DESC LIMIT $6`, sub.TenantID, suiteAdmin(sub), orEmpty(sub.Roles), at, nullUUID(id), limit, r.URL.Query().Get("agent"))
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (evalRun, error) { return scanEval(row, false) })
 	if err != nil {
 		return err
 	}
@@ -277,18 +286,44 @@ func (s *Service) listEvals(w http.ResponseWriter, r *http.Request, sub Subject,
 	if err != nil {
 		return err
 	}
-	if items == nil {
-		items = []evalRun{}
+	httpx.WriteJSON(w, 200, map[string]any{"items": orEmpty(items), "month_cost_usd": spent, "budget_usd": s.EvalBudgetUSD,
+		"next_cursor": next(items, limit, func(e evalRun) string { return e.RanAt.UTC().Format(time.RFC3339Nano) + "|" + e.ID })})
+	return nil
+}
+
+func nullUUID(id string) *string {
+	if id == "" {
+		return nil
 	}
-	if suites == nil {
-		suites = []suite{}
+	return &id
+}
+
+// listSuites: the question sets the caller may see, by name, paged.
+func (s *Service) listSuites(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
+	limit, cursor, err := limitCursor(r)
+	if err != nil {
+		return err
 	}
-	httpx.WriteJSON(w, 200, map[string]any{"items": items, "suites": suites, "month_cost_usd": spent, "budget_usd": s.EvalBudgetUSD})
+	type suite struct {
+		Name        string    `json:"name"`
+		Cases       int       `json:"cases"`
+		UpdatedAt   time.Time `json:"updated_at"`
+		Description string    `json:"description"`
+		Agents      []string  `json:"agents"`      // empty = any agent
+		AllowRoles  []string  `json:"allow_roles"` // empty = everyone who may open this page
+	}
+	rows, _ := tx.Query(r.Context(), `SELECT name, cases, updated_at, description, agents, allow_roles FROM authz.eval_suites
+		WHERE tenant_id = $1 AND `+suiteVisible+` AND name > $4 ORDER BY name LIMIT $5`, sub.TenantID, suiteAdmin(sub), orEmpty(sub.Roles), cursor, limit)
+	suites, err := pgx.CollectRows(rows, pgx.RowToStructByPos[suite])
+	if err != nil {
+		return err
+	}
+	httpx.WriteJSON(w, 200, page[suite]{Items: orEmpty(suites), NextCursor: next(suites, limit, func(x suite) string { return x.Name })})
 	return nil
 }
 
 func (s *Service) getEval(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
-	e, err := scanEval(tx.QueryRow(r.Context(), `SELECT `+evalCols+`, results FROM authz.eval_runs WHERE tenant_id = $1 AND id::text = $2`, sub.TenantID, r.PathValue("id")), true)
+	e, err := scanEval(tx.QueryRow(r.Context(), `SELECT `+evalCols+`, results FROM authz.eval_runs r WHERE tenant_id = $1 AND id::text = $4 AND `+runVisible, sub.TenantID, suiteAdmin(sub), orEmpty(sub.Roles), r.PathValue("id")), true)
 	if err == pgx.ErrNoRows {
 		return bad(http.StatusNotFound, "eval.not_found", "no such eval run")
 	}
@@ -299,10 +334,37 @@ func (s *Service) getEval(w http.ResponseWriter, r *http.Request, sub Subject, t
 	return nil
 }
 
-// putSuite stores a question set. Same two CSV shapes scripts/eval.py reads.
+// A suite with allow_roles is seen, run and changed only by holders of one of those roles and by
+// platform_admin (P38); its runs follow it. $2 = caller is platform_admin, $3 = caller's roles.
+// The worker's claim/result calls are not filtered: it has to run whatever was queued.
+// ponytail: cancel and baseline go by run id alone — ids are random UUIDs a hidden list never shows.
+const suiteVisible = `($2 OR allow_roles = '{}' OR allow_roles && $3)`
+const runVisible = `NOT EXISTS (SELECT 1 FROM authz.eval_suites s WHERE s.tenant_id = r.tenant_id AND s.name = r.suite AND NOT ($2 OR s.allow_roles = '{}' OR s.allow_roles && $3))`
+
+func suiteAdmin(sub Subject) bool { return slices.Contains(sub.Roles, RoleAdmin) }
+
+// getSuite returns the questions themselves, for download.
+func (s *Service) getSuite(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
+	var csv string
+	err := tx.QueryRow(r.Context(), `SELECT csv FROM authz.eval_suites WHERE tenant_id = $1 AND name = $4 AND `+suiteVisible, sub.TenantID, suiteAdmin(sub), orEmpty(sub.Roles), r.PathValue("name")).Scan(&csv)
+	if err == pgx.ErrNoRows {
+		return bad(http.StatusNotFound, "eval.suite_not_found", "no such suite")
+	}
+	if err != nil {
+		return err
+	}
+	httpx.WriteJSON(w, 200, map[string]any{"name": r.PathValue("name"), "csv": csv})
+	return nil
+}
+
+// putSuite stores a question set (same two CSV shapes scripts/eval.py reads) and/or its settings.
+// Every field is optional on an existing suite: what is left out stays as it is.
 func (s *Service) putSuite(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
 	var b struct {
-		CSV string `json:"csv"`
+		CSV         string   `json:"csv"`
+		Description *string  `json:"description"`
+		Agents      []string `json:"agents"`
+		AllowRoles  []string `json:"allow_roles"`
 	}
 	if err := httpx.DecodeJSON(r, &b); err != nil {
 		return bad(http.StatusBadRequest, "validation.invalid_params", err.Error())
@@ -311,25 +373,52 @@ func (s *Service) putSuite(w http.ResponseWriter, r *http.Request, sub Subject, 
 	if !suiteNameRe.MatchString(name) {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "name: letters, digits, . _ - (1..120)")
 	}
-	rd := csv.NewReader(strings.NewReader(strings.TrimPrefix(b.CSV, "\xef\xbb\xbf")))
-	rd.FieldsPerRecord, rd.LazyQuotes = -1, true
-	recs, err := rd.ReadAll()
-	if err != nil || len(recs) < 2 {
-		return bad(http.StatusBadRequest, "validation.invalid_params", "csv: a header row and at least one case are required")
+	long := func(xs []string) bool {
+		return len(xs) > 50 || slices.ContainsFunc(xs, func(x string) bool { return x == "" || len(x) > 100 })
 	}
-	if h := recs[0]; !slices.Contains(h, "question") && !(slices.Contains(h, "TITLE") && slices.Contains(h, "EXPECTED_ANSWER")) {
-		return bad(http.StatusBadRequest, "validation.invalid_params", "csv header needs question,答案 or TITLE,EXPECTED_ANSWER")
+	if long(b.Agents) || long(b.AllowRoles) || (b.Description != nil && len(*b.Description) > 500) {
+		return bad(http.StatusBadRequest, "validation.invalid_params", "agents / allow_roles: at most 50 ids; description ≤ 500 bytes")
 	}
-	if _, err := tx.Exec(r.Context(), `INSERT INTO authz.eval_suites (tenant_id, name, csv, cases) VALUES ($1, $2, $3, $4)
-		ON CONFLICT (tenant_id, name) DO UPDATE SET csv = EXCLUDED.csv, cases = EXCLUDED.cases`, sub.TenantID, name, b.CSV, len(recs)-1); err != nil {
+	// a restricted suite can only be changed by someone who can see it; and nobody locks themselves out of it
+	var visible bool
+	err := tx.QueryRow(r.Context(), `SELECT `+suiteVisible+` FROM authz.eval_suites WHERE tenant_id = $1 AND name = $4 FOR UPDATE`, sub.TenantID, suiteAdmin(sub), orEmpty(sub.Roles), name).Scan(&visible)
+	exists := err == nil
+	switch {
+	case err != nil && err != pgx.ErrNoRows:
+		return err
+	case exists && !visible:
+		return bad(http.StatusNotFound, "eval.suite_not_found", "no such suite")
+	case !exists && b.CSV == "":
+		return bad(http.StatusNotFound, "eval.suite_not_found", "no such suite; upload its csv to create it")
+	case len(b.AllowRoles) > 0 && !suiteAdmin(sub) && !slices.ContainsFunc(b.AllowRoles, func(x string) bool { return slices.Contains(sub.Roles, x) }):
+		return bad(http.StatusBadRequest, "validation.invalid_params", "allow_roles must include one of your own roles")
+	}
+	cases := 0
+	if b.CSV != "" {
+		rd := csv.NewReader(strings.NewReader(strings.TrimPrefix(b.CSV, "\xef\xbb\xbf")))
+		rd.FieldsPerRecord, rd.LazyQuotes = -1, true
+		recs, err := rd.ReadAll()
+		if err != nil || len(recs) < 2 {
+			return bad(http.StatusBadRequest, "validation.invalid_params", "csv: a header row and at least one case are required")
+		}
+		if h := recs[0]; !slices.Contains(h, "question") && !(slices.Contains(h, "TITLE") && slices.Contains(h, "EXPECTED_ANSWER")) {
+			return bad(http.StatusBadRequest, "validation.invalid_params", "csv header needs question,答案 or TITLE,EXPECTED_ANSWER")
+		}
+		cases = len(recs) - 1
+	}
+	if err := tx.QueryRow(r.Context(), `INSERT INTO authz.eval_suites AS e (tenant_id, name, csv, cases, description, agents, allow_roles)
+		VALUES ($1, $2, $3, $4, COALESCE($5, ''), COALESCE($6::text[], '{}'), COALESCE($7::text[], '{}'))
+		ON CONFLICT (tenant_id, name) DO UPDATE SET csv = CASE WHEN $3 = '' THEN e.csv ELSE $3 END, cases = CASE WHEN $3 = '' THEN e.cases ELSE $4 END,
+			description = COALESCE($5, e.description), agents = COALESCE($6::text[], e.agents), allow_roles = COALESCE($7::text[], e.allow_roles)
+		RETURNING cases`, sub.TenantID, name, b.CSV, cases, b.Description, b.Agents, b.AllowRoles).Scan(&cases); err != nil {
 		return err
 	}
-	httpx.WriteJSON(w, 200, map[string]any{"name": name, "cases": len(recs) - 1})
+	httpx.WriteJSON(w, 200, map[string]any{"name": name, "cases": cases})
 	return nil
 }
 
 func (s *Service) deleteSuite(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
-	if _, err := tx.Exec(r.Context(), `DELETE FROM authz.eval_suites WHERE tenant_id = $1 AND name = $2`, sub.TenantID, r.PathValue("name")); err != nil {
+	if _, err := tx.Exec(r.Context(), `DELETE FROM authz.eval_suites WHERE tenant_id = $1 AND name = $4 AND `+suiteVisible, sub.TenantID, suiteAdmin(sub), orEmpty(sub.Roles), r.PathValue("name")); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent) // past runs keep their results

@@ -84,8 +84,18 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 	// --- a Langfuse that knows two turns: alice's (this tenant) and one of another tenant
 	t0 := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
 	at := func(ms int) string { return t0.Add(time.Duration(ms) * time.Millisecond).Format(time.RFC3339Nano) }
+	// what the gateway wrote to the audit log for the tool call of that turn (P37): version and the tool's own model cost
+	turnReq := httpx.NewUUID()
+	if err := audit.WithContext(ctx, pool, audit.ForUser(alice, tenant, nil, turnReq), func(tx pgx.Tx) error {
+		_, err := audit.Logger{Service: "gateway", Version: "test"}.Log(ctx, tx, audit.Event{Category: audit.CategoryAccess, Action: "tool.invoke", Outcome: audit.OutcomeSuccess,
+			Tool: "search_docs", Details: map[string]any{"version": "v2", "run": map[string]any{"cost_usd": 0.004}}})
+		return err
+	}); err != nil {
+		t.Fatalf("seed audit event: %v", err)
+	}
 	obs := []map[string]any{
-		{"id": "turn1", "traceId": "tr1", "type": "SPAN", "name": "chat turn", "userId": alice, "sessionId": "chat1", "projectId": "p", "startTime": at(0), "latency": 2.0, "input": `窗口電話 0912-345-678 是誰`},
+		{"id": "turn1", "traceId": "tr1", "type": "SPAN", "name": "chat turn", "userId": alice, "sessionId": "chat1", "projectId": "p", "startTime": at(0), "latency": 2.0, "input": `窗口電話 0912-345-678 是誰`,
+			"metadata": map[string]any{"attributes.request.id": turnReq, "attributes.agent.version": 4, "attributes.instruction_echo": true}},
 		{"id": "turn2", "traceId": "tr2", "type": "SPAN", "name": "chat turn", "userId": other, "sessionId": "chat2", "projectId": "p", "startTime": at(0), "latency": 1.0, "input": "別的租戶"},
 		{"id": "ag", "traceId": "tr1", "type": "AGENT", "name": "invoke_agent doc_assistant", "startTime": at(50), "latency": 1.9},
 		{"id": "g1", "traceId": "tr1", "type": "GENERATION", "model": "litellm/agent-default", "startTime": at(100), "latency": 0.5, "inputUsage": 100, "outputUsage": 10, "totalCost": 0.001},
@@ -95,12 +105,16 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 			"metadata": map[string]any{"attributes.url.full": "http://litellm:4000/v1/embeddings", "resourceAttributes.service.name": "gateway"}},
 		{"id": "c2", "traceId": "tr1", "type": "SPAN", "name": "db query", "parentObservationId": "c1", "startTime": at(720), "latency": 0.1},
 	}
+	var lastQuery interface{ Get(string) string } // of the last request for turns
 	lf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if u, p, _ := r.BasicAuth(); u != "pk" || p != "sk" {
 			w.WriteHeader(401)
 			return
 		}
 		q := r.URL.Query()
+		if q.Get("name") == "chat turn" {
+			lastQuery = q
+		}
 		var data []map[string]any
 		for _, o := range obs {
 			if (q.Get("type") == "" || q.Get("type") == o["type"]) && (q.Get("name") == "" || q.Get("name") == o["name"]) && (q.Get("traceId") == "" || q.Get("traceId") == o["traceId"]) {
@@ -112,6 +126,12 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 	defer lf.Close()
 
 	svc := &Service{DB: pool, Audit: audit.Logger{Service: "authz", Version: "test"}, Langfuse: Langfuse{URL: lf.URL, PublicKey: "pk", SecretKey: "sk", PublicURL: "http://lf"}}
+	if u := os.Getenv("TEST_AUDITOR_DATABASE_URL"); u != "" {
+		if svc.AuditDB, err = pgxpool.New(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(svc.AuditDB.Close)
+	}
 	mux := http.NewServeMux()
 	svc.AdminRoutes(mux, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -179,12 +199,50 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 	if got["status"] != "done" || got["baseline"] != true || len(got["results"].([]any)) != 1 || got["requested_by"] != "user:"+eva {
 		t.Fatalf("finished run: %v", got)
 	}
-	if list := expect("list", 200, eva, "GET", "/v1/admin/evals", nil); len(list["items"].([]any)) != 1 || list["month_cost_usd"] != 0.05 || len(list["suites"].([]any)) != 1 {
+	if list := expect("list", 200, eva, "GET", "/v1/admin/evals", nil); len(list["items"].([]any)) != 1 || list["month_cost_usd"] != 0.05 {
 		t.Fatalf("list: %v", list)
+	}
+
+	// --- suite settings (P38): linked agents, role scope, and paging of both lists
+	suites := func(as string) []any {
+		return expect("suites", 200, as, "GET", "/v1/admin/eval-suites", nil)["items"].([]any)
+	}
+	expect("settings without a csv keep the questions", 200, eva, "PUT", "/v1/admin/eval-suites/s1", map[string]any{"description": "人資題庫", "agents": []string{"hr_helper"}, "allow_roles": []string{"evaluator"}})
+	if s := suites(eva); len(s) != 1 || s[0].(map[string]any)["cases"] != float64(2) || s[0].(map[string]any)["description"] != "人資題庫" || s[0].(map[string]any)["agents"].([]any)[0] != "hr_helper" {
+		t.Fatalf("suite after settings: %v", s)
+	}
+	if out := expect("download", 200, eva, "GET", "/v1/admin/eval-suites/s1", nil); !strings.Contains(out["csv"].(string), "q2,a2") {
+		t.Fatalf("csv: %v", out)
+	}
+	expect("settings of a suite that does not exist", 404, eva, "PUT", "/v1/admin/eval-suites/nope", map[string]any{"description": "x"})
+	expect("queue for an agent the suite is not linked to", 400, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "s1", "kind": "answer", "agent": "other_agent"})
+	expect("locking yourself out", 400, eva, "PUT", "/v1/admin/eval-suites/s1", map[string]any{"allow_roles": []string{"someone_else"}})
+	expect("admin restricts the suite", 200, admin, "PUT", "/v1/admin/eval-suites/s1", map[string]any{"allow_roles": []string{"someone_else"}})
+	if len(suites(eva)) != 0 || len(suites(admin)) != 1 || len(expect("runs of a hidden suite", 200, eva, "GET", "/v1/admin/evals", nil)["items"].([]any)) != 0 {
+		t.Fatal("a restricted suite or its runs are visible to an evaluator without the role")
+	}
+	expect("hidden run", 404, eva, "GET", "/v1/admin/evals/"+id, nil)
+	expect("hidden suite: download", 404, eva, "GET", "/v1/admin/eval-suites/s1", nil)
+	expect("hidden suite: change", 404, eva, "PUT", "/v1/admin/eval-suites/s1", map[string]any{"description": "x"})
+	expect("hidden suite: queue", 404, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "s1", "kind": "retrieval"})
+	expect("hidden suite: delete does nothing", 204, eva, "DELETE", "/v1/admin/eval-suites/s1", nil)
+	expect("admin opens the suite again", 200, admin, "PUT", "/v1/admin/eval-suites/s1", map[string]any{"allow_roles": []string{}, "agents": []string{}})
+	if len(suites(eva)) != 1 {
+		t.Fatal("the suite did not come back (or a hidden delete went through)")
 	}
 	id2 := expect("queue another", 201, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "s1", "kind": "retrieval"})["id"].(string)
 	expect("cancel a queued run", 204, eva, "POST", "/v1/admin/evals/"+id2+"/cancel", map[string]any{})
 	expect("claim after cancel", 204, eva, "POST", "/v1/admin/evals/claim", map[string]any{})
+	p1 := expect("page 1", 200, eva, "GET", "/v1/admin/evals?limit=1", nil)
+	cur, _ := p1["next_cursor"].(string)
+	p2 := expect("page 2", 200, eva, "GET", "/v1/admin/evals?limit=1&cursor="+strings.ReplaceAll(cur, "+", "%2B"), nil)
+	if len(p1["items"].([]any)) != 1 || cur == "" || len(p2["items"].([]any)) != 1 || p2["items"].([]any)[0].(map[string]any)["id"] == p1["items"].([]any)[0].(map[string]any)["id"] {
+		t.Fatalf("paging: %v / %v", p1, p2)
+	}
+	expect("a made-up cursor", 400, eva, "GET", "/v1/admin/evals?cursor=x", nil)
+	if n := len(expect("runs of one agent", 200, eva, "GET", "/v1/admin/evals?agent=hr_helper", nil)["items"].([]any)); n != 1 {
+		t.Fatalf("agent filter: %d runs", n)
+	}
 	svc.EvalBudgetUSD = 0.01 // this month already cost 0.05
 	if out := expect("answer run over budget", 409, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "s1", "kind": "answer"}); out["reason_code"] != "eval.budget_exceeded" {
 		t.Fatalf("budget: %v", out)
@@ -225,14 +283,31 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 	turn := list[0].(map[string]any)
 	steps := turn["steps"].([]any)
 	if turn["trace_id"] != "tr1" || turn["agent_id"] != "doc_assistant" || turn["tokens_in"] != float64(300) || turn["tokens_out"] != float64(30) ||
-		fmt.Sprintf("%.3f", turn["cost_usd"]) != "0.003" || turn["duration_ms"] != float64(2000) || turn["question"] != "窗口電話 *** 是誰" ||
+		turn["agent_version"] != float64(4) || turn["instruction_echo"] != true || turn["duration_ms"] != float64(2000) || turn["question"] != "窗口電話 *** 是誰" ||
 		turn["trace_url"] != "http://lf/project/p/traces/tr1" || len(steps) != 3 {
 		t.Fatalf("turn: %v", turn)
 	}
 	s0, s1 := steps[0].(map[string]any), steps[1].(map[string]any)
+	wantCost := "0.003"     // the two LLM steps
+	if svc.AuditDB != nil { // plus what the audit log says the tool spent, and which version ran
+		wantCost = "0.007"
+		if s1["version"] != "v2" || fmt.Sprintf("%.3f", turn["tool_cost_usd"]) != "0.004" {
+			t.Fatalf("tool step from the audit log: %v / %v", s1, turn)
+		}
+	}
+	if got := fmt.Sprintf("%.3f", turn["cost_usd"]); got != wantCost {
+		t.Fatalf("cost %s, want %s", got, wantCost)
+	}
 	if s0["type"] != "llm" || s0["calls"].([]any)[0] != "search_docs" || s1["type"] != "tool" || s1["at_ms"] != float64(700) || s1["ms"] != float64(400) || s1["result_chars"] != float64(6) {
 		t.Fatalf("steps: %v", steps)
 	}
+	// filters go to Langfuse as its own parameters (P40)
+	expect("filtered", 200, dev, "GET", "/v1/admin/traces?agent=doc_assistant&user_id="+alice+"&from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z", nil)
+	if lastQuery.Get("userId") != alice || !strings.Contains(lastQuery.Get("filter"), `"value":"doc_assistant"`) || lastQuery.Get("fromStartTime") == "" || lastQuery.Get("toStartTime") == "" {
+		t.Fatalf("filters sent to Langfuse: %v", lastQuery)
+	}
+	expect("bad agent filter", 400, dev, "GET", "/v1/admin/traces?agent=Bad+Agent", nil)
+	expect("bad time filter", 400, dev, "GET", "/v1/admin/traces?from=yesterday", nil)
 	detail := expect("trace detail", 200, dev, "GET", "/v1/admin/traces/tr1", nil)["steps"].(map[string]any)
 	kids := detail["tool1"].([]any)
 	if len(detail) != 3 || len(kids) != 2 || len(detail["g1"].([]any)) != 0 {

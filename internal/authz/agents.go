@@ -2,9 +2,11 @@ package authz
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,7 +46,7 @@ func (s *Service) agentRoutes(mux *http.ServeMux, requireUser func(http.Handler)
 	// read by bff with the user's token to build runners; not proxied to browsers
 	// only the agents the caller may use: this is where visibility is enforced
 	mux.Handle("GET /v1/agents/defs", h("", s.listAgents))
-	mux.Handle("GET /v1/admin/agents", h(RoleAdmin, s.listAgents))
+	mux.Handle("GET /v1/admin/agents", h(RoleAdmin, s.listAgentsAdmin))
 	mux.Handle("PUT /v1/admin/agents/{agent_id}", h(RoleAdmin, s.putAgent))
 	mux.Handle("GET /v1/admin/agents/{agent_id}/versions", h(RoleAdmin, s.listAgentVersions))
 	mux.Handle("POST /v1/admin/agents/{agent_id}/rollback", h(RoleAdmin, s.rollbackAgent))
@@ -61,14 +63,41 @@ func (s *Service) listAgents(w http.ResponseWriter, r *http.Request, sub Subject
 	return nil
 }
 
-func (s *Service) listAgentVersions(w http.ResponseWriter, r *http.Request, _ Subject, tx pgx.Tx) error {
-	rows, _ := tx.Query(r.Context(), `SELECT agent_id, description, instruction, model, max_turns, enabled, version, reason, created_at, created_by, '{}'::text[]
-		FROM authz.agent_versions WHERE agent_id = $1 ORDER BY version DESC LIMIT 100`, r.PathValue("agent_id"))
+// listAgentsAdmin: every agent, by id, paged (?limit=&cursor=). Both keys are sent: "agents" is what
+// earlier clients read, "items"/"next_cursor" is the paging convention of the other admin lists.
+func (s *Service) listAgentsAdmin(w http.ResponseWriter, r *http.Request, _ Subject, tx pgx.Tx) error {
+	limit, cursor, err := limitCursor(r)
+	if err != nil {
+		return err
+	}
+	rows, _ := tx.Query(r.Context(), `SELECT `+agentCols+` FROM authz.agents WHERE id > $1 ORDER BY id LIMIT $2`, cursor, limit)
 	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Agent])
 	if err != nil {
 		return err
 	}
-	httpx.WriteJSON(w, 200, map[string]any{"versions": orEmpty(items)})
+	httpx.WriteJSON(w, 200, map[string]any{"agents": orEmpty(items), "items": orEmpty(items), "next_cursor": next(items, limit, func(a Agent) string { return a.ID })})
+	return nil
+}
+
+// listAgentVersions: newest first, paged (?limit=&cursor=, cursor = the last version returned).
+func (s *Service) listAgentVersions(w http.ResponseWriter, r *http.Request, _ Subject, tx pgx.Tx) error {
+	limit, cursor, err := limitCursor(r)
+	if err != nil {
+		return err
+	}
+	before := math.MaxInt32
+	if cursor != "" {
+		if before, err = strconv.Atoi(cursor); err != nil {
+			return bad(http.StatusBadRequest, "validation.invalid_params", "cursor is not one this endpoint returned")
+		}
+	}
+	rows, _ := tx.Query(r.Context(), `SELECT agent_id, description, instruction, model, max_turns, enabled, version, reason, created_at, created_by, '{}'::text[]
+		FROM authz.agent_versions WHERE agent_id = $1 AND version < $2 ORDER BY version DESC LIMIT $3`, r.PathValue("agent_id"), before, limit)
+	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Agent])
+	if err != nil {
+		return err
+	}
+	httpx.WriteJSON(w, 200, map[string]any{"versions": orEmpty(items), "items": orEmpty(items), "next_cursor": next(items, limit, func(a Agent) string { return strconv.Itoa(a.Version) })})
 	return nil
 }
 

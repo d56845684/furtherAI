@@ -104,7 +104,7 @@ func (d *Drafter) Routes(mux *http.ServeMux, c *Clients, requireUser func(http.H
 		var existing struct {
 			Agents []AgentDef `json:"agents"`
 		}
-		if err := c.get(ctx, c.AuthzURL+"/v1/admin/agents", token, &existing); err != nil {
+		if err := c.get(ctx, c.AuthzURL+"/v1/admin/agents?limit=500", token, &existing); err != nil {
 			httpx.WriteProblem(w, r, http.StatusForbidden, "authz.admin_required", "platform_admin required")
 			return
 		}

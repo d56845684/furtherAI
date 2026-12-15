@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from 'react'
-import { Alert, Badge, Box, Button, Code, Group, Modal, Paper, SimpleGrid, Stack, Table, Text, Title } from '@mantine/core'
+import { Alert, Badge, Box, Button, Code, Group, Modal, NativeSelect, Paper, SimpleGrid, Stack, Table, Text, TextInput, Title } from '@mantine/core'
 import { api, ApiError } from './api'
 
 // 可觀測性 (P24): our own view over Langfuse. Every chat turn is already exported as an OTel trace;
@@ -19,7 +19,9 @@ type Step = {
   args?: string
   status?: string
   result_chars?: number
+  version?: string // tool: the version that ran when it was not the default
 }
+const nowrap = { whiteSpace: 'nowrap' } as const
 type Trace = {
   trace_id: string
   trace_url?: string
@@ -27,6 +29,9 @@ type Trace = {
   user_name: string | null
   chat_id: string
   agent_id: string
+  agent_version?: number
+  instruction_echo?: boolean
+  tool_cost_usd?: number // part of cost_usd spent by models inside tools
   started_at: string
   duration_ms: number
   model: string
@@ -65,6 +70,10 @@ function Tile({ label, value, hint }: { label: string; value: string; hint?: str
 export default function Observe() {
   const [items, setItems] = useState<Trace[]>([])
   const [chat, setChat] = useState('')
+  // filters; from/to are datetime-local values (the browser's time zone)
+  const [f, setF] = useState({ agent: '', user: '', from: '', to: '' })
+  // every agent and user seen so far, so a filter that hides them does not also remove them from the pickers
+  const [known, setKnown] = useState<{ agents: string[]; users: Record<string, string> }>({ agents: [], users: {} })
   const [sel, setSel] = useState<Trace | null>(null)
   const [error, setError] = useState<string | null>(null)
   // what happened inside a step, fetched per trace the first time one of its steps is unfolded
@@ -83,31 +92,56 @@ export default function Observe() {
       setError(e instanceof ApiError ? `${e.problem.reason_code ?? e.problem.status}: ${e.problem.detail ?? ''}` : String(e))
     }
   }
-  const load = async () => {
+  const [cursor, setCursor] = useState<string | null>(null)
+  // more = append the next (older) page instead of starting over
+  const load = async (more = false) => {
     setError(null)
     try {
-      setItems((await api.admin.get<{ items: Trace[] }>(`/v1/admin/traces${chat ? `?chat_id=${encodeURIComponent(chat)}` : ''}`)).items)
+      const q = new URLSearchParams({ limit: '50' })
+      if (chat) q.set('chat_id', chat)
+      if (f.agent) q.set('agent', f.agent)
+      if (f.user) q.set('user_id', f.user)
+      if (f.from) q.set('from', new Date(f.from).toISOString())
+      if (f.to) q.set('to', new Date(f.to).toISOString())
+      if (more && cursor) q.set('cursor', cursor)
+      const r = await api.admin.get<{ items: Trace[]; next_cursor: string | null }>(`/v1/admin/traces?${q}`)
+      setItems(more ? [...items, ...r.items] : r.items)
+      setCursor(r.next_cursor)
+      setKnown((k) => ({
+        agents: [...new Set([...k.agents, ...r.items.map((t) => t.agent_id).filter(Boolean)])].sort(),
+        users: { ...k.users, ...Object.fromEntries(r.items.map((t) => [t.user_id, t.user_name ?? t.user_id.slice(0, 8)])) },
+      }))
     } catch (e) {
-      setError(e instanceof ApiError ? `${e.problem.reason_code ?? e.problem.status}: ${e.problem.detail ?? ''}（需要 developer 或 platform_admin 角色）` : String(e))
+      setError(
+        e instanceof ApiError ? `${e.problem.reason_code ?? e.problem.status}: ${e.problem.detail ?? ''}（需要 developer 或 platform_admin 角色）` : String(e),
+      )
     }
   }
-  useEffect(() => void load(), [chat])
+  useEffect(() => void load(), [chat, f])
+  useEffect(() => {
+    api.agents().then(
+      (r) => setKnown((k) => ({ ...k, agents: [...new Set([...k.agents, ...r.agents.map((a) => a.id)])].sort() })),
+      () => {},
+    )
+  }, [])
 
   const llm = (t: Trace) => t.steps.filter((s) => s.type === 'llm')
   const tools = (t: Trace) => t.steps.filter((s) => s.type === 'tool')
   const cost = items.reduce((a, t) => a + (t.cost_usd ?? 0), 0)
+  const toolCost = items.reduce((a, t) => a + (t.tool_cost_usd ?? 0), 0)
+  const echoes = items.filter((t) => t.instruction_echo).length
+  const ver = (s: Step) => (s.version ? `${s.name}@${s.version}` : s.name)
+  const agentOf = (t: Trace) => t.agent_id + (t.agent_version ? ` v${t.agent_version}` : '')
   // where the time and tokens go, per tool, over what is loaded
   const byTool = Object.entries(
-    items
-      .flatMap(tools)
-      .reduce<Record<string, { n: number; ms: number; chars: number; bad: number }>>((a, s) => {
-        const k = (a[s.name ?? '?'] ??= { n: 0, ms: 0, chars: 0, bad: 0 })
-        k.n++
-        k.ms += s.ms
-        k.chars += s.result_chars ?? 0
-        if (s.status !== 'ok') k.bad++
-        return a
-      }, {}),
+    items.flatMap(tools).reduce<Record<string, { n: number; ms: number; chars: number; bad: number }>>((a, s) => {
+      const k = (a[s.name ?? '?'] ??= { n: 0, ms: 0, chars: 0, bad: 0 })
+      k.n++
+      k.ms += s.ms
+      k.chars += s.result_chars ?? 0
+      if (s.status !== 'ok') k.bad++
+      return a
+    }, {}),
   ).sort((a, b) => b[1].ms - a[1].ms)
   const total = sel ? Math.max(sel.duration_ms, 1) : 1
 
@@ -126,13 +160,48 @@ export default function Observe() {
           </Button>
         </Group>
       </Group>
+      <Group gap="xs" align="flex-end">
+        <NativeSelect
+          size="xs"
+          label="助理"
+          value={f.agent}
+          onChange={(e) => setF({ ...f, agent: e.currentTarget.value })}
+          data={[{ value: '', label: '全部' }, ...known.agents]}
+        />
+        <NativeSelect
+          size="xs"
+          label="使用者"
+          value={f.user}
+          onChange={(e) => setF({ ...f, user: e.currentTarget.value })}
+          data={[{ value: '', label: '全部' }, ...Object.entries(known.users).map(([value, label]) => ({ value, label }))]}
+        />
+        <TextInput size="xs" type="datetime-local" label="從" value={f.from} onChange={(e) => setF({ ...f, from: e.currentTarget.value })} />
+        <TextInput size="xs" type="datetime-local" label="到" value={f.to} onChange={(e) => setF({ ...f, to: e.currentTarget.value })} />
+        {(f.agent || f.user || f.from || f.to) && (
+          <Button variant="subtle" size="xs" onClick={() => setF({ agent: '', user: '', from: '', to: '' })}>
+            清除篩選
+          </Button>
+        )}
+      </Group>
       {error && <Alert color="red">{error}</Alert>}
       <SimpleGrid cols={{ base: 2, md: 5 }}>
         <Tile label={chat ? '這個對話的輪數' : '最近的對話輪數'} value={num(items.length)} hint={`${new Set(items.map((t) => t.chat_id)).size} 個對話`} />
-        <Tile label="每輪耗時（中位數）" value={secs(median(items.map((t) => t.duration_ms)))} hint={`最慢 ${secs(Math.max(0, ...items.map((t) => t.duration_ms)))}`} />
-        <Tile label="每輪輸入 token（中位數）" value={num(median(items.map((t) => t.tokens_in)))} hint={`最多 ${num(Math.max(0, ...items.map((t) => t.tokens_in)))}`} />
-        <Tile label="花費合計" value={usd(cost)} hint={items.length ? `每輪平均 ${usd(cost / items.length)}` : undefined} />
-        <Tile label="失敗" value={num(items.filter((t) => t.failed).length)} hint="trace 標為 ERROR" />
+        <Tile
+          label="每輪耗時（中位數）"
+          value={secs(median(items.map((t) => t.duration_ms)))}
+          hint={`最慢 ${secs(Math.max(0, ...items.map((t) => t.duration_ms)))}`}
+        />
+        <Tile
+          label="每輪輸入 token（中位數）"
+          value={num(median(items.map((t) => t.tokens_in)))}
+          hint={`最多 ${num(Math.max(0, ...items.map((t) => t.tokens_in)))}`}
+        />
+        <Tile
+          label="花費合計"
+          value={usd(cost)}
+          hint={items.length ? `每輪平均 ${usd(cost / items.length)}${toolCost ? `；其中工具內的模型 ${usd(toolCost)}` : ''}` : undefined}
+        />
+        <Tile label="失敗" value={num(items.filter((t) => t.failed).length)} hint={echoes ? `另有 ${echoes} 輪回答含提示詞原文` : 'trace 標為 ERROR'} />
       </SimpleGrid>
       {byTool.length > 0 && (
         <Paper p="md">
@@ -166,56 +235,83 @@ export default function Observe() {
         </Paper>
       )}
       <Paper p="md">
-        <Table highlightOnHover verticalSpacing="xs">
-          <Table.Thead>
-            <Table.Tr>
-              <Table.Th>時間</Table.Th>
-              <Table.Th>使用者</Table.Th>
-              <Table.Th>助理</Table.Th>
-              <Table.Th>問題</Table.Th>
-              <Table.Th ta="right">耗時</Table.Th>
-              <Table.Th ta="right">LLM</Table.Th>
-              <Table.Th>工具</Table.Th>
-              <Table.Th ta="right">token 入／出</Table.Th>
-              <Table.Th ta="right">花費</Table.Th>
-            </Table.Tr>
-          </Table.Thead>
-          <Table.Tbody>
-            {items.map((t) => (
-              <Table.Tr key={t.trace_id} onClick={() => setSel(t)} style={{ cursor: 'pointer' }}>
-                <Table.Td fz="sm">{when(t.started_at)}</Table.Td>
-                <Table.Td fz="sm">{t.user_name ?? t.user_id.slice(0, 8)}</Table.Td>
-                <Table.Td fz="sm">{t.agent_id}</Table.Td>
-                <Table.Td fz="sm" maw={320} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {t.failed && (
-                    <Badge color="red" size="xs" mr={6}>
-                      失敗
-                    </Badge>
-                  )}
-                  {t.question}
-                </Table.Td>
-                <Table.Td ta="right">{secs(t.duration_ms)}</Table.Td>
-                <Table.Td ta="right">{llm(t).length}</Table.Td>
-                <Table.Td fz="xs" ff="monospace">
-                  {tools(t)
-                    .map((s) => s.name)
-                    .join(' → ')}
-                </Table.Td>
-                <Table.Td ta="right">
-                  {num(t.tokens_in)}／{num(t.tokens_out)}
-                </Table.Td>
-                <Table.Td ta="right">{usd(t.cost_usd)}</Table.Td>
+        <Table.ScrollContainer minWidth={900}>
+          <Table highlightOnHover verticalSpacing="xs">
+            <Table.Thead>
+              <Table.Tr>
+                <Table.Th>時間</Table.Th>
+                <Table.Th>使用者</Table.Th>
+                <Table.Th>助理</Table.Th>
+                <Table.Th>問題</Table.Th>
+                <Table.Th ta="right">耗時</Table.Th>
+                <Table.Th ta="right">LLM</Table.Th>
+                <Table.Th>工具</Table.Th>
+                <Table.Th ta="right">token 入／出</Table.Th>
+                <Table.Th ta="right">花費</Table.Th>
               </Table.Tr>
-            ))}
-          </Table.Tbody>
-        </Table>
+            </Table.Thead>
+            <Table.Tbody>
+              {items.map((t) => (
+                <Table.Tr key={t.trace_id} onClick={() => setSel(t)} style={{ cursor: 'pointer' }}>
+                  <Table.Td fz="sm" style={nowrap}>
+                    {when(t.started_at)}
+                  </Table.Td>
+                  <Table.Td fz="sm" style={nowrap}>
+                    {t.user_name ?? t.user_id.slice(0, 8)}
+                  </Table.Td>
+                  <Table.Td fz="sm" style={nowrap}>
+                    {agentOf(t)}
+                  </Table.Td>
+                  <Table.Td fz="sm" maw={320} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {t.failed && (
+                      <Badge color="red" size="xs" mr={6}>
+                        失敗
+                      </Badge>
+                    )}
+                    {t.instruction_echo && (
+                      <Badge color="red" size="xs" mr={6} title="回答裡出現 agent 提示詞的原文">
+                        洩漏提示詞
+                      </Badge>
+                    )}
+                    {t.question}
+                  </Table.Td>
+                  <Table.Td ta="right" style={nowrap}>
+                    {secs(t.duration_ms)}
+                  </Table.Td>
+                  <Table.Td ta="right">{llm(t).length}</Table.Td>
+                  <Table.Td fz="xs" ff="monospace">
+                    {tools(t).map(ver).join(' → ')}
+                  </Table.Td>
+                  <Table.Td ta="right" style={nowrap}>
+                    {num(t.tokens_in)}／{num(t.tokens_out)}
+                  </Table.Td>
+                  <Table.Td ta="right" style={nowrap}>
+                    {usd(t.cost_usd)}
+                  </Table.Td>
+                </Table.Tr>
+              ))}
+            </Table.Tbody>
+          </Table>
+        </Table.ScrollContainer>
+        {cursor && (
+          <Group justify="center" mt="sm">
+            <Button variant="default" size="xs" onClick={() => void load(true)}>
+              載入更早的對話
+            </Button>
+          </Group>
+        )}
         {items.length === 0 && !error && (
           <Text size="sm" c="dimmed" ta="center" py="lg">
-            Langfuse 裡還沒有對話紀錄。和助理對話一輪，約半分鐘後重新整理
+            {f.agent || f.user || f.from || f.to ? '沒有符合篩選條件的對話' : 'Langfuse 裡還沒有對話紀錄。和助理對話一輪，約半分鐘後重新整理'}
           </Text>
         )}
       </Paper>
-      <Modal opened={!!sel} onClose={() => setSel(null)} size="80%" title={sel && `${sel.agent_id} · ${when(sel.started_at)} · ${secs(sel.duration_ms)} · ${usd(sel.cost_usd)}`}>
+      <Modal
+        opened={!!sel}
+        onClose={() => setSel(null)}
+        size="80%"
+        title={sel && `${agentOf(sel)} · ${when(sel.started_at)} · ${secs(sel.duration_ms)} · ${usd(sel.cost_usd)}`}
+      >
         {sel && (
           <Stack gap="sm">
             <Text size="sm">{sel.question}</Text>
@@ -262,13 +358,20 @@ export default function Observe() {
                           {s.type === 'llm' ? 'LLM' : '工具'}
                         </Badge>
                         <Text span size="sm" ff="monospace">
-                          {s.type === 'llm' ? '' : s.name}
+                          {s.type === 'llm' ? '' : ver(s)}
                         </Text>
                       </Table.Td>
                       <Table.Td>
                         <Group gap="xs" wrap="nowrap">
                           <Box w="70%" h={8} pos="relative" bg="var(--mantine-color-default-hover)" style={{ borderRadius: 4 }}>
-                            <Box pos="absolute" h={8} left={`${Math.min(98, (s.at_ms / total) * 100)}%`} w={`${Math.max(2, (s.ms / total) * 100)}%`} bg={s.type === 'llm' ? 'blue.5' : 'teal.5'} style={{ borderRadius: 4 }} />
+                            <Box
+                              pos="absolute"
+                              h={8}
+                              left={`${Math.min(98, (s.at_ms / total) * 100)}%`}
+                              w={`${Math.max(2, (s.ms / total) * 100)}%`}
+                              bg={s.type === 'llm' ? 'blue.5' : 'teal.5'}
+                              style={{ borderRadius: 4 }}
+                            />
                           </Box>
                           <Text size="xs" style={{ whiteSpace: 'nowrap' }}>
                             {secs(s.ms)}
@@ -276,7 +379,7 @@ export default function Observe() {
                         </Group>
                       </Table.Td>
                       <Table.Td ta="right">{s.type === 'llm' ? `${num(s.tokens_in ?? 0)}／${num(s.tokens_out ?? 0)}` : ''}</Table.Td>
-                      <Table.Td ta="right">{s.type === 'llm' ? usd(s.cost_usd) : ''}</Table.Td>
+                      <Table.Td ta="right">{s.type === 'llm' || s.cost_usd != null ? usd(s.cost_usd) : ''}</Table.Td>
                       <Table.Td fz="sm">
                         {s.type === 'llm'
                           ? s.calls?.length
@@ -295,7 +398,14 @@ export default function Observe() {
                           <Table.Td>
                             <Group gap="xs" wrap="nowrap">
                               <Box w="70%" h={5} pos="relative">
-                                <Box pos="absolute" h={5} left={`${Math.min(98, (c.at_ms / total) * 100)}%`} w={`${Math.max(1, (c.ms / total) * 100)}%`} bg="gray.5" style={{ borderRadius: 3 }} />
+                                <Box
+                                  pos="absolute"
+                                  h={5}
+                                  left={`${Math.min(98, (c.at_ms / total) * 100)}%`}
+                                  w={`${Math.max(1, (c.ms / total) * 100)}%`}
+                                  bg="gray.5"
+                                  style={{ borderRadius: 3 }}
+                                />
                               </Box>
                               <Text size="xs" style={{ whiteSpace: 'nowrap' }}>
                                 {secs(c.ms)}

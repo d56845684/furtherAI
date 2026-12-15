@@ -74,6 +74,12 @@ const csv = (s: string) =>
     .filter(Boolean)
 const when = (s: string) => new Date(s).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })
 const short = (s: string, n = 18) => (s.length > n ? s.slice(0, n) + '…' : s)
+// actor ids are user:<sub> / service:<name>; show the person's name when we know it
+const nameOf = (subjects: Subject[], a: string | null | undefined) => {
+  if (!a) return ''
+  const id = a.replace(/^user:/, '')
+  return subjects.find((s) => s.id === id)?.display_name || (a.startsWith('user:') ? short(id, 10) : a)
+}
 const uniq = (xs: string[]) => [...new Set(xs)].sort()
 const Mono = ({ children }: { children: string }) => (
   <Text size="xs" ff="monospace" c="dimmed" span>
@@ -138,13 +144,13 @@ export default function Admin() {
       )}
       {tab === 'roles' && <Roles {...ctx} />}
       {tab === 'tools' && <Tools guard={guard} />}
-      {tab === 'agents' && <Agents guard={guard} roles={opts.roles} />}
+      {tab === 'agents' && <Agents guard={guard} roles={opts.roles} subjects={opts.subjects} />}
       {tab === 'subjects' && <Subjects {...ctx} />}
       {tab === 'documents' && <Documents {...ctx} />}
       {tab === 'concepts' && <Concepts guard={guard} opts={opts} />}
-      {tab === 'quality' && <Quality guard={guard} />}
+      {tab === 'quality' && <Quality guard={guard} opts={opts} />}
       {tab === 'keys' && <APIKeys guard={guard} />}
-      {tab === 'audit' && <Audit guard={guard} />}
+      {tab === 'audit' && <Audit guard={guard} subjects={opts.subjects} />}
     </Stack>
   )
 }
@@ -268,7 +274,7 @@ const blankAgent: AgentAdmin = {
   updated_by: '',
   allow_roles: [],
 }
-function Agents({ guard, roles }: { guard: Guard; roles: Role[] }) {
+function Agents({ guard, roles, subjects: roleSubjects }: { guard: Guard; roles: Role[]; subjects: Subject[] }) {
   const [catalog, setCatalog] = useState<ToolDef[]>([])
   const [agents, setAgents] = useState<AgentAdmin[]>([])
   const [lists, setLists] = useState<Record<string, AgentTool[]>>({})
@@ -294,7 +300,7 @@ function Agents({ guard, roles }: { guard: Guard; roles: Role[] }) {
         throw e
       }
     })
-  const [evals, setEvals] = useState<EvalList>({ items: [], suites: [], month_cost_usd: 0, budget_usd: 0 })
+  const [evals, setEvals] = useState<{ items: EvalRun[]; suites: EvalSuite[] }>({ items: [], suites: [] })
   const [edit, setEdit] = useState<AgentEdit | null>(null)
   const [history, setHistory] = useState<{ id: string; versions: AgentAdmin[]; open: number | null } | null>(null)
   // 用 AI 建立: a conversation that ends in a draft; the draft only fills the ordinary form below
@@ -340,9 +346,12 @@ function Agents({ guard, roles }: { guard: Guard; roles: Role[] }) {
     guard(async () => {
       const [c, a, t, e] = await Promise.all([
         api.tools(),
-        api.admin.get<{ agents: AgentAdmin[] }>('/v1/admin/agents'),
+        api.admin.get<{ agents: AgentAdmin[] }>('/v1/admin/agents?limit=500'),
         api.admin.get<ToolAdmin>('/v1/admin/tools'),
-        api.admin.get<EvalList>('/v1/admin/evals'),
+        // ponytail: one page of 500 runs is what the version scores are computed from; older runs drop out
+        Promise.all([api.admin.get<EvalList>('/v1/admin/evals?limit=500'), api.admin.get<Page<EvalSuite>>('/v1/admin/eval-suites?limit=500')]).then(
+          ([runs, suites]) => ({ items: runs.items, suites: suites.items }),
+        ),
       ])
       setCatalog(c.tools)
       setAgents(a.agents)
@@ -421,7 +430,10 @@ function Agents({ guard, roles }: { guard: Guard; roles: Role[] }) {
   const pending = (id: string) => evals.items.filter((r) => (r.status === 'queued' || r.status === 'running') && r.params.agent === id).length
   const runEval = (a: AgentAdmin) =>
     guard(async () => {
-      if (!evals.suites.length) throw new Error('還沒有題庫：先到「問答品質」分頁上傳')
+      // suites linked to other agents are not offered; the ones linked to this agent come pre-selected
+      const usable = evals.suites.filter((s) => !s.agents.length || s.agents.includes(a.id))
+      const own = usable.filter((s) => s.agents.includes(a.id))
+      if (!usable.length) throw new Error('沒有這個 agent 可用的題庫：到「問答品質」分頁上傳，或把題庫的適用 agent 加上它')
       const v = await dialog.form({
         title: `評測 ${a.id} v${a.version}`,
         body: '每題真的問一次這個 agent，再由評審模型打分，會花模型額度。跑完後分數會出現在「歷史」裡這一版旁邊，並和前一版比較。',
@@ -431,8 +443,8 @@ function Agents({ guard, roles }: { guard: Guard; roles: Role[] }) {
             name: 'suites',
             label: '題庫',
             required: true,
-            defaultValue: evals.suites[0].name,
-            options: evals.suites.map((s) => ({ value: s.name, hint: `${s.cases} 題` })),
+            defaultValue: (own.length ? own : usable.slice(0, 1)).map((s) => s.name).join(', '),
+            options: usable.map((s) => ({ value: s.name, hint: `${s.cases} 題${s.agents.includes(a.id) ? ' · 這個 agent 的題庫' : ''}` })),
           },
           { name: 'repeat', label: '每題重複次數（1–5；取中位數降低雜訊）', defaultValue: '1', pattern: /^[1-5]$/ },
         ],
@@ -471,10 +483,10 @@ function Agents({ guard, roles }: { guard: Guard; roles: Role[] }) {
           <Table.Thead>
             <Table.Tr>
               <Table.Th>Agent</Table.Th>
-              <Table.Th w={150}>模型</Table.Th>
+              <Table.Th>模型</Table.Th>
               <Table.Th>可呼叫的工具</Table.Th>
-              <Table.Th w={130}>版本</Table.Th>
-              <Table.Th w={220} />
+              <Table.Th>版本</Table.Th>
+              <Table.Th />
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
@@ -519,7 +531,7 @@ function Agents({ guard, roles }: { guard: Guard; roles: Role[] }) {
                 </Table.Td>
                 <Table.Td title={a.updated_by}>
                   {a.id !== MCP && (
-                    <Text size="sm">
+                    <Text size="sm" style={{ whiteSpace: 'nowrap' }}>
                       v{a.version}
                       <Text span size="xs" c="dimmed">
                         {' '}
@@ -851,7 +863,7 @@ function Agents({ guard, roles }: { guard: Guard; roles: Role[] }) {
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <Text size="sm">{v.reason || '（沒有理由）'}</Text>
                     <Text size="xs" c="dimmed">
-                      {when(v.updated_at)} · {v.updated_by} · 模型 {v.model || '平台預設'} · 上限 {v.max_turns || '預設'}
+                      {when(v.updated_at)} · {nameOf(roleSubjects, v.updated_by)} · 模型 {v.model || '平台預設'} · 上限 {v.max_turns || '預設'}
                       {v.enabled ? '' : ' · 停用'}
                     </Text>
                     <Group gap={6} mt={4}>
@@ -1321,12 +1333,7 @@ function Documents({ guard, opts }: Ctx) {
 // only certified nodes reach users and agents. Re-parenting is not supported
 // (delete + recreate), matching the API.
 function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
-  // actor ids are user:<sub> / service:<name>; show the person's name when we know it
-  const actorName = (a: string | null | undefined) => {
-    if (!a) return ''
-    const id = a.replace(/^user:/, '')
-    return opts.subjects.find((s) => s.id === id)?.display_name || (a.startsWith('user:') ? short(id, 10) : a)
-  }
+  const actorName = (a: string | null | undefined) => nameOf(opts.subjects, a)
   const [items, setItems] = useState<Concept[]>([])
   const [sel, setSel] = useState<Concept | null>(null)
   const load = () =>
@@ -1749,14 +1756,79 @@ const Delta = ({ now, base, unit = '', scale = 1 }: { now?: number | null; base?
   )
 }
 
-function Quality({ guard }: { guard: Guard }) {
-  const [list, setList] = useState<EvalList>({ items: [], suites: [], month_cost_usd: 0, budget_usd: 0 })
+function Quality({ guard, opts }: { guard: Guard; opts: Options }) {
+  const [list, setList] = useState<EvalList & { suites: EvalSuite[] }>({ items: [], suites: [], next_cursor: null, month_cost_usd: 0, budget_usd: 0 })
+  const [agentIds, setAgentIds] = useState<string[]>([])
   const items = list.items
   const [sel, setSel] = useState<{ run: EvalRun; base?: EvalRun } | null>(null)
   const [onlyFailed, setOnlyFailed] = useState('all')
   const [open, setOpen] = useState<string | null>(null)
-  const load = () => guard(async () => setList(await api.admin.get<EvalList>('/v1/admin/evals')))
-  useEffect(() => void load(), [])
+  const PAGE = 50
+  // reloads as many runs as are on screen, so a refresh does not fold the list back to one page
+  const load = (n = Math.max(PAGE, items.length)) =>
+    guard(async () => {
+      const [runs, suites] = await Promise.all([
+        api.admin.get<EvalList>(`/v1/admin/evals?limit=${Math.min(n, 500)}`),
+        api.admin.get<Page<EvalSuite>>('/v1/admin/eval-suites?limit=500'),
+      ])
+      setList({ ...runs, suites: suites.items })
+    })
+  const more = () =>
+    guard(async () => {
+      const r = await api.admin.get<EvalList>(`/v1/admin/evals?limit=${PAGE}&cursor=${encodeURIComponent(list.next_cursor ?? '')}`)
+      setList({ ...list, items: [...items, ...r.items], next_cursor: r.next_cursor })
+    })
+  useEffect(() => {
+    void load()
+    // the agents this user can use, as choices for a suite's linked agents
+    api.agents().then(
+      (r) => setAgentIds(r.agents.map((a) => a.id)),
+      () => {},
+    )
+  }, [])
+  const settings = (s: EvalSuite) =>
+    guard(async () => {
+      const v = await dialog.form({
+        title: `題庫設定：${s.name}`,
+        body: '要換題目，上傳同名的 CSV 即可，這裡的設定會保留。',
+        confirmText: '儲存',
+        fields: [
+          { name: 'description', label: '說明', defaultValue: s.description, placeholder: '這份題庫在測什麼', autoFocus: true },
+          {
+            name: 'agents',
+            label: '適用的 agent',
+            hint: '不選 = 任何 agent 都能用這份題庫評測；選了之後，只能拿來評測這些 agent，在它們的「跑評測」會預先勾選',
+            defaultValue: s.agents.join(', '),
+            options: agentIds.map((id) => ({ value: id })),
+            allowOther: true,
+          },
+          {
+            name: 'allow_roles',
+            label: '誰可以看和跑',
+            hint: '不選 = 所有能進這個分頁的人（evaluator、platform_admin）；選了之後，只有具備其中任一角色的人和 platform_admin 看得到這份題庫與它的評測結果',
+            defaultValue: s.allow_roles.join(', '),
+            options: opts.roles.map((r) => ({ value: r.id, hint: r.description ?? undefined })),
+            allowOther: true,
+          },
+        ],
+      })
+      if (!v) return
+      await api.admin.send('PUT', `/v1/admin/eval-suites/${encodeURIComponent(s.name)}`, {
+        description: v.description,
+        agents: csv(v.agents),
+        allow_roles: csv(v.allow_roles),
+      })
+      await load()
+    })
+  const download = (s: EvalSuite) =>
+    guard(async () => {
+      const r = await api.admin.get<{ csv: string }>(`/v1/admin/eval-suites/${encodeURIComponent(s.name)}`)
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(new Blob([r.csv], { type: 'text/csv' }))
+      a.download = s.name + '.csv'
+      a.click()
+      URL.revokeObjectURL(a.href)
+    })
   // while something is queued or running, keep the list fresh
   const busy = items.some((r) => r.status === 'queued' || r.status === 'running')
   useEffect(() => {
@@ -1809,18 +1881,28 @@ function Quality({ guard }: { guard: Guard }) {
             ],
           },
           { name: 'repeat', label: '每題重複次數（1–5，回答品質用；取中位數降低雜訊）', defaultValue: '1', pattern: /^[1-5]$/ },
-          { name: 'agent', label: '要問的 agent（回答品質用；留空 = 文件助理）', placeholder: 'doc_assistant', pattern: /^[a-z][a-z0-9_]{0,63}$/ },
+          s.agents.length
+            ? {
+                name: 'agent',
+                label: '要問的 agent（回答品質用；這份題庫只適用這些）',
+                required: true,
+                defaultValue: s.agents[0],
+                options: s.agents.map((id) => ({ value: id })),
+              }
+            : { name: 'agent', label: '要問的 agent（回答品質用；留空 = 文件助理）', placeholder: 'doc_assistant', pattern: /^[a-z][a-z0-9_]{0,63}$/ },
           { name: 'baseline', label: '存成基準線', defaultValue: '', options: [{ value: 'yes', label: '之後的評測都和這次比較' }] },
         ],
       })
       if (!v) return
-      await api.admin.send('POST', '/v1/admin/evals/queue', {
-        suite: s.name,
-        agent: v.agent,
-        kind: csv(v.kind).includes('retrieval') ? 'retrieval' : 'answer',
-        repeat: Number(v.repeat) || 1,
-        baseline: v.baseline === 'yes',
-      })
+      // one run per chosen agent
+      for (const agent of s.agents.length ? csv(v.agent) : [v.agent])
+        await api.admin.send('POST', '/v1/admin/evals/queue', {
+          suite: s.name,
+          agent,
+          kind: csv(v.kind).includes('retrieval') ? 'retrieval' : 'answer',
+          repeat: Number(v.repeat) || 1,
+          baseline: v.baseline === 'yes',
+        })
       await load()
     })
   const markBaseline = (r: EvalRun, on: boolean) =>
@@ -1862,34 +1944,68 @@ function Quality({ guard }: { guard: Guard }) {
           {list.budget_usd > 0 ? `／額度 ${usd(list.budget_usd)}` : '（未設額度）'}
         </Text>
       </Group>
-      <Group gap="xs" mb="md" wrap="wrap">
-        {list.suites.map((s) => (
-          <Paper key={s.name} withBorder px="sm" py={6} radius="md">
-            <Group gap="xs" wrap="nowrap">
-              <Text size="sm" fw={500}>
-                {s.name}
-              </Text>
-              <Text size="xs" c="dimmed">
-                {s.cases} 題
-              </Text>
-              <Button size="compact-xs" onClick={() => void run(s)} disabled={overBudget}>
-                跑評測
-              </Button>
-              <Button size="compact-xs" variant="subtle" color="gray" onClick={() => void dropSuite(s)}>
-                刪除
-              </Button>
-            </Group>
-          </Paper>
-        ))}
+      <Table verticalSpacing={6} mb="xs">
+        <Table.Thead>
+          <Table.Tr>
+            <Table.Th>題庫</Table.Th>
+            <Table.Th ta="right">題數</Table.Th>
+            <Table.Th>適用的 agent</Table.Th>
+            <Table.Th>誰可以看和跑</Table.Th>
+            <Table.Th>更新</Table.Th>
+            <Table.Th />
+          </Table.Tr>
+        </Table.Thead>
+        <Table.Tbody>
+          {list.suites.map((s) => (
+            <Table.Tr key={s.name}>
+              <Table.Td>
+                <Text size="sm" fw={500}>
+                  {s.name}
+                </Text>
+                {s.description && (
+                  <Text size="xs" c="dimmed">
+                    {s.description}
+                  </Text>
+                )}
+              </Table.Td>
+              <Table.Td ta="right">{s.cases}</Table.Td>
+              <Table.Td fz="sm" c={s.agents.length ? undefined : 'dimmed'}>
+                {s.agents.join('、') || '任何 agent'}
+              </Table.Td>
+              <Table.Td fz="sm" c={s.allow_roles.length ? undefined : 'dimmed'}>
+                {s.allow_roles.join('、') || '所有評測人員'}
+              </Table.Td>
+              <Table.Td fz="sm" style={{ whiteSpace: 'nowrap' }}>
+                {when(s.updated_at)}
+              </Table.Td>
+              <Table.Td>
+                <Group gap={4} justify="flex-end" wrap="nowrap">
+                  <Button size="compact-xs" onClick={() => void run(s)} disabled={overBudget}>
+                    跑評測
+                  </Button>
+                  <Button size="compact-xs" variant="default" onClick={() => void settings(s)}>
+                    設定
+                  </Button>
+                  <Button size="compact-xs" variant="subtle" color="gray" onClick={() => void download(s)}>
+                    下載
+                  </Button>
+                  <Button size="compact-xs" variant="subtle" color="red" onClick={() => void dropSuite(s)}>
+                    刪除
+                  </Button>
+                </Group>
+              </Table.Td>
+            </Table.Tr>
+          ))}
+        </Table.Tbody>
+      </Table>
+      <Group gap="xs" mb="md">
         <Button component="label" variant="default" size="compact-sm">
           ＋ 上傳題庫 CSV
           <input type="file" accept=".csv,text/csv" hidden onChange={(e) => (void upload(e.target.files?.[0]), (e.target.value = ''))} />
         </Button>
-        {list.suites.length === 0 && (
-          <Text size="xs" c="dimmed">
-            欄位：question,答案 或 TITLE,EXPECTED_ANSWER,THRESHOLD,SCORING_CRITERIA；檔名就是題庫名
-          </Text>
-        )}
+        <Text size="xs" c="dimmed">
+          欄位：question,答案 或 TITLE,EXPECTED_ANSWER,THRESHOLD,SCORING_CRITERIA；檔名就是題庫名，上傳同名檔案會換掉題目
+        </Text>
       </Group>
       <Table highlightOnHover verticalSpacing="sm">
         <Table.Thead>
@@ -1980,6 +2096,13 @@ function Quality({ guard }: { guard: Guard }) {
         <Text size="sm" c="dimmed" ta="center" py="lg">
           還沒有評測結果。上傳題庫後按「跑評測」，或用 scripts/eval.py &lt;題庫.csv&gt; --publish 從命令列上傳
         </Text>
+      )}
+      {list.next_cursor && (
+        <Group justify="center" mt="sm">
+          <Button variant="default" size="xs" onClick={() => void more()}>
+            載入更多
+          </Button>
+        </Group>
       )}
       <Modal
         opened={!!sel}
@@ -2112,7 +2235,7 @@ function Quality({ guard }: { guard: Guard }) {
 const iso = (d: Date) => d.toISOString().slice(0, 16)
 const outcomeTone = (o: string) => (o === 'success' ? 'ok' : o === 'denied' ? 'bad' : 'warn') as 'ok' | 'bad' | 'warn'
 
-function Audit({ guard }: { guard: Guard }) {
+function Audit({ guard, subjects }: { guard: Guard; subjects: Subject[] }) {
   const [kind, setKind] = useState<'events' | 'changes'>('events')
   const [from, setFrom] = useState(iso(new Date(Date.now() - 24 * 3600e3)))
   const [to, setTo] = useState(iso(new Date(Date.now() + 3600e3)))
@@ -2176,7 +2299,7 @@ function Audit({ guard }: { guard: Guard }) {
           <Table.Thead>
             <Table.Tr>
               <Table.Th>時間</Table.Th>
-              <Table.Th>actor</Table.Th>
+              <Table.Th>操作者</Table.Th>
               <Table.Th>action</Table.Th>
               <Table.Th>結果</Table.Th>
               <Table.Th>tool</Table.Th>
@@ -2189,8 +2312,8 @@ function Audit({ guard }: { guard: Guard }) {
               <Fragment key={e.event_id}>
                 <Table.Tr onClick={() => setOpen(open === i ? null : i)} style={{ cursor: 'pointer' }}>
                   <Table.Td style={{ whiteSpace: 'nowrap' }}>{when(e.occurred_at)}</Table.Td>
-                  <Table.Td ff="monospace" fz="xs" title={e.actor_id}>
-                    {short(e.actor_id)}
+                  <Table.Td fz="xs" title={e.actor_id} style={{ whiteSpace: 'nowrap' }}>
+                    {nameOf(subjects, e.actor_id)}
                   </Table.Td>
                   <Table.Td>{e.action}</Table.Td>
                   <Table.Td>
@@ -2228,7 +2351,7 @@ function Audit({ guard }: { guard: Guard }) {
               <Table.Th>op</Table.Th>
               <Table.Th>pk</Table.Th>
               <Table.Th>欄位</Table.Th>
-              <Table.Th>actor</Table.Th>
+              <Table.Th>操作者</Table.Th>
               <Table.Th>理由</Table.Th>
             </Table.Tr>
           </Table.Thead>
@@ -2245,8 +2368,8 @@ function Audit({ guard }: { guard: Guard }) {
                     {Object.values(c.row_pk).join(' / ')}
                   </Table.Td>
                   <Table.Td>{(c.changed_cols ?? []).join(', ')}</Table.Td>
-                  <Table.Td ff="monospace" fz="xs" title={c.actor_id}>
-                    {short(c.actor_id)}
+                  <Table.Td fz="xs" title={c.actor_id} style={{ whiteSpace: 'nowrap' }}>
+                    {nameOf(subjects, c.actor_id)}
                   </Table.Td>
                   <Table.Td>{c.reason}</Table.Td>
                 </Table.Tr>

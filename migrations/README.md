@@ -26,6 +26,7 @@
 | `0022_agent_tool_version` | `authz.agent_tools.version`：agent 工具清單可指定工具版本，空字串 = 預設版（P28） | `migrator` |
 | `0023_agents` | `authz.agents`、`authz.agent_versions`：agent 定義（提示詞、模型、上限、啟用）與版本歷史，並帶入原本寫在程式裡的兩個 agent（P29） | `migrator` |
 | `0024_agent_roles` | `authz.agents.allow_roles`：哪些角色看得到、用得到這個 agent；空 = 所有人（P36） | `migrator` |
+| `0025_eval_suite_scope` | `authz.eval_suites` 加 `description`、`agents`（適用的 agent）、`allow_roles`（誰看得到、跑得了）（P38） | `migrator` |
 
 ## 執行
 

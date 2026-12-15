@@ -304,3 +304,8 @@ body,
 .mantine-Badge-root {
   overflow: visible;
 }
+
+/* column headers stay on one line; a table too wide for its box scrolls sideways instead */
+.mantine-Table-th {
+  white-space: nowrap;
+}
