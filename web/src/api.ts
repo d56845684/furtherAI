@@ -51,6 +51,7 @@ export type AgentAdmin = {
   reason?: string
   updated_at: string
   updated_by: string
+  allow_roles: string[] // empty = everyone
 }
 export type ToolAdmin = { agents: Record<string, AgentTool[]>; roles: Record<string, string[]> }
 export type Approval = {

@@ -39,6 +39,14 @@ func newStack(t *testing.T) (*httptest.Server, *[]http.Header) {
 		case r.URL.Path == "/v1/tools": // gateway declarations
 			_ = json.NewEncoder(w).Encode(map[string]any{"tools": []ToolDef{{Name: "query_orders", Description: "q", Action: "read", ResourceType: "order", Risk: "low",
 				InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"status": map[string]any{"type": "string"}}}}}})
+		case r.URL.Path == "/v1/admin/agents": // authz: only a platform_admin gets an answer (alice, here)
+			if r.Header.Get("Authorization") != "Bearer tok-alice" {
+				w.WriteHeader(403)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"agents": []AgentDef{}})
+		case r.URL.Path == "/v1/agents/defs" && r.Header.Get("Authorization") == "Bearer tok-bob": // authz filters by the caller's roles (P36)
+			_ = json.NewEncoder(w).Encode(map[string]any{"agents": []AgentDef{{ID: "ops_assistant", Instruction: "x", Enabled: true, Version: 1}}})
 		case r.URL.Path == "/v1/agents/defs": // authz: agent definitions from the admin UI
 			_ = json.NewEncoder(w).Encode(map[string]any{"agents": []AgentDef{
 				{ID: "ops_assistant", Description: "ops", Instruction: "secret prompt", Enabled: true, Version: 1},
@@ -303,6 +311,13 @@ func TestAgentsFromAuthz(t *testing.T) {
 	if res, _ := http.DefaultClient.Do(req); res.StatusCode != 404 {
 		t.Fatalf("chat with a disabled agent: status %d", res.StatusCode)
 	}
+	// another user right after alice: her cached list must not be his (P36)
+	req, _ = http.NewRequest("POST", srv.URL+"/v1/chats", strings.NewReader(`{"agent_id":"doc_assistant"}`))
+	req.Header.Set("Authorization", "Bearer tok-bob")
+	req.Header.Set("Content-Type", "application/json")
+	if res, _ := http.DefaultClient.Do(req); res.StatusCode != 404 {
+		t.Fatalf("chat with an agent bob may not use: status %d", res.StatusCode)
+	}
 }
 
 // Drafting an agent with the model (P30): admins only, and only catalog tools survive.
@@ -363,6 +378,14 @@ func TestAgentDraft(t *testing.T) {
 	if !strings.Contains(sentSystem, "search_docs：搜尋文件") || !strings.Contains(sentSystem, "doc_assistant") {
 		t.Errorf("the model was not told the catalog and existing agents: %s", sentSystem)
 	}
+	// revising: the model sees the current definition, and cannot rename the agent
+	st, out = post("tok-admin", `{"messages":[{"role":"user","content":"語氣親切一點"}],"current":{"id":"doc_assistant","description":"docs","instruction":"你是文件助理，回答要附來源","max_turns":0,"tools":["search_docs"]}}`)
+	if st != 200 || out.Draft == nil || out.Draft.ID != "doc_assistant" {
+		t.Fatalf("revise: %d %+v", st, out)
+	}
+	if !strings.Contains(sentSystem, "回答要附來源") || !strings.Contains(sentSystem, "修改既有的 agent") {
+		t.Errorf("the model was not shown the current definition: %s", sentSystem)
+	}
 }
 
 func TestEchoesInstruction(t *testing.T) {
@@ -376,5 +399,52 @@ func TestEchoesInstruction(t *testing.T) {
 		if got := EchoesInstruction(ins, answer); got != want {
 			t.Errorf("EchoesInstruction(%q) = %v, want %v", answer, got, want)
 		}
+	}
+}
+
+// Trying a draft (P33): admins only, runs the given definition with the given tools, stores nothing.
+func TestTryAgent(t *testing.T) {
+	srv, gwCalls := newStack(t)
+	post := func(tok, body string) (int, map[string]any) {
+		req, _ := http.NewRequest("POST", srv.URL+"/v1/admin/agents/try", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out
+	}
+	const body = `{"instruction":"draft prompt","tools":[{"tool":"query_orders","version":""}],"text":"paid orders"}`
+	if st, _ := post("tok-bob", body); st != 403 {
+		t.Fatalf("non-admin: status %d", st)
+	}
+	if st, _ := post("tok-alice", `{"instruction":"","text":"x"}`); st != 400 {
+		t.Fatalf("empty instruction: status %d", st)
+	}
+	st, out := post("tok-alice", body)
+	if st != 200 || out["answer"] == "" || len(out["tools"].([]any)) != 1 || out["instruction_echo"] != false {
+		t.Fatalf("try: %d %v", st, out)
+	}
+	if len(*gwCalls) != 1 || (*gwCalls)[0].Get("X-Agent-ID") != "" {
+		t.Fatalf("the draft's tool call should reach gateway without an agent id: %v", *gwCalls)
+	}
+	// no tools given → the model has none to call
+	if _, out := post("tok-alice", `{"instruction":"draft prompt","tools":[],"text":"paid orders"}`); len(out["tools"].([]any)) != 0 {
+		t.Fatalf("a draft without tools called one: %v", out)
+	}
+	// nothing was stored: the user's chat list is still empty
+	req, _ := http.NewRequest("GET", srv.URL+"/v1/chats", nil)
+	req.Header.Set("Authorization", "Bearer tok-alice")
+	res, _ := http.DefaultClient.Do(req)
+	var chats struct {
+		Chats []any `json:"chats"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&chats)
+	if len(chats.Chats) != 0 {
+		t.Fatalf("trying a draft left a chat behind: %v", chats.Chats)
 	}
 }

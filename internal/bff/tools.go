@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -42,17 +43,21 @@ type Clients struct {
 	atMu       sync.Mutex
 	agentTools map[string][]AgentTool
 	atTime     time.Time
-	agentDefs  []AgentDef
-	adTime     time.Time
+	agentDefs  map[string]cachedDefs // by token: authz returns only the agents that caller may use (P36)
 }
 
-// AgentDefs is every agent definition as managed in the admin UI (authz),
-// disabled ones included. Cached 5 s, like the tool lists.
+type cachedDefs struct {
+	defs []AgentDef
+	at   time.Time
+}
+
+// AgentDefs is the agent definitions this caller may use, as managed in the
+// admin UI (authz), disabled ones included. Cached 5 s per token.
 func (c *Clients) AgentDefs(ctx context.Context, token string) ([]AgentDef, error) {
 	c.atMu.Lock()
 	defer c.atMu.Unlock()
-	if c.agentDefs != nil && time.Since(c.adTime) < 5*time.Second {
-		return c.agentDefs, nil
+	if e, ok := c.agentDefs[token]; ok && time.Since(e.at) < 5*time.Second {
+		return e.defs, nil
 	}
 	var out struct {
 		Agents []AgentDef `json:"agents"`
@@ -63,8 +68,12 @@ func (c *Clients) AgentDefs(ctx context.Context, token string) ([]AgentDef, erro
 	if out.Agents == nil {
 		out.Agents = []AgentDef{}
 	}
-	c.agentDefs, c.adTime = out.Agents, time.Now()
-	return c.agentDefs, nil
+	if c.agentDefs == nil {
+		c.agentDefs = map[string]cachedDefs{}
+	}
+	maps.DeleteFunc(c.agentDefs, func(_ string, e cachedDefs) bool { return time.Since(e.at) >= 5*time.Second }) // keeps the map to the last 5 s of callers
+	c.agentDefs[token] = cachedDefs{out.Agents, time.Now()}
+	return out.Agents, nil
 }
 
 // AgentTool mirrors authz: a tool an agent may call and the version it calls ("" = default).
@@ -335,6 +344,9 @@ func (t *remoteTool) Run(ctx agent.ToolContext, args any) (map[string]any, error
 type userToolset struct {
 	c       *Clients
 	agentID string
+	// fixed, when set, is the tool list itself (tool → version) instead of the
+	// saved one in authz: a draft being tried out before it is saved (P33).
+	fixed map[string]string
 }
 
 func (s *userToolset) Name() string { return "user-tools:" + s.agentID }
@@ -353,13 +365,16 @@ func (s *userToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 		return nil, fmt.Errorf("allowed tools: %w", err)
 	}
 	var out []tool.Tool
-	agents, err := s.c.AgentTools(ctx, token)
-	if err != nil {
-		return nil, fmt.Errorf("agent tools: %w", err)
-	}
-	pin := map[string]string{} // tool → pinned version ("" = default)
-	for _, a := range agents[s.agentID] {
-		pin[a.Tool] = a.Version
+	pin := s.fixed // tool → pinned version ("" = default)
+	if pin == nil {
+		agents, err := s.c.AgentTools(ctx, token)
+		if err != nil {
+			return nil, fmt.Errorf("agent tools: %w", err)
+		}
+		pin = map[string]string{}
+		for _, a := range agents[s.agentID] {
+			pin[a.Tool] = a.Version
+		}
 	}
 	for _, d := range defs {
 		v, ok := pin[d.Name]

@@ -87,6 +87,94 @@ func (c *Chat) agentDefs(ctx context.Context) ([]AgentDef, error) {
 	return slices.DeleteFunc(slices.Clone(all), func(a AgentDef) bool { return !a.Enabled }), nil
 }
 
+// build makes a runner for one definition.
+func (c *Chat) build(def AgentDef, ts tool.Toolset, sessions session.Service) (*runner.Runner, error) {
+	limit := def.MaxTurns
+	if limit == 0 {
+		limit = c.MaxTurns
+	}
+	a, err := llmagent.New(llmagent.Config{
+		Name: def.ID, Description: def.Description, Model: c.NewModel(def.Model), Instruction: def.Instruction,
+		Toolsets: []tool.Toolset{ts},
+		// guardrail: cap tool calls per invocation (DESIGN §5). The counter travels in the
+		// context given to run.Run (withToolBudget); a run started without one gets no tools.
+		BeforeToolCallbacks: []llmagent.BeforeToolCallback{func(ctx agent.ToolContext, t tool.Tool, args map[string]any) (map[string]any, error) {
+			n, ok := ctx.Value(toolBudgetKey{}).(*atomic.Int32)
+			if !ok || int(n.Add(1)) > limit {
+				return map[string]any{"status": "failed", "reason_code": "tool.call_limit"}, nil
+			}
+			return nil, nil
+		}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return runner.New(runner.Config{AppName: appName, Agent: a, SessionService: sessions})
+}
+
+// tryAgent answers one question with a definition that is not saved (P33): the
+// admin form's current prompt, model, limit and tools. Nothing is stored — the
+// session lives in memory for this request — and tools run as the admin
+// themselves, with no agent id, so only their own role permissions apply.
+func (c *Chat) tryAgent(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	cl, _ := auth.ClaimsFrom(ctx)
+	var ignored struct{}
+	if err := c.Clients.get(ctx, c.Clients.AuthzURL+"/v1/admin/agents", auth.TokenFrom(ctx), &ignored); err != nil {
+		httpx.WriteProblem(w, r, http.StatusForbidden, "authz.admin_required", "platform_admin required")
+		return
+	}
+	var req struct {
+		AgentDef
+		Tools []AgentTool `json:"tools"`
+		Text  string      `json:"text"`
+	}
+	if err := httpx.DecodeJSON(r, &req); err != nil || strings.TrimSpace(req.Instruction) == "" || strings.TrimSpace(req.Text) == "" ||
+		len(req.Instruction) > 20000 || len(req.Text) > 8000 || req.MaxTurns < 0 || req.MaxTurns > 50 {
+		httpx.WriteProblem(w, r, http.StatusBadRequest, "validation.invalid_params", "instruction and text required; max_turns 0..50")
+		return
+	}
+	fixed := map[string]string{}
+	for _, t := range req.Tools {
+		fixed[t.Tool] = t.Version
+	}
+	sessions := session.InMemoryService()
+	run, err := c.build(AgentDef{ID: "draft", Instruction: req.Instruction, Model: req.Model, MaxTurns: req.MaxTurns}, &userToolset{c: c.Clients, fixed: fixed}, sessions)
+	if err != nil {
+		httpx.WriteProblem(w, r, http.StatusBadRequest, "validation.invalid_params", "could not build the agent")
+		return
+	}
+	sess, err := sessions.Create(ctx, &session.CreateRequest{AppName: appName, UserID: cl.Subject})
+	if err != nil {
+		httpx.WriteProblem(w, r, http.StatusInternalServerError, "internal.error", "could not start")
+		return
+	}
+	var answer strings.Builder
+	cites, called := []map[string]any{}, []map[string]any{}
+	start := time.Now()
+	for ev, err := range run.Run(withToolBudget(ctx), cl.Subject, sess.Session.ID(), genai.NewContentFromText(req.Text, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeNone}) {
+		if err != nil {
+			httpx.WriteProblem(w, r, http.StatusBadGateway, "agent.failed", publicError(err))
+			return
+		}
+		if ev.Content == nil || ev.Author == "user" {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			switch {
+			case p == nil:
+			case p.Text != "":
+				answer.WriteString(p.Text)
+			case p.FunctionResponse != nil:
+				called = append(called, toolResult(p.FunctionResponse))
+				cites = append(cites, citations(p.FunctionResponse)...)
+			}
+		}
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"answer": answer.String(), "tools": called, "citations": cites,
+		"ms": time.Since(start).Milliseconds(), "instruction_echo": EchoesInstruction(req.Instruction, answer.String())})
+}
+
 // runnerFor returns the runner of an enabled agent at its current version;
 // false when there is no such agent (unknown, disabled, or authz unreachable).
 func (c *Chat) runnerFor(ctx context.Context, id string) (*runner.Runner, bool) {
@@ -104,27 +192,7 @@ func (c *Chat) runnerFor(ctx context.Context, id string) (*runner.Runner, bool) 
 	if b, ok := c.runners[id]; ok && b.version == def.Version {
 		return b.run, true
 	}
-	limit := def.MaxTurns
-	if limit == 0 {
-		limit = c.MaxTurns
-	}
-	a, err := llmagent.New(llmagent.Config{
-		Name: def.ID, Description: def.Description, Model: c.NewModel(def.Model), Instruction: def.Instruction,
-		Toolsets: []tool.Toolset{&userToolset{c: c.Clients, agentID: def.ID}},
-		// guardrail: cap tool calls per invocation (DESIGN §5). The counter travels in the
-		// context given to run.Run (withToolBudget); a run started without one gets no tools.
-		BeforeToolCallbacks: []llmagent.BeforeToolCallback{func(ctx agent.ToolContext, t tool.Tool, args map[string]any) (map[string]any, error) {
-			n, ok := ctx.Value(toolBudgetKey{}).(*atomic.Int32)
-			if !ok || int(n.Add(1)) > limit {
-				return map[string]any{"status": "failed", "reason_code": "tool.call_limit"}, nil
-			}
-			return nil, nil
-		}},
-	})
-	if err != nil {
-		return nil, false
-	}
-	r, err := runner.New(runner.Config{AppName: appName, Agent: a, SessionService: c.Sessions})
+	r, err := c.build(def, &userToolset{c: c.Clients, agentID: def.ID}, c.Sessions)
 	if err != nil {
 		return nil, false
 	}
@@ -136,6 +204,7 @@ func (c *Chat) Routes(mux *http.ServeMux, requireUser func(http.Handler) http.Ha
 	mux.Handle("GET /v1/me", requireUser(http.HandlerFunc(c.me)))
 	mux.Handle("GET /v1/agents", requireUser(http.HandlerFunc(c.listAgents)))
 	mux.Handle("GET /v1/tools", requireUser(http.HandlerFunc(c.listTools)))
+	mux.Handle("POST /v1/admin/agents/try", requireUser(http.HandlerFunc(c.tryAgent))) // more specific than the /v1/admin/ proxy
 	mux.Handle("POST /v1/chats", requireUser(http.HandlerFunc(c.createChat)))
 	mux.Handle("GET /v1/chats", requireUser(http.HandlerFunc(c.listChats)))
 	mux.Handle("POST /v1/chats/{chat_id}/confirm", requireUser(http.HandlerFunc(c.confirm)))

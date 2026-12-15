@@ -1,12 +1,14 @@
 import { Fragment, useEffect, useState } from 'react'
 import {
   Alert,
+  Anchor,
   Badge as MBadge,
   Button,
   Checkbox,
   Code,
   Group,
   Modal,
+  MultiSelect,
   NativeSelect,
   NumberInput,
   Paper,
@@ -136,7 +138,7 @@ export default function Admin() {
       )}
       {tab === 'roles' && <Roles {...ctx} />}
       {tab === 'tools' && <Tools guard={guard} />}
-      {tab === 'agents' && <Agents guard={guard} />}
+      {tab === 'agents' && <Agents guard={guard} roles={opts.roles} />}
       {tab === 'subjects' && <Subjects {...ctx} />}
       {tab === 'documents' && <Documents {...ctx} />}
       {tab === 'concepts' && <Concepts guard={guard} opts={opts} />}
@@ -247,30 +249,69 @@ function Tools({ guard }: { guard: Guard }) {
 // Agents: the definition of each agent — description, prompt, model, tool-call
 // limit, enabled — plus what it may call. Saving makes a new version; 歷史
 // shows every version and can roll back to one (which saves it as the newest).
+// score change (points out of 100) that counts as a real difference between versions
+const DROP = 5
 // MCP is not an agent: it only has a tool list.
 const MCP = 'mcp'
 type DraftMsg = { role: 'user' | 'assistant'; content: string }
 type AgentDraft = { id: string; description: string; instruction: string; max_turns: number; tools: string[] }
 type AgentEdit = { isNew: boolean; a: AgentAdmin; picked: Record<string, string>; reason: string } // picked: tool → version
-const blankAgent: AgentAdmin = { id: '', description: '', instruction: '', model: '', max_turns: 0, enabled: true, version: 0, updated_at: '', updated_by: '' }
-function Agents({ guard }: { guard: Guard }) {
+const blankAgent: AgentAdmin = {
+  id: '',
+  description: '',
+  instruction: '',
+  model: '',
+  max_turns: 0,
+  enabled: true,
+  version: 0,
+  updated_at: '',
+  updated_by: '',
+  allow_roles: [],
+}
+function Agents({ guard, roles }: { guard: Guard; roles: Role[] }) {
   const [catalog, setCatalog] = useState<ToolDef[]>([])
   const [agents, setAgents] = useState<AgentAdmin[]>([])
   const [lists, setLists] = useState<Record<string, AgentTool[]>>({})
   const [models, setModels] = useState<string[]>([])
+  // 試用: one question answered by the form's unsaved values
+  type Trial = { answer: string; tools: { tool: string; status: string }[]; citations: { title: string }[]; ms: number; instruction_echo: boolean }
+  const [trial, setTrial] = useState<{ text: string; busy: boolean; out: Trial | null }>({ text: '', busy: false, out: null })
+  const tryIt = () =>
+    guard(async () => {
+      if (!edit || !trial.text.trim()) return
+      setTrial({ ...trial, busy: true })
+      try {
+        const out = await api.admin.send<Trial>('POST', '/v1/admin/agents/try', {
+          instruction: edit.a.instruction,
+          model: edit.a.model,
+          max_turns: edit.a.max_turns,
+          tools: Object.entries(edit.picked).map(([tool, version]) => ({ tool, version })),
+          text: trial.text.trim(),
+        })
+        setTrial({ text: trial.text, busy: false, out })
+      } catch (e) {
+        setTrial({ ...trial, busy: false })
+        throw e
+      }
+    })
   const [evals, setEvals] = useState<EvalList>({ items: [], suites: [], month_cost_usd: 0, budget_usd: 0 })
   const [edit, setEdit] = useState<AgentEdit | null>(null)
   const [history, setHistory] = useState<{ id: string; versions: AgentAdmin[]; open: number | null } | null>(null)
   // 用 AI 建立: a conversation that ends in a draft; the draft only fills the ordinary form below
-  const [ai, setAi] = useState<{ msgs: DraftMsg[]; draft: AgentDraft | null; text: string; busy: boolean } | null>(null)
+  // base = the edit form this conversation is revising (null = creating a new agent)
+  const [ai, setAi] = useState<{ msgs: DraftMsg[]; draft: AgentDraft | null; text: string; busy: boolean; base: AgentEdit | null } | null>(null)
   const askAi = () =>
     guard(async () => {
       if (!ai || !ai.text.trim()) return
       const msgs: DraftMsg[] = [...ai.msgs, { role: 'user', content: ai.text.trim() }]
       setAi({ ...ai, msgs, text: '', busy: true })
+      const b = ai.base?.a ?? blankAgent
       try {
-        const r = await api.admin.send<{ reply: string; draft: AgentDraft | null }>('POST', '/v1/admin/agents/draft', { messages: msgs })
-        setAi({ msgs: [...msgs, { role: 'assistant', content: r.reply }], draft: r.draft ?? ai.draft, text: '', busy: false })
+        const r = await api.admin.send<{ reply: string; draft: AgentDraft | null }>('POST', '/v1/admin/agents/draft', {
+          messages: msgs,
+          current: ai.base && { id: b.id, description: b.description, instruction: b.instruction, max_turns: b.max_turns, tools: Object.keys(ai.base.picked) },
+        })
+        setAi({ ...ai, msgs: [...msgs, { role: 'assistant', content: r.reply }], draft: r.draft ?? ai.draft, text: '', busy: false })
       } catch (e) {
         setAi({ ...ai, busy: false })
         throw e
@@ -279,13 +320,21 @@ function Agents({ guard }: { guard: Guard }) {
   const useDraft = () => {
     if (!ai?.draft) return
     const d = ai.draft
+    const base = ai.base
     setAi(null)
+    setTrial({ text: '', busy: false, out: null })
+    // revising keeps what the conversation does not cover: id, model, enabled, base version, pinned tool versions
     setEdit({
-      isNew: true,
-      a: { ...blankAgent, id: d.id, description: d.description, instruction: d.instruction, max_turns: d.max_turns },
-      picked: Object.fromEntries(d.tools.map((t) => [t, ''])),
-      reason: '',
+      isNew: base?.isNew ?? true,
+      a: { ...(base?.a ?? blankAgent), ...(base ? {} : { id: d.id }), description: d.description, instruction: d.instruction, max_turns: d.max_turns },
+      picked: Object.fromEntries(d.tools.map((t) => [t, base?.picked[t] ?? ''])),
+      reason: base?.reason ?? '',
     })
+  }
+  // leaving a revision without taking the draft goes back to the form as it was
+  const closeAi = () => {
+    if (ai?.base) setEdit(ai.base)
+    setAi(null)
   }
   const load = () =>
     guard(async () => {
@@ -302,8 +351,10 @@ function Agents({ guard }: { guard: Guard }) {
       setModels((await api.admin.get<{ models: string[] }>('/v1/admin/models')).models)
     })
   useEffect(() => void load(), [])
-  const open = (a: AgentAdmin, isNew = false) =>
+  const open = (a: AgentAdmin, isNew = false) => {
+    setTrial({ text: '', busy: false, out: null })
     setEdit({ isNew, a, picked: Object.fromEntries((lists[a.id] ?? []).map((t) => [t.tool, t.version])), reason: '' })
+  }
   const save = () =>
     guard(async () => {
       if (!edit) return
@@ -348,6 +399,25 @@ function Agents({ guard }: { guard: Guard }) {
     }
     return out
   }
+  // nearest older version with a score for the same suite
+  const prevScore = (id: string, version: number, suite: string) => {
+    for (let v = version - 1; v >= 1; v--) {
+      const s = scores(id, v)[suite]
+      if (s != null) return s
+    }
+    return null
+  }
+  // What the list should warn about for the live version: a suite that fell by
+  // DROP or more, or an edit after the last evaluation that nobody re-checked.
+  // ponytail: a reminder, not a gate; the eval runs after the save, so blocking needs draft evals first
+  const health = (a: AgentAdmin): { kind: 'drop'; suite: string; d: number } | { kind: 'stale' } | null => {
+    const worst = Object.entries(scores(a.id, a.version))
+      .map(([suite, score]) => ({ suite, d: score - (prevScore(a.id, a.version, suite) ?? score) }))
+      .sort((x, y) => x.d - y.d)[0]
+    if (worst) return worst.d <= -DROP ? { kind: 'drop', ...worst } : null
+    const older = evals.items.some((r) => r.kind === 'answer' && r.status === 'done' && r.meta.agent === a.id && (r.meta.agent_version ?? 0) < a.version)
+    return older && !pending(a.id) ? { kind: 'stale' } : null
+  }
   const pending = (id: string) => evals.items.filter((r) => (r.status === 'queued' || r.status === 'running') && r.params.agent === id).length
   const runEval = (a: AgentAdmin) =>
     guard(async () => {
@@ -385,7 +455,12 @@ function Agents({ guard }: { guard: Guard }) {
           <Text size="xs" c="dimmed" style={{ flex: 1 }}>
             提示詞、模型與工具都在這裡設定，儲存後對下一則訊息生效。使用者仍要有工具的角色授權才用得到。
           </Text>
-          <Button size="xs" variant="default" leftSection={<Sparkles size={14} />} onClick={() => setAi({ msgs: [], draft: null, text: '', busy: false })}>
+          <Button
+            size="xs"
+            variant="default"
+            leftSection={<Sparkles size={14} />}
+            onClick={() => setAi({ msgs: [], draft: null, text: '', busy: false, base: null })}
+          >
             用 AI 建立
           </Button>
           <Button size="xs" onClick={() => open(blankAgent, true)}>
@@ -419,6 +494,11 @@ function Agents({ guard }: { guard: Guard }) {
                   <Text size="xs" c="dimmed">
                     {a.description}
                   </Text>
+                  {!!a.allow_roles?.length && (
+                    <Text size="xs" c="dimmed" title="只有具備這些角色的人（和 platform_admin）看得到">
+                      限 {a.allow_roles.join('、')}
+                    </Text>
+                  )}
                 </Table.Td>
                 <Table.Td>
                   <Text size="sm" c={a.model ? undefined : 'dimmed'}>
@@ -447,6 +527,21 @@ function Agents({ guard }: { guard: Guard }) {
                       </Text>
                     </Text>
                   )}
+                  {a.id !== MCP &&
+                    ((h) =>
+                      h && (
+                        <MBadge
+                          size="xs"
+                          tt="none"
+                          variant="light"
+                          color={h.kind === 'drop' ? 'red' : 'yellow'}
+                          style={{ cursor: 'pointer' }}
+                          title={h.kind === 'drop' ? '按這裡看歷史，可以退回前一版' : '改過之後還沒重跑評測，不知道有沒有變差'}
+                          onClick={() => (h.kind === 'drop' ? showHistory(a.id) : runEval(a))}
+                        >
+                          {h.kind === 'drop' ? `${h.suite} 掉 ${(-h.d).toFixed(1)} 分` : '這一版未評測'}
+                        </MBadge>
+                      ))(health(a))}
                 </Table.Td>
                 <Table.Td>
                   <Group gap={6} justify="flex-end" wrap="nowrap">
@@ -498,9 +593,36 @@ function Agents({ guard }: { guard: Guard }) {
                   autosize
                   minRows={6}
                   maxRows={16}
-                  description="給模型的工作指示；不會顯示給使用者"
+                  description={
+                    <>
+                      給模型的工作指示；不會顯示給使用者。
+                      {!edit.isNew && (
+                        <Anchor
+                          component="button"
+                          type="button"
+                          size="xs"
+                          onClick={() => {
+                            setAi({ msgs: [], draft: null, text: '', busy: false, base: edit })
+                            setEdit(null)
+                          }}
+                        >
+                          用 AI 修改
+                        </Anchor>
+                      )}
+                    </>
+                  }
                   value={edit.a.instruction}
                   onChange={(e) => set({ instruction: e.currentTarget.value })}
+                />
+                <MultiSelect
+                  label="誰可以使用"
+                  description="不選 = 所有人。選了之後只有具備其中任一角色的人（和 platform_admin）在選單看得到、用得到；儲存後約 5 秒生效"
+                  placeholder={edit.a.allow_roles?.length ? undefined : '所有人'}
+                  clearable
+                  // a role that no longer exists stays visible instead of silently disappearing on save
+                  data={[...new Set([...roles.map((r) => r.id), ...(edit.a.allow_roles ?? [])])]}
+                  value={edit.a.allow_roles ?? []}
+                  onChange={(v) => set({ allow_roles: v })}
                 />
                 <Group grow align="flex-start">
                   <NativeSelect
@@ -577,6 +699,48 @@ function Agents({ guard }: { guard: Guard }) {
                 </Group>
               )
             })}
+            {edit.a.id !== MCP && (
+              <Paper p="sm" withBorder>
+                <Text size="sm" fw={500}>
+                  試用（不必先儲存）
+                </Text>
+                <Text size="xs" c="dimmed" mb={6}>
+                  用上面目前的提示詞、模型與工具回答一題。以你自己的權限查資料，不留對話紀錄，會花一點模型額度。
+                </Text>
+                <Group align="flex-end" wrap="nowrap">
+                  <TextInput
+                    style={{ flex: 1 }}
+                    placeholder="問一題試試，例如：團保的理賠申請書去哪裡拿？"
+                    value={trial.text}
+                    disabled={trial.busy}
+                    onChange={(e) => setTrial({ ...trial, text: e.currentTarget.value })}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void tryIt()
+                    }}
+                  />
+                  <Button variant="default" loading={trial.busy} disabled={!trial.text.trim() || !edit.a.instruction.trim()} onClick={tryIt}>
+                    試問
+                  </Button>
+                </Group>
+                {trial.out && (
+                  <Stack gap={6} mt="sm">
+                    {trial.out.instruction_echo && (
+                      <Alert color="red" p="xs">
+                        回答含有提示詞的原文（系統指示外洩）。評測會把這種回答判 0 分。
+                      </Alert>
+                    )}
+                    <Code block style={{ whiteSpace: 'pre-wrap', maxHeight: 220, overflow: 'auto' }}>
+                      {trial.out.answer || '（沒有回答）'}
+                    </Code>
+                    <Text size="xs" c="dimmed">
+                      {(trial.out.ms / 1000).toFixed(1)} 秒 · 工具：
+                      {trial.out.tools.map((t) => `${t.tool}（${t.status}）`).join(' → ') || '沒有呼叫'}
+                      {trial.out.citations.length > 0 && ` · 來源：${[...new Set(trial.out.citations.map((c) => c.title))].join('、')}`}
+                    </Text>
+                  </Stack>
+                )}
+              </Paper>
+            )}
             <TextInput
               label="變更理由"
               required
@@ -595,11 +759,13 @@ function Agents({ guard }: { guard: Guard }) {
           </Stack>
         )}
       </Modal>
-      <Modal opened={!!ai} onClose={() => setAi(null)} title="用 AI 建立 Agent" size="lg">
+      <Modal opened={!!ai} onClose={closeAi} title={ai?.base ? `用 AI 修改 ${ai.base.a.id}` : '用 AI 建立 Agent'} size="lg">
         {ai && (
           <Stack gap="sm">
             <Text size="xs" c="dimmed">
-              描述你想要的 agent（給誰用、回答什麼、不能做什麼），AI 會追問並產生草稿。草稿只會帶進建立表單，要你檢查、填理由並儲存後才會生效。
+              {ai.base
+                ? '說你想改什麼，或描述它哪裡答得不好，AI 會提出修改後的草稿並說明改了哪裡。草稿只會帶回編輯表單，可以先試用，儲存後才生效。'
+                : '描述你想要的 agent（給誰用、回答什麼、不能做什麼），AI 會追問並產生草稿。草稿只會帶進建立表單，要你檢查、填理由並儲存後才會生效。'}
             </Text>
             {ai.msgs.map((m, i) => (
               <Paper
@@ -641,7 +807,7 @@ function Agents({ guard }: { guard: Guard }) {
                 </Code>
                 <Group justify="flex-end" mt="xs">
                   <Button size="xs" onClick={useDraft}>
-                    帶入建立表單
+                    {ai.base ? '帶回編輯表單' : '帶入建立表單'}
                   </Button>
                 </Group>
               </Paper>
@@ -651,7 +817,11 @@ function Agents({ guard }: { guard: Guard }) {
               minRows={2}
               maxRows={6}
               placeholder={
-                ai.msgs.length ? '回答問題，或說要怎麼改草稿（⌘/Ctrl + Enter 送出）' : '例如：我要一個回答新進員工報到問題的助理，只查人資文件，不回答薪資'
+                ai.msgs.length
+                  ? '回答問題，或說要怎麼改草稿（⌘/Ctrl + Enter 送出）'
+                  : ai.base
+                    ? '例如：回答太長了，改成先給結論再列三點以內的依據'
+                    : '例如：我要一個回答新進員工報到問題的助理，只查人資文件，不回答薪資'
               }
               value={ai.text}
               disabled={ai.busy}
@@ -661,7 +831,7 @@ function Agents({ guard }: { guard: Guard }) {
               }}
             />
             <Group justify="flex-end">
-              <Button variant="default" onClick={() => setAi(null)}>
+              <Button variant="default" onClick={closeAi}>
                 關閉
               </Button>
               <Button disabled={ai.busy || !ai.text.trim()} onClick={askAi}>
@@ -686,18 +856,14 @@ function Agents({ guard }: { guard: Guard }) {
                     </Text>
                     <Group gap={6} mt={4}>
                       {Object.entries(scores(history.id, v.version)).map(([suite, score]) => {
-                        // compare with the nearest older version that has a score for the same suite
-                        const prev = history.versions
-                          .slice(i + 1)
-                          .map((o) => scores(history.id, o.version)[suite])
-                          .find((x) => x != null)
+                        const prev = prevScore(history.id, v.version, suite)
                         const d = prev == null ? null : score - prev
                         return (
                           <MBadge
                             key={suite}
                             variant="light"
                             tt="none"
-                            color={d != null && d <= -5 ? 'red' : d != null && d >= 5 ? 'green' : 'gray'}
+                            color={d != null && d <= -DROP ? 'red' : d != null && d >= DROP ? 'green' : 'gray'}
                             title="回答品質平均分；與前一個有分數的版本比較，差 5 分以上才標色"
                           >
                             {suite} {score.toFixed(1)}

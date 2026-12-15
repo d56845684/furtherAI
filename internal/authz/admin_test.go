@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -185,8 +186,27 @@ func TestIntegrationAdmin(t *testing.T) {
 	if vs := out["versions"].([]any); len(vs) != 3 || vs[0].(map[string]any)["reason"] != "新版答得比較差" || vs[1].(map[string]any)["instruction"] != "第二版提示詞" {
 		t.Fatalf("versions: %v", out)
 	}
-	st, out, _ = call(alice, "GET", "/v1/agents/defs", nil) // bff reads definitions with the user's token
-	want("defs", st, 200, out)
+	// visibility (P36): defs is filtered by the caller's roles; platform_admin sees everything; a rollback leaves it alone
+	sees := func(as string) bool {
+		st, out, _ := call(as, "GET", "/v1/agents/defs", nil) // bff reads definitions with the user's token
+		want("defs", st, 200, out)
+		return slices.ContainsFunc(out["agents"].([]any), func(a any) bool { return a.(map[string]any)["id"] == ag })
+	}
+	if !sees(alice) {
+		t.Fatal("an agent without allow_roles is hidden from alice")
+	}
+	st, out = agent(admin, map[string]any{"instruction": "第一版提示詞", "enabled": true, "version": 3, "allow_roles": []string{"no_such_role"}, "reason": "限縮"})
+	want("restrict agent", st, 200, out)
+	st, out, _ = call(admin, "POST", "/v1/admin/agents/"+ag+"/rollback", map[string]any{"version": 2, "reason": "退回不改可見範圍"})
+	want("rollback keeps allow_roles", st, 200, out)
+	if sees(alice) || !sees(admin) || len(out["allow_roles"].([]any)) != 1 {
+		t.Fatalf("restricted agent: alice sees it = %v, admin sees it = %v, after rollback %v", sees(alice), sees(admin), out["allow_roles"])
+	}
+	st, out = agent(admin, map[string]any{"instruction": "x", "enabled": true, "version": 5, "allow_roles": []string{}, "reason": "開放"})
+	want("open agent", st, 200, out)
+	if !sees(alice) {
+		t.Fatal("an agent opened to everyone is still hidden")
+	}
 	st, out, _ = call(admin, "PUT", "/v1/admin/agents/mcp", map[string]any{"instruction": "x", "reason": "r"})
 	want("reserved agent id", st, 400, out)
 
