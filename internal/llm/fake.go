@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"google.golang.org/adk/model"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
 
@@ -25,6 +25,9 @@ var (
 )
 
 func (Fake) Name() string { return "fake" }
+
+// Capabilities: nothing optional — no agent here sets an output schema (ADK v2).
+func (Fake) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (Fake) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {

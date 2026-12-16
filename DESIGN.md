@@ -178,7 +178,7 @@ events := r.Run(ctxWithToken, sess.UserID, sess.ChatID, userMsg, agent.RunConfig
 - **ADK 工具只負責轉送**：`RemoteTool` 把 LLM 產生的參數原封不動 POST 到閘道；編排層本身沒有任何資料庫或 S3 憑證。
 - **Session service**：ADK 的對話紀錄存在平台 PG（`chat` schema），以 `user_id` 隔離。
 - **模型**：一律經過 LiteLLM（§17）。ADK 這邊只需要一個實作 `model.LLM`、呼叫 OpenAI 相容 API 的轉接層（`internal/llm`，用 `openai-go/v3` 指向 LiteLLM，約 200 行）。
-  - ponytail：adk-go v1.10.0 只內建 `gemini` 與 `apigee` 兩種模型；main branch 已有 `openaimodel`，等它正式發布後就刪掉自寫的轉接層改用官方版本。
+  - ponytail：當初 adk-go v1.10.0 只內建 `gemini` 與 `apigee` 兩種模型所以自寫轉接層；v2.10.0（P48）已內建 `model/openaimodel`，尚未改用——換之前要確認它涵蓋現有轉接層的串流、後備模型與外部模型分流。
   - Agent 設定只寫 LiteLLM 的**模型別名**（例如 `agent-default`），換模型＝改 LiteLLM config，不用改程式碼。
 - **護欄**：`BeforeToolCallback` 限制每輪最多 20 次工具呼叫；多 Agent 時用 ADK sub-agents，每個 sub-agent 各自套用同一個 userToolset（權限不因委派而擴大）。
 - 檢索到的內容只放在 function response，絕不拼進 instruction。
@@ -781,6 +781,11 @@ Secrets           : AWS Secrets Manager + IRSA（每個 Pod 各自的 IAM role�
 | P41 | `search_evidence` 不因 JEV 掛掉而失敗：JEV 評分出錯（額度用完 402、逾時、服務中斷）時，該輪改用 `SAG_SCORE_MODEL` 評分並記 warning；稽核的 `details.run` 多 `score_fallback`（實際評分的模型）與 `score_fallback_rounds`。每輪仍先試 JEV，所以故障期間每輪多一次失敗的請求。排序品質退回聊天模型的水準（實測召回約 85% 對 96%） | `TestScoreJEVFallsBack`（402 → 聊天模型的分數、用量標記；沒有後備模型時錯誤照舊）。手動：OpenRouter 額度用完時搜尋成功，稽核顯示 `score_fallback: agent-fast` |
 | P42 | 可觀測性的工具狀態取自稽核：工具的 span 只要 HTTP 有回就是 ok，實際結果在稽核紀錄，所以 `GET /v1/admin/traces` 把同輪的 `tool.invoke`／`authz.denied` 的 outcome 帶到步驟上（`failed`、`denied`）。被確認卡或頻率限制擋下的呼叫沒有這兩種列，仍顯示 ok | `TestIntegrationEvalsTracesExamples`（稽核為 failed 的工具步驟顯示 failed）。手動：先前 JEV 402 的那一輪顯示 `search_evidence failed` |
 | P43 | 其餘列表也分頁：`GET /v1/chats`、`/v1/me/api-keys`、`/v1/admin/api-keys`、`/v1/approvals`、`/v1/failures` 用 `httpx.PageParams`（`?limit=` 1..500 預設 100、`?cursor=` 為位移）並回 `next_cursor`；`/v1/me/documents` 以 `s3_key` 做 keyset。排序複合、清單短的才用位移（兩次請求之間有新增列時可能錯開一筆）。前端對這些「自己的清單」用 `every()` 跟著 `next_cursor` 讀完（上限 20 頁 × 500），畫面不變但不再被固定上限默默截斷。對話列表仍由 session 服務全部取回後才切頁。概念樹不分頁（要整棵） | `TestPageParams`、核准清單 `limit=1` 連續兩頁與整份清單一致。手動：四個清單以 `limit=2` 連翻與一次取回的前段相同、無重複；`limit=0` 回 400 |
+| P44 | 評測問完就刪掉那則對話（`scripts/eval.py` 的 `ask()` 呼叫 `DELETE /v1/chats/{id}`，軟刪除）：追蹤與稽核照留，但不再堆在評測帳號的側邊欄。刪除失敗只印警告、不影響分數 | 手動：問一題後該帳號未刪除的對話數不變（639 → 639），總數 +1 |
+| P45 | 可觀測性的工具狀態補上兩種被擋下的情況：稽核的 `tool.limit`（單次／每日上限，顯示 denied）與 `tool.confirm_required`（高風險工具等使用者確認，顯示 `awaiting_confirmation`，黃色、不算失敗）。先前這兩種在追蹤裡有 span、稽核查詢卻沒撈，一律顯示 ok。狀態先讀工具 span 自己的輸出（gateway 回的 `status`：failed／denied／confirmation_required），稽核列只在輸出看不出來時補上；所以參數不合法、工具不存在這類在授權前就被拒、沒有稽核列的呼叫也會顯示失敗 | `TestIntegrationEvalsTracesExamples`：同一輪裡被擱置確認的 `refund` 步驟狀態為 `awaiting_confirmation`，沒有稽核列但輸出為 failed 的步驟顯示 failed |
+| P46 | 發布把關：Agent 儲存時可勾「儲存後自動評測」（`PUT /v1/admin/agents/{id}` 的 `guard: true`）。authz 對每份關聯到該 agent 的評測集排一次回答評測（`params.guard.from_version`）；評測完成時 `settleGuard` 拿平均分數和舊版在同一份評測集最近一次的分數比，掉 `guardDrop`（5）分以上就把舊版內容存成新版本（理由寫明分數），結果記在該次評測的 `meta.guard`（kept／rolled_back／no_reference／superseded）並顯示在「問答品質」。舊版沒有分數、評測期間又有人改過、當月評測預算用完時不退回。ponytail：新版在評測的幾分鐘內已經上線；要先擋住再放行，得讓對話能指定未發布的版本 | `TestIntegrationEvalsTracesExamples`：掉 10 分退回舊內容並留下「自動退回」版本、掉 2 分保留、一般評測不受影響 |
+| P47 | Skills：`authz.skills`（0026）一份技能 = 名稱 + 「什麼時候用」+ 完整作法，可指定掛在哪些 agent（空 = 全部）與哪些角色適用（`allow_roles`，空 = 用得到該 agent 的人）。`/v1/admin/skills` 的新增／讀取／修改／刪除限 platform_admin、寫入要理由、留稽核事件；bff 以使用者的 token 讀 `GET /v1/skills`（authz 在這裡依啟用與角色過濾，不經 bff 轉給瀏覽器），透過 ADK 內建的 `skilltoolset` 交給模型：每輪只把名稱與說明放進系統指示，模型判斷用得上才呼叫 `load_skill` 讀作法。該使用者在該 agent 上沒有技能時不加任何工具與指示。ponytail：技能不留版本（內容變更在 `audit.record_changes`）、只有文字沒有附檔、載入技能只留追蹤不寫稽核事件、回答複述技能內容不會被「洩漏提示詞」偵測到 | `TestIntegrationAdmin`（非管理員 403、缺理由 400、角色限制後一般使用者拿不到、停用與刪除）、`TestSkillSource`。手動：問加班費時先呼叫 `load_skill` 且回答帶出技能要求的句子，問特休時不載入；限 platform_admin 後 alice 的對話沒有 `load_skill` |
+| P48 | ADK 升到 v2（`google.golang.org/adk/v2 v2.10.0`，genai v1.77.0）。改動：匯入路徑加 `/v2`、`agent.ToolContext` 併入 `agent.Context`、`model.LLM` 多一個 `Capabilities()`（LiteLLM 與 Fake 回空值，沒有 agent 用 output schema）、`session.NewEvent` 要帶 context、內容擷取改由環境變數 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY`（bff 在 `OTEL_CAPTURE_CONTENT=true` 時自己設）。追蹤格式：v2 預設的 GenAI semconv 1.44 進 Langfuse 後工具參數與訊息是 OTLP kvlist 原始 JSON、模型名稱不帶供應商，Langfuse 與可觀測性頁都讀不了參數、工具狀態與花費，所以 bff 預設 `ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN=otel_semconv_1_36` 留在舊格式（ADK 保留到至少 2027-03-31，到期前要嘛 Langfuse 支援新格式、要嘛 `traces.go` 解 kvlist）。v2 的 span 另帶 LiteLLM 回的模型別名（不含 `litellm/`），`scripts/langfuse-models.sh` 兩種名稱都登記單價（升級後要重跑一次）；平行工具呼叫外層的 `(merged tools)` span 不算步驟 | 全部 Go 測試。手動：文件問答、訂單查詢、退款確認卡、技能載入照常；可觀測性頁的參數、花費、`awaiting_confirmation` 狀態與升級前一致 |
 | P11 | Ontology Metric：`kind=metric` 概念帶一段認證過的 SELECT（`mapping.sql`，具名參數 `:name`），ops_assistant 用 `run_metric` 執行；LLM 只能選指標、填參數 | 同一個指標不同部門的人跑出不同數字（RLS）；含 DELETE / `;` / 註解的 SQL 無法建立；交易 READ ONLY |
 | 之後 | 多 Agent（ADK sub-agents）、ReBAC（OpenFGA）、混合檢索（pgvector + 全文搜尋）、SQS 佇列、評測 | 依需求 |
 
@@ -804,7 +809,7 @@ Secrets           : AWS Secrets Manager + IRSA（每個 Pod 各自的 IAM role�
 
 | 項目 | 版本 | 備註 |
 |---|---|---|
-| Go | **1.27.4** | adk-go v1.10.0 要求 ≥ 1.26.10；1.26.11 也可以 |
+| Go | **1.27.4** | adk-go v2.10.0 要求 ≥ 1.26.12 |
 | PostgreSQL（RDS） | **18.6** | 社群已出 19.0，但 RDS 目前最高到 18；本機與 CI 也用 18 對齊 |
 | pgvector | **0.8.x**（RDS 文件列 0.8.2；社群最新 0.8.7） | 需要 ≥ 0.8.0 才有 `hnsw.iterative_scan`；RDS 上的版本跟著 minor version 走，以 `SELECT extversion FROM pg_extension` 為準 |
 | Valkey（ElastiCache） | **9.1** | 社群最新 9.2.0，ElastiCache 目前最高支援 9.1；本機與 CI 用 `valkey:9.1` |
@@ -818,8 +823,8 @@ Secrets           : AWS Secrets Manager + IRSA（每個 Pod 各自的 IAM role�
 
 | Module | 版本 | 用途 |
 |---|---|---|
-| `google.golang.org/adk` | **v1.10.0** | Agent 框架 |
-| `google.golang.org/genai` | v1.79.1 | adk-go 的 Gemini 模型層（間接依賴） |
+| `google.golang.org/adk/v2` | **v2.10.0** | Agent 框架（P48 由 v1.10.0 升級） |
+| `google.golang.org/genai` | v1.77.0 | adk-go 的 Gemini 模型層（間接依賴） |
 | `github.com/jackc/pgx/v5` | **v5.13.0** | PG driver / pool |
 | `github.com/pgvector/pgvector-go` | **v0.4.1** | pgx 的 vector 型別 |
 | `github.com/sqlc-dev/sqlc` | **v1.31.1** | SQL → Go 程式碼產生（只用在開發階段） |

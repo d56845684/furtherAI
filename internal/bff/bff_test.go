@@ -8,14 +8,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"google.golang.org/adk/model"
+	"google.golang.org/adk/v2/model"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"google.golang.org/adk/session"
+	"google.golang.org/adk/v2/session"
 
 	"github.com/ikala/agent-platform/internal/auth"
 	"github.com/ikala/agent-platform/internal/httpx"
@@ -52,6 +52,8 @@ func newStack(t *testing.T) (*httptest.Server, *[]http.Header) {
 				{ID: "ops_assistant", Description: "ops", Instruction: "secret prompt", Enabled: true, Version: 1},
 				{ID: "doc_assistant", Description: "docs", Instruction: "secret prompt", Enabled: true, Version: 1},
 				{ID: "retired", Instruction: "x", Enabled: false, Version: 1}}})
+		case r.URL.Path == "/v1/skills": // authz: the skills this caller may use (P47)
+			_ = json.NewEncoder(w).Encode(map[string]any{"skills": []SkillDef{{ID: "refunds", Description: "how to refund", Body: "steps", Agents: []string{"ops_assistant"}}, {ID: "everywhere", Description: "d", Body: "b"}}})
 		case r.URL.Path == "/v1/agents/tools": // authz: tool lists from the admin UI
 			_ = json.NewEncoder(w).Encode(map[string]any{"agents": map[string][]AgentTool{
 				"ops_assistant": {{Tool: "query_orders"}}, "doc_assistant": {{Tool: "search_docs"}}, "mcp": {{Tool: "query_orders"}}}})

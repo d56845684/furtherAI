@@ -139,7 +139,7 @@ export default function Observe() {
       k.n++
       k.ms += s.ms
       k.chars += s.result_chars ?? 0
-      if (s.status !== 'ok') k.bad++
+      if (s.status !== 'ok' && s.status !== 'awaiting_confirmation') k.bad++
       return a
     }, {}),
   ).sort((a, b) => b[1].ms - a[1].ms)
@@ -354,7 +354,11 @@ export default function Observe() {
                         {open.has(s.id) ? '▾' : '▸'} {i + 1}
                       </Table.Td>
                       <Table.Td>
-                        <Badge variant="light" color={s.type === 'llm' ? 'blue' : s.status === 'ok' ? 'teal' : 'red'} mr={6}>
+                        <Badge
+                          variant="light"
+                          color={s.type === 'llm' ? 'blue' : s.status === 'ok' ? 'teal' : s.status === 'awaiting_confirmation' ? 'yellow' : 'red'}
+                          mr={6}
+                        >
                           {s.type === 'llm' ? 'LLM' : '工具'}
                         </Badge>
                         <Text span size="sm" ff="monospace">
@@ -385,7 +389,7 @@ export default function Observe() {
                           ? s.calls?.length
                             ? `決定呼叫 ${s.calls.join('、')}`
                             : '寫出回答'
-                          : `${s.status} · 回傳 ${num(s.result_chars ?? 0)} 字`}
+                          : `${s.status === 'awaiting_confirmation' ? '等使用者確認' : s.status} · 回傳 ${num(s.result_chars ?? 0)} 字`}
                       </Table.Td>
                     </Table.Tr>
                     {open.has(s.id) &&

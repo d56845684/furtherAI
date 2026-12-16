@@ -309,6 +309,7 @@ window.fetch = async (input, init) => {
   if (path === '/auth/providers') return json({ providers: [] })
   if (path.startsWith('/v1/admin/traces')) return json({ items: [] })
   if (path.startsWith('/v1/admin/eval-suites')) return json({ items: [], next_cursor: null })
+  if (path.startsWith('/v1/admin/skills')) return json({ items: [], next_cursor: null })
   if (path.startsWith('/v1/admin/evals')) return json({ items: [], next_cursor: null, month_cost_usd: 0, budget_usd: 0 })
   if (path.startsWith('/v1/admin/api-keys'))
     return json({

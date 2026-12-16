@@ -18,9 +18,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/valkey-io/valkey-go"
-	"google.golang.org/adk/model"
-	"google.golang.org/adk/session"
-	"google.golang.org/adk/telemetry"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/telemetry"
 
 	"github.com/ikala/agent-platform/internal/audit"
 	"github.com/ikala/agent-platform/internal/auth"
@@ -46,13 +46,25 @@ func main() {
 		fatal(log, "otel", err)
 	}
 	defer func() { _ = otelShutdown(context.Background()) }()
+	// ponytail: ADK v2's default span format (GenAI semconv 1.44) reaches Langfuse as raw OTLP
+	// kvlist JSON for tool arguments and messages, and names the model without its provider, so
+	// neither Langfuse nor the observability page (authz/traces.go) can read arguments, tool status
+	// or cost. Stay on the earlier format, which ADK keeps until at least 2027-03-31; before then,
+	// either Langfuse reads the new format or traces.go decodes kvlist and the prices are re-registered.
+	if httpx.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "" {
+		_ = os.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_36")
+	}
 	// adk-go records prompt/response text on generate_content spans only when its
 	// own telemetry package is told to. Hand it our provider; hide the OTLP env so
 	// it does not build a second exporter (fail-soft: tracing still works without it).
 	if httpx.Getenv("OTEL_CAPTURE_CONTENT") == "true" && otelx.Provider() != nil {
 		saved := httpx.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
 		_ = os.Unsetenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-		if _, err := telemetry.New(ctx, telemetry.WithOtelToCloud(false), telemetry.WithTracerProvider(otelx.Provider()), telemetry.WithGenAICaptureMessageContent(true)); err != nil {
+		// ADK v2 reads where message content may go from this variable (once, at the first span); spans only — nothing here reads log events
+		if httpx.Getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT") == "" {
+			_ = os.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_ONLY")
+		}
+		if _, err := telemetry.New(ctx, telemetry.WithOtelToCloud(false), telemetry.WithTracerProvider(otelx.Provider())); err != nil {
 			log.Warn("adk telemetry content capture not enabled", "err", err)
 		}
 		_ = os.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", saved)

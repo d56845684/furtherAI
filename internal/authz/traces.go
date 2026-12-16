@@ -115,6 +115,30 @@ type traceStep struct {
 	Version     string   `json:"version,omitempty"` // tool: the version that ran, when it was not the default (from the audit log)
 }
 
+// mergedTools is the span ADK v2 wraps around tool calls the model asked for in one
+// go; the calls themselves have their own spans, so it is not a step.
+const mergedTools = "(merged tools)"
+
+// toolStatus reads the status the gateway (or bff, for a refusal) put in a tool
+// span's output: "" when the output is not that shape or says ok.
+func toolStatus(out json.RawMessage) string {
+	var text string
+	if json.Unmarshal(out, &text) == nil { // Langfuse hands the output back as a JSON string
+		out = json.RawMessage(text)
+	}
+	var v struct {
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal(out, &v)
+	switch v.Status {
+	case "", "ok":
+		return ""
+	case "confirmation_required", "awaiting_approver":
+		return "awaiting_confirmation"
+	}
+	return v.Status
+}
+
 // toolRun is what the audit log knows about one tool call that the trace does not (P37).
 type toolRun struct {
 	tool, version, outcome string
@@ -267,8 +291,8 @@ func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject
 					ids = append(ids, reqID(t))
 				}
 			}
-			rows, err := s.AuditDB.Query(ctx, `SELECT request_id::text, tool, COALESCE(details->>'version', ''), outcome, (details->'run'->>'cost_usd')::float8
-				FROM audit.events WHERE request_id = ANY($1::uuid[]) AND action IN ('tool.invoke', 'authz.denied') AND tool IS NOT NULL AND tenant_id = $2 ORDER BY occurred_at, id`, ids, sub.TenantID)
+			rows, err := s.AuditDB.Query(ctx, `SELECT request_id::text, tool, COALESCE(details->>'version', ''), CASE action WHEN 'tool.confirm_required' THEN 'awaiting_confirmation' ELSE outcome END, (details->'run'->>'cost_usd')::float8
+				FROM audit.events WHERE request_id = ANY($1::uuid[]) AND action IN ('tool.invoke', 'authz.denied', 'tool.limit', 'tool.confirm_required') AND tool IS NOT NULL AND tenant_id = $2 ORDER BY occurred_at, id`, ids, sub.TenantID)
 			if err != nil {
 				return err
 			}
@@ -313,6 +337,9 @@ func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject
 					tt.AgentID = strings.TrimPrefix(o.Name, "invoke_agent ")
 					continue
 				}
+				if o.Name == mergedTools {
+					continue
+				}
 				if o.Type == "GENERATION" {
 					st.Type, st.TokensIn, st.TokensOut, st.CostUSD = "llm", int(o.InTok), int(o.OutTok), o.Cost
 					tt.TokensIn, tt.TokensOut, tt.Model = tt.TokensIn+st.TokensIn, tt.TokensOut+st.TokensOut, o.Model
@@ -325,13 +352,17 @@ func (s *Service) listTraces(w http.ResponseWriter, r *http.Request, sub Subject
 					if o.Level == "ERROR" {
 						st.Status = "error"
 					}
-					// ponytail: the k-th audit row of a tool (ran, or refused by policy) is taken as its k-th span;
-					// a call stopped by a confirmation or a rate limit has a span and neither row, which shifts
-					// later calls of that tool in the same turn
+					if own := toolStatus(o.Output); own != "" { // what the gateway answered this very call
+						st.Status = own
+					}
+					// ponytail: the k-th audit row of a tool (ran, refused by policy or a limit, or held for the
+					// user's confirmation) is taken as its k-th span; a call refused before authz (bad arguments,
+					// unknown tool) has a span and no row, which shifts version / cost of later calls of that tool
+					// in the same turn. The status does not shift: it comes from the span's own output first.
 					if i := slices.IndexFunc(left, func(x toolRun) bool { return x.tool == o.Name }); i >= 0 {
 						st.Version, st.CostUSD = left[i].version, left[i].cost
 						// the tool span is "ok" whenever the HTTP call returned; what happened is in the audit log
-						if oc := left[i].outcome; oc != "" && oc != audit.OutcomeSuccess {
+						if oc := left[i].outcome; st.Status == "ok" && oc != "" && oc != audit.OutcomeSuccess {
 							st.Status = oc
 						}
 						if c := left[i].cost; c != nil {
@@ -426,7 +457,7 @@ func (s *Service) traceDetail(w http.ResponseWriter, r *http.Request, sub Subjec
 		}
 	}
 	for _, o := range obs {
-		if o.Type == "GENERATION" || o.Type == "TOOL" {
+		if (o.Type == "GENERATION" || o.Type == "TOOL") && o.Name != mergedTools {
 			steps[o.ID] = []traceChild{}
 			walk(o.ID, o, 0)
 		}

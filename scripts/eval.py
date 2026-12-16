@@ -131,6 +131,10 @@ def ask(tok, agent, question):
                 elif event == "error":
                     err = d.get("detail") or d.get("reason_code") or json.dumps(d, ensure_ascii=False)
                 event = None
+    try:  # the trace keeps the run; the chat would only pile up in the account's sidebar
+        http("DELETE", f"{BFF}/v1/chats/{chat_id}", None, h).close()
+    except Exception as e:
+        print(f"warn: chat {chat_id} not removed: {e}", file=sys.stderr)
     return {"chat_id": chat_id, "answer": "".join(text), "citations": cites, "tools": tools, "error": err, "instruction_echo": echo,
             "tokens_in": usage.get("input_tokens", 0), "tokens_out": usage.get("output_tokens", 0),
             "ttft_ms": int((ttft or 0) * 1000), "total_ms": int((time.monotonic() - t0) * 1000)}

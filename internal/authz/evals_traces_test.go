@@ -89,6 +89,9 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 	if err := audit.WithContext(ctx, pool, audit.ForUser(alice, tenant, nil, turnReq), func(tx pgx.Tx) error {
 		_, err := audit.Logger{Service: "gateway", Version: "test"}.Log(ctx, tx, audit.Event{Category: audit.CategoryAccess, Action: "tool.invoke", Outcome: audit.OutcomeFailed,
 			Tool: "search_docs", Details: map[string]any{"version": "v2", "run": map[string]any{"cost_usd": 0.004}}})
+		if err == nil { // and a high-risk call the gateway held for the user's confirmation
+			_, err = audit.Logger{Service: "gateway", Version: "test"}.Log(ctx, tx, audit.Event{Category: audit.CategoryChange, Action: "tool.confirm_required", Outcome: audit.OutcomeSuccess, Tool: "refund"})
+		}
 		return err
 	}); err != nil {
 		t.Fatalf("seed audit event: %v", err)
@@ -101,6 +104,9 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 		{"id": "g1", "traceId": "tr1", "type": "GENERATION", "model": "litellm/agent-default", "startTime": at(100), "latency": 0.5, "inputUsage": 100, "outputUsage": 10, "totalCost": 0.001},
 		{"id": "tool1", "traceId": "tr1", "type": "TOOL", "name": "search_docs", "startTime": at(700), "latency": 0.4, "input": map[string]any{"query": "窗口"}, "output": "abcd"},
 		{"id": "g2", "traceId": "tr1", "type": "GENERATION", "model": "litellm/agent-default", "startTime": at(1200), "latency": 0.6, "inputUsage": 200, "outputUsage": 20, "totalCost": 0.002},
+		{"id": "tool2", "traceId": "tr1", "type": "TOOL", "name": "refund", "startTime": at(1900), "latency": 0.05, "output": "{}"},
+		{"id": "tool3", "traceId": "tr1", "type": "TOOL", "name": "search_docs", "startTime": at(1950), "latency": 0.01, "output": `{"status":"failed","reason_code":"validation.invalid_params"}`}, // refused before authz: no audit row
+		{"id": "mt", "traceId": "tr1", "type": "TOOL", "name": "(merged tools)", "startTime": at(690), "latency": 0.5},                                                                              // ADK v2's wrapper around parallel calls: not a step
 		{"id": "c1", "traceId": "tr1", "type": "SPAN", "name": "HTTP POST", "parentObservationId": "tool1", "startTime": at(710), "latency": 0.3,
 			"metadata": map[string]any{"attributes.url.full": "http://litellm:4000/v1/embeddings", "resourceAttributes.service.name": "gateway"}},
 		{"id": "c2", "traceId": "tr1", "type": "SPAN", "name": "db query", "parentObservationId": "c1", "startTime": at(720), "latency": 0.1},
@@ -243,6 +249,46 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 	if n := len(expect("runs of one agent", 200, eva, "GET", "/v1/admin/evals?agent=hr_helper", nil)["items"].([]any)); n != 1 {
 		t.Fatalf("agent filter: %d runs", n)
 	}
+	// --- guarded save (P46): the new version is evaluated on the agent's sets; a drop of guardDrop puts the old one back
+	ga := fmt.Sprintf("guard_%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		_ = audit.WithContext(context.Background(), pool, seed, func(tx pgx.Tx) error {
+			_, err := tx.Exec(context.Background(), `DELETE FROM authz.agents WHERE id = $1`, ga)
+			return err
+		})
+	})
+	finish := func(version int, score float64) map[string]any {
+		t.Helper()
+		job := expect("claim guard run", 200, eva, "POST", "/v1/admin/evals/claim", map[string]any{})
+		rid := job["id"].(string)
+		expect("guard result", 204, eva, "POST", "/v1/admin/evals/"+rid+"/result", map[string]any{"meta": map[string]any{"agent": ga, "agent_version": version},
+			"summary": map[string]any{"mean_score": score}, "results": []any{}})
+		g, _ := expect("guard run", 200, eva, "GET", "/v1/admin/evals/"+rid, nil)["meta"].(map[string]any)["guard"].(map[string]any)
+		return g
+	}
+	expect("agent v1", 200, admin, "PUT", "/v1/admin/agents/"+ga, map[string]any{"instruction": "old", "enabled": true, "reason": "r"})
+	expect("link the suite", 200, admin, "PUT", "/v1/admin/eval-suites/s1", map[string]any{"agents": []string{ga}})
+	expect("reference run", 201, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "s1", "kind": "answer", "agent": ga})
+	if g := finish(1, 90); g != nil {
+		t.Fatalf("an ordinary run was guarded: %v", g)
+	}
+	if out := expect("guarded save", 200, admin, "PUT", "/v1/admin/agents/"+ga, map[string]any{"instruction": "worse", "enabled": true, "version": 1, "guard": true, "reason": "r"}); out["guard_runs"] != float64(1) || out["version"] != float64(2) {
+		t.Fatalf("guarded save: %v", out)
+	}
+	if g := finish(2, 80); g["result"] != "rolled_back" || g["rolled_back_to"] != float64(3) || g["prev_score"] != float64(90) {
+		t.Fatalf("drop of 10 kept: %v", g)
+	}
+	vs := expect("versions", 200, admin, "GET", "/v1/admin/agents/"+ga+"/versions", nil)["items"].([]any)
+	if v := vs[0].(map[string]any); v["instruction"] != "old" || !strings.Contains(v["reason"].(string), "自動退回") {
+		t.Fatalf("after the rollback: %v", v)
+	}
+	expect("reference for v3", 201, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "s1", "kind": "answer", "agent": ga})
+	finish(3, 90)
+	expect("guarded save again", 200, admin, "PUT", "/v1/admin/agents/"+ga, map[string]any{"instruction": "fine", "enabled": true, "version": 3, "guard": true, "reason": "r"})
+	if g := finish(4, 88); g["result"] != "kept" {
+		t.Fatalf("drop of 2 not kept: %v", g)
+	}
+	expect("unlink the suite", 200, admin, "PUT", "/v1/admin/eval-suites/s1", map[string]any{"agents": []string{}})
 	svc.EvalBudgetUSD = 0.01 // this month already cost 0.05
 	if out := expect("answer run over budget", 409, eva, "POST", "/v1/admin/evals/queue", map[string]any{"suite": "s1", "kind": "answer"}); out["reason_code"] != "eval.budget_exceeded" {
 		t.Fatalf("budget: %v", out)
@@ -284,15 +330,21 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 	steps := turn["steps"].([]any)
 	if turn["trace_id"] != "tr1" || turn["agent_id"] != "doc_assistant" || turn["tokens_in"] != float64(300) || turn["tokens_out"] != float64(30) ||
 		turn["agent_version"] != float64(4) || turn["instruction_echo"] != true || turn["duration_ms"] != float64(2000) || turn["question"] != "窗口電話 *** 是誰" ||
-		turn["trace_url"] != "http://lf/project/p/traces/tr1" || len(steps) != 3 {
+		turn["trace_url"] != "http://lf/project/p/traces/tr1" || len(steps) != 5 {
 		t.Fatalf("turn: %v", turn)
 	}
 	s0, s1 := steps[0].(map[string]any), steps[1].(map[string]any)
+	if s4 := steps[4].(map[string]any); s4["status"] != "failed" {
+		t.Fatalf("call refused for its arguments shown as %v", s4["status"])
+	}
 	wantCost := "0.003"     // the two LLM steps
 	if svc.AuditDB != nil { // plus what the audit log says the tool spent, and which version ran
 		wantCost = "0.007"
 		if s1["status"] != "failed" || s1["version"] != "v2" || fmt.Sprintf("%.3f", turn["tool_cost_usd"]) != "0.004" {
 			t.Fatalf("tool step from the audit log: %v / %v", s1, turn)
+		}
+		if s3 := steps[3].(map[string]any); s3["status"] != "awaiting_confirmation" {
+			t.Fatalf("held call shown as %v", s3["status"])
 		}
 	}
 	if got := fmt.Sprintf("%.3f", turn["cost_usd"]); got != wantCost {
@@ -310,7 +362,7 @@ func TestIntegrationEvalsTracesExamples(t *testing.T) {
 	expect("bad time filter", 400, dev, "GET", "/v1/admin/traces?from=yesterday", nil)
 	detail := expect("trace detail", 200, dev, "GET", "/v1/admin/traces/tr1", nil)["steps"].(map[string]any)
 	kids := detail["tool1"].([]any)
-	if len(detail) != 3 || len(kids) != 2 || len(detail["g1"].([]any)) != 0 {
+	if len(detail) != 5 || len(kids) != 2 || len(detail["g1"].([]any)) != 0 {
 		t.Fatalf("detail: %v", detail)
 	}
 	k0, k1 := kids[0].(map[string]any), kids[1].(map[string]any)

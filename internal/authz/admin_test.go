@@ -210,6 +210,56 @@ func TestIntegrationAdmin(t *testing.T) {
 	st, out, _ = call(admin, "PUT", "/v1/admin/agents/mcp", map[string]any{"instruction": "x", "reason": "r"})
 	want("reserved agent id", st, 400, out)
 
+	// skills (P47): admin-only CRUD with a reason; /v1/skills hands a caller the enabled skills their roles allow
+	sk := "sk-" + strings.ToLower(strings.ReplaceAll(run, "_", "-"))
+	skill := func(as string, body map[string]any) (int, map[string]any) {
+		st, out, _ := call(as, "PUT", "/v1/admin/skills/"+sk, body)
+		return st, out
+	}
+	has := func(as string) bool {
+		st, out, _ := call(as, "GET", "/v1/skills", nil)
+		want("usable skills", st, 200, out)
+		return slices.ContainsFunc(out["skills"].([]any), func(x any) bool { return x.(map[string]any)["id"] == sk })
+	}
+	st, out = skill(alice, map[string]any{"description": "d", "body": "b", "reason": "r"})
+	want("skill by a non-admin", st, 403, out)
+	st, out = skill(admin, map[string]any{"description": "d", "body": "b"})
+	want("skill without a reason", st, 400, out)
+	st, out = skill(admin, map[string]any{"description": "d", "body": "", "reason": "r"})
+	want("skill without a body", st, 400, out)
+	st, out, _ = call(admin, "PUT", "/v1/admin/skills/Bad_Name", map[string]any{"description": "d", "body": "b", "reason": "r"})
+	want("skill with a bad id", st, 400, out)
+	st, out = skill(admin, map[string]any{"description": "請假怎麼算", "body": "第一版作法", "agents": []string{ag}, "reason": "建立"})
+	want("create skill", st, 200, out)
+	if out["enabled"] != true || !has(alice) {
+		t.Fatalf("a new skill is off or hidden: %v", out)
+	}
+	st, out = skill(admin, map[string]any{"description": "請假怎麼算", "body": "第二版作法", "agents": []string{ag}, "allow_roles": []string{"no_such_role"}, "reason": "限縮"})
+	want("update skill", st, 200, out)
+	if has(alice) || !has(admin) {
+		t.Fatalf("restricted skill: alice has it = %v, admin has it = %v", has(alice), has(admin))
+	}
+	st, out, _ = call(admin, "GET", "/v1/admin/skills/"+sk, nil)
+	want("read skill", st, 200, out)
+	if out["body"] != "第二版作法" {
+		t.Fatalf("skill after update: %v", out)
+	}
+	st, out, _ = call(alice, "GET", "/v1/admin/skills", nil)
+	want("skill list by a non-admin", st, 403, out)
+	st, out, _ = call(admin, "GET", "/v1/admin/skills?limit=500", nil)
+	want("skill list", st, 200, out)
+	st, out = skill(admin, map[string]any{"description": "d", "body": "b", "enabled": false, "reason": "停用"})
+	want("disable skill", st, 200, out)
+	if has(admin) {
+		t.Fatal("a disabled skill is still handed out")
+	}
+	st, out, _ = call(admin, "DELETE", "/v1/admin/skills/"+sk, nil)
+	want("delete skill without a reason", st, 400, out)
+	st, out, _ = call(admin, "DELETE", "/v1/admin/skills/"+sk, nil, "X-Change-Reason", "不用了")
+	want("delete skill", st, 204, out)
+	st, out, _ = call(admin, "GET", "/v1/admin/skills/"+sk, nil)
+	want("deleted skill", st, 404, out)
+
 	// create role, missing reason → 400; with reason → 201 + ETag
 	role := "r_" + run
 	st, out, _ = call(admin, "POST", "/v1/admin/roles", map[string]any{"id": role})

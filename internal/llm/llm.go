@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"google.golang.org/adk/model"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 
 	"github.com/ikala/agent-platform/internal/auth"
@@ -63,6 +63,9 @@ func NewLiteLLM(cfg Config) *LiteLLM {
 }
 
 func (m *LiteLLM) Name() string { return "litellm/" + m.cfg.Model }
+
+// Capabilities: nothing optional — no agent here sets an output schema (ADK v2).
+func (m *LiteLLM) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *LiteLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {

@@ -27,6 +27,7 @@
 | `0023_agents` | `authz.agents`、`authz.agent_versions`：agent 定義（提示詞、模型、上限、啟用）與版本歷史，並帶入原本寫在程式裡的兩個 agent（P29） | `migrator` |
 | `0024_agent_roles` | `authz.agents.allow_roles`：哪些角色看得到、用得到這個 agent；空 = 所有人（P36） | `migrator` |
 | `0025_eval_suite_scope` | `authz.eval_suites` 加 `description`、`agents`（適用的 agent）、`allow_roles`（誰看得到、跑得了）（P38） | `migrator` |
+| `0026_skills` | `authz.skills`：給 agent 的技能（名稱、什麼時候用、完整作法、掛在哪些 agent、哪些角色適用）（P47） | `migrator` |
 
 ## 執行
 

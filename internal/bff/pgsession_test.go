@@ -13,7 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"google.golang.org/adk/session"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 
 	"github.com/ikala/agent-platform/internal/audit"
@@ -82,9 +82,9 @@ func TestIntegrationPGSessions(t *testing.T) {
 	}
 
 	// append user + model events (ADK-style ids are not uuids)
-	userEv := session.NewEvent("inv-1")
+	userEv := session.NewEvent(ctx, "inv-1")
 	userEv.Author, userEv.Content = "user", genai.NewContentFromText("幫我查訂單\n第二行不進標題", genai.RoleUser)
-	modelEv := session.NewEvent("inv-1")
+	modelEv := session.NewEvent(ctx, "inv-1")
 	modelEv.Author = "ops_assistant"
 	modelEv.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "query_orders", Args: map[string]any{"status": "paid"}}}}}
 	modelEv.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 11, CandidatesTokenCount: 3}

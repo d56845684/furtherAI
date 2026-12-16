@@ -23,7 +23,7 @@ import {
   TextInput,
   Title,
 } from '@mantine/core'
-import { Compass, FileText, Gauge, KeyRound, Bot, ScrollText, Shield, Sparkles, Users, Wrench, type LucideIcon } from 'lucide-react'
+import { BookOpen, Compass, FileText, Gauge, KeyRound, Bot, ScrollText, Shield, Sparkles, Users, Wrench, type LucideIcon } from 'lucide-react'
 import {
   api,
   every,
@@ -42,6 +42,7 @@ import {
   type Role,
   type Subject,
   type AgentAdmin,
+  type Skill,
   type AgentTool,
   type ToolAdmin,
   type ToolDef,
@@ -54,11 +55,12 @@ import { Badge, classification, dialog } from './ui'
 // else's change. Pickers are checkbox lists built from data the page already
 // has (roles, subjects, agents' tools); free text stays possible.
 
-type Tab = 'roles' | 'tools' | 'agents' | 'subjects' | 'documents' | 'concepts' | 'quality' | 'keys' | 'audit'
+type Tab = 'roles' | 'tools' | 'agents' | 'skills' | 'subjects' | 'documents' | 'concepts' | 'quality' | 'keys' | 'audit'
 const tabs: [Tab, string, LucideIcon][] = [
   ['roles', '角色', Shield],
   ['tools', '工具', Wrench],
   ['agents', 'Agent', Bot],
+  ['skills', '技能', BookOpen],
   ['subjects', '使用者', Users],
   ['documents', '文件 ACL', FileText],
   ['concepts', '概念', Compass],
@@ -146,6 +148,7 @@ export default function Admin() {
       {tab === 'roles' && <Roles {...ctx} />}
       {tab === 'tools' && <Tools guard={guard} />}
       {tab === 'agents' && <Agents guard={guard} roles={opts.roles} subjects={opts.subjects} />}
+      {tab === 'skills' && <Skills guard={guard} opts={opts} subjects={opts.subjects} />}
       {tab === 'subjects' && <Subjects {...ctx} />}
       {tab === 'documents' && <Documents {...ctx} />}
       {tab === 'concepts' && <Concepts guard={guard} opts={opts} />}
@@ -262,7 +265,7 @@ const DROP = 5
 const MCP = 'mcp'
 type DraftMsg = { role: 'user' | 'assistant'; content: string }
 type AgentDraft = { id: string; description: string; instruction: string; max_turns: number; tools: string[] }
-type AgentEdit = { isNew: boolean; a: AgentAdmin; picked: Record<string, string>; reason: string } // picked: tool → version
+type AgentEdit = { isNew: boolean; a: AgentAdmin; picked: Record<string, string>; reason: string; guard?: boolean } // picked: tool → version
 const blankAgent: AgentAdmin = {
   id: '',
   description: '',
@@ -336,6 +339,7 @@ function Agents({ guard, roles, subjects: roleSubjects }: { guard: Guard; roles:
       a: { ...(base?.a ?? blankAgent), ...(base ? {} : { id: d.id }), description: d.description, instruction: d.instruction, max_turns: d.max_turns },
       picked: Object.fromEntries(d.tools.map((t) => [t, base?.picked[t] ?? ''])),
       reason: base?.reason ?? '',
+      guard: base?.guard,
     })
   }
   // leaving a revision without taking the draft goes back to the form as it was
@@ -365,11 +369,13 @@ function Agents({ guard, roles, subjects: roleSubjects }: { guard: Guard; roles:
     setTrial({ text: '', busy: false, out: null })
     setEdit({ isNew, a, picked: Object.fromEntries((lists[a.id] ?? []).map((t) => [t.tool, t.version])), reason: '' })
   }
+  // question sets linked to the agent: what a guarded save (P46) evaluates the new version on
+  const guardSets = (id: string) => evals.suites.filter((s) => s.agents.includes(id)).length
   const save = () =>
     guard(async () => {
       if (!edit) return
       const { a, reason } = edit
-      if (a.id !== MCP) await api.admin.send('PUT', `/v1/admin/agents/${a.id}`, { ...a, reason })
+      if (a.id !== MCP) await api.admin.send('PUT', `/v1/admin/agents/${a.id}`, { ...a, reason, guard: !!edit.guard && guardSets(a.id) > 0 })
       // tools that left the catalog stay as they are: this editor only changes what it shows
       const kept = (lists[a.id] ?? []).filter((x) => !catalog.some((t) => t.name === x.tool))
       const tools = [...kept, ...catalog.filter((t) => t.name in edit.picked).map((t) => ({ tool: t.name, version: edit.picked[t.name] }))]
@@ -761,6 +767,19 @@ function Agents({ guard, roles, subjects: roleSubjects }: { guard: Guard; roles:
               value={edit.reason}
               onChange={(e) => setEdit({ ...edit, reason: e.currentTarget.value })}
             />
+            {!edit.isNew && edit.a.id !== MCP && (
+              <Checkbox
+                label={`儲存後自動評測，平均分數掉 ${DROP} 分以上就自動退回 v${edit.a.version}`}
+                description={
+                  guardSets(edit.a.id)
+                    ? `會在 ${guardSets(edit.a.id)} 份關聯的評測集上各跑一次；評測期間（約幾分鐘）新版已經上線`
+                    : '這個助理沒有關聯的評測集（到「問答品質」的評測集設定裡關聯）'
+                }
+                disabled={!guardSets(edit.a.id)}
+                checked={!!edit.guard && guardSets(edit.a.id) > 0}
+                onChange={(e) => setEdit({ ...edit, guard: e.currentTarget.checked })}
+              />
+            )}
             <Group justify="flex-end">
               <Button variant="default" onClick={() => setEdit(null)}>
                 取消
@@ -1654,6 +1673,170 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
 }
 
 // Every API key in the tenant with its usage; revoking needs a reason.
+// Skills (P47): instructions an agent reads only when a request calls for them.
+// The agent always sees the name and the description; the body is loaded on
+// demand, so the description has to say when the skill applies.
+function Skills({ guard, opts, subjects }: { guard: Guard; opts: Options; subjects: Subject[] }) {
+  const [items, setItems] = useState<Skill[]>([])
+  const [agentIds, setAgentIds] = useState<string[]>([])
+  const load = () =>
+    guard(async () => {
+      const [skills, agents] = await Promise.all([every<Skill>('/v1/admin/skills'), api.admin.get<{ agents: AgentAdmin[] }>('/v1/admin/agents?limit=500')])
+      setItems(skills)
+      setAgentIds(agents.agents.map((a) => a.id))
+    })
+  useEffect(() => void load(), [])
+  const edit = (k: Skill | null) =>
+    guard(async () => {
+      const v = await dialog.form({
+        title: k ? `修改技能：${k.id}` : '新增技能',
+        body: '助理每次只看到名稱和「什麼時候用」，判斷用得上才會讀完整作法；所以「什麼時候用」要寫清楚適用的情境。',
+        confirmText: '儲存',
+        withReason: true,
+        fields: [
+          ...(k
+            ? []
+            : [
+                {
+                  name: 'id',
+                  label: '名稱',
+                  placeholder: 'leave-policy',
+                  hint: '小寫英文、數字與連字號，建立後不能改',
+                  required: true,
+                  pattern: /^[a-z][a-z0-9-]{0,63}$/,
+                },
+              ]),
+          {
+            name: 'description',
+            label: '什麼時候用',
+            defaultValue: k?.description,
+            placeholder: '使用者問到請假天數、假別或請假流程時',
+            required: true,
+            multiline: true,
+          },
+          {
+            name: 'body',
+            label: '完整作法',
+            defaultValue: k?.body,
+            placeholder: '一步一步寫：先查什麼、怎麼判斷、回答要包含哪些內容',
+            required: true,
+            multiline: true,
+          },
+          {
+            name: 'agents',
+            label: '掛在哪些助理上',
+            hint: '不選 = 所有助理都有這個技能',
+            defaultValue: k?.agents.join(', '),
+            options: agentIds.map((id) => ({ value: id })),
+            allowOther: true,
+          },
+          {
+            name: 'allow_roles',
+            label: '誰可以使用',
+            hint: '不選 = 用得到該助理的人都適用；選了之後，只有具備其中任一角色的人和 platform_admin 對話時，助理才有這個技能',
+            defaultValue: k?.allow_roles.join(', '),
+            options: opts.roles.map((r) => ({ value: r.id, hint: r.description ?? undefined })),
+            allowOther: true,
+          },
+          { name: 'enabled', label: '狀態', defaultValue: !k || k.enabled ? 'on' : '', options: [{ value: 'on', label: '啟用' }] },
+        ],
+      })
+      if (!v) return
+      await api.admin.send('PUT', `/v1/admin/skills/${k?.id ?? v.id}`, {
+        description: v.description,
+        body: v.body,
+        agents: csv(v.agents),
+        allow_roles: csv(v.allow_roles),
+        enabled: v.enabled === 'on',
+        reason: v.reason,
+      })
+      await load()
+    })
+  const remove = (k: Skill) =>
+    guard(async () => {
+      const v = await dialog.form({
+        title: `刪除技能「${k.id}」`,
+        body: '刪除後助理立刻不再有這個技能，內容只留在稽核紀錄裡。只是暫時不用的話，改成停用即可。',
+        danger: true,
+        withReason: true,
+        fields: [],
+      })
+      if (!v) return
+      await api.admin.del(`/v1/admin/skills/${k.id}`, v.reason)
+      await load()
+    })
+  return (
+    <Paper p="md">
+      <Group mb="sm" justify="space-between">
+        <Group>
+          <Text fw={600}>技能</Text>
+          <MBadge color="gray">{items.filter((k) => k.enabled).length} 啟用</MBadge>
+          <Text size="sm" c="dimmed">
+            給助理的作法說明，用得上才讀；只有 platform_admin 能新增、修改、刪除
+          </Text>
+        </Group>
+        <Button size="xs" onClick={() => void edit(null)}>
+          新增技能
+        </Button>
+      </Group>
+      <Table.ScrollContainer minWidth={800}>
+        <Table highlightOnHover verticalSpacing="sm">
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>名稱</Table.Th>
+              <Table.Th>什麼時候用</Table.Th>
+              <Table.Th>助理</Table.Th>
+              <Table.Th>誰可以使用</Table.Th>
+              <Table.Th w={80}>狀態</Table.Th>
+              <Table.Th>最後修改</Table.Th>
+              <Table.Th></Table.Th>
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            {items.map((k) => (
+              <Table.Tr key={k.id} c={k.enabled ? undefined : 'dimmed'}>
+                <Table.Td ff="monospace" fz="sm" style={{ whiteSpace: 'nowrap' }}>
+                  {k.id}
+                </Table.Td>
+                <Table.Td>
+                  {k.description}
+                  <Text size="xs" c="dimmed">
+                    作法 {k.body.length} 字
+                  </Text>
+                </Table.Td>
+                <Table.Td>{k.agents.length ? k.agents.join('、') : '全部'}</Table.Td>
+                <Table.Td>{k.allow_roles.length ? `限 ${k.allow_roles.join('、')}` : '所有人'}</Table.Td>
+                <Table.Td>{k.enabled ? <Badge tone="ok">啟用</Badge> : <Badge tone="muted">停用</Badge>}</Table.Td>
+                <Table.Td style={{ whiteSpace: 'nowrap' }}>
+                  {when(k.updated_at)}
+                  <Text size="xs" c="dimmed">
+                    {nameOf(subjects, k.updated_by)}
+                  </Text>
+                </Table.Td>
+                <Table.Td ta="right" style={{ whiteSpace: 'nowrap' }}>
+                  <Button size="compact-xs" variant="subtle" onClick={() => void edit(k)}>
+                    修改
+                  </Button>
+                  <Button size="compact-xs" variant="subtle" color="red" onClick={() => void remove(k)}>
+                    刪除
+                  </Button>
+                </Table.Td>
+              </Table.Tr>
+            ))}
+            {!items.length && (
+              <Table.Tr>
+                <Table.Td colSpan={7} c="dimmed" ta="center">
+                  還沒有技能
+                </Table.Td>
+              </Table.Tr>
+            )}
+          </Table.Tbody>
+        </Table>
+      </Table.ScrollContainer>
+    </Paper>
+  )
+}
+
 function APIKeys({ guard }: { guard: Guard }) {
   const [items, setItems] = useState<APIKey[]>([])
   const load = () => guard(async () => setItems(await every<APIKey>('/v1/admin/api-keys')))
@@ -2064,6 +2247,17 @@ function Quality({ guard, opts }: { guard: Guard; opts: Options }) {
               <Table.Tr key={r.id} onClick={() => void show(r)} style={{ cursor: 'pointer' }}>
                 <Table.Td>
                   {r.suite} {r.baseline && <Badge tone="muted">基準線</Badge>}
+                  {r.meta.guard && (
+                    <Badge tone={r.meta.guard.result === 'rolled_back' ? 'bad' : r.meta.guard.result === 'kept' ? 'ok' : 'muted'}>
+                      {r.meta.guard.result === 'rolled_back'
+                        ? `掉分，已退回 v${r.meta.guard.from_version}`
+                        : r.meta.guard.result === 'kept'
+                          ? '把關通過'
+                          : r.meta.guard.result === 'no_reference'
+                            ? '把關：舊版沒有分數可比'
+                            : '把關：之後又改過'}
+                    </Badge>
+                  )}
                 </Table.Td>
                 <Table.Td>{ans ? `回答${(r.meta.repeat ?? 1) > 1 ? ` ×${r.meta.repeat}` : ''}` : '檢索'}</Table.Td>
                 <Table.Td>{when(r.ran_at)}</Table.Td>

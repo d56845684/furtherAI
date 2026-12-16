@@ -216,13 +216,27 @@ func (s *Service) finishEval(w http.ResponseWriter, r *http.Request, sub Subject
 	if !isJSON(b.Meta, '{') {
 		b.Meta = json.RawMessage(`{}`)
 	}
-	tag, err := tx.Exec(r.Context(), `UPDATE authz.eval_runs SET status = $3, error = nullif($4, ''), meta = meta || $5::jsonb, summary = $6, results = $7
-		WHERE tenant_id = $1 AND id::text = $2 AND status = 'running'`, sub.TenantID, r.PathValue("id"), status, b.Error, []byte(b.Meta), []byte(b.Summary), []byte(b.Results))
+	var suite, agent string
+	var from *int
+	var score *float64
+	err := tx.QueryRow(r.Context(), `UPDATE authz.eval_runs SET status = $3, error = nullif($4, ''), meta = meta || $5::jsonb, summary = $6, results = $7
+		WHERE tenant_id = $1 AND id::text = $2 AND status = 'running'
+		RETURNING suite, COALESCE(params->>'agent', ''), (params->'guard'->>'from_version')::int, (summary->>'mean_score')::float8`,
+		sub.TenantID, r.PathValue("id"), status, b.Error, []byte(b.Meta), []byte(b.Summary), []byte(b.Results)).Scan(&suite, &agent, &from, &score)
+	if err == pgx.ErrNoRows {
+		return bad(http.StatusConflict, "eval.not_running", "run is not running (cancelled?)")
+	}
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return bad(http.StatusConflict, "eval.not_running", "run is not running (cancelled?)")
+	if from != nil && status == "done" && score != nil { // a guarded save (P46): keep the new version or go back
+		g, err := s.settleGuard(r.Context(), tx, sub, suite, agent, *from, *score)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.Context(), `UPDATE authz.eval_runs SET meta = meta || jsonb_build_object('guard', $3::jsonb) WHERE tenant_id = $1 AND id::text = $2`, sub.TenantID, r.PathValue("id"), g); err != nil {
+			return err
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil

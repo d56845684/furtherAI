@@ -253,13 +253,31 @@ export type EvalRun = {
   error?: string
   params: { repeat?: number; agent?: string }
   requested_by: string
-  meta: { agent?: string; agent_version?: number; judge?: string; repeat?: number; run_as?: string }
+  meta: {
+    agent?: string
+    agent_version?: number
+    judge?: string
+    repeat?: number
+    run_as?: string
+    guard?: { result: string; from_version: number; prev_score?: number; score?: number }
+  }
   summary: Record<string, number | null>
   results?: EvalCase[]
   created_by: string
 }
 
 // agents: the agents this suite is for (empty = any); allow_roles: who sees and runs it (empty = everyone on the page)
+// a set of instructions an agent loads only when a request calls for it (P47)
+export interface Skill {
+  id: string
+  description: string
+  body: string
+  enabled: boolean
+  agents: string[] // empty = every agent
+  allow_roles: string[] // empty = everyone who can use the agent
+  updated_at: string
+  updated_by: string
+}
 export type EvalSuite = { name: string; cases: number; updated_at: string; description: string; agents: string[]; allow_roles: string[] }
 export type EvalList = { items: EvalRun[]; next_cursor: string | null; month_cost_usd: number; budget_usd: number }
 

@@ -16,12 +16,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"google.golang.org/adk/agent"
-	"google.golang.org/adk/agent/llmagent"
-	"google.golang.org/adk/model"
-	"google.golang.org/adk/runner"
-	"google.golang.org/adk/session"
-	"google.golang.org/adk/tool"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -93,12 +93,16 @@ func (c *Chat) build(def AgentDef, ts tool.Toolset, sessions session.Service) (*
 	if limit == 0 {
 		limit = c.MaxTurns
 	}
+	skills, err := newSkillSet(c.Clients, def.ID)
+	if err != nil {
+		return nil, err
+	}
 	a, err := llmagent.New(llmagent.Config{
 		Name: def.ID, Description: def.Description, Model: c.NewModel(def.Model), Instruction: def.Instruction,
-		Toolsets: []tool.Toolset{ts},
+		Toolsets: []tool.Toolset{ts, skills},
 		// guardrail: cap tool calls per invocation (DESIGN §5). The counter travels in the
 		// context given to run.Run (withToolBudget); a run started without one gets no tools.
-		BeforeToolCallbacks: []llmagent.BeforeToolCallback{func(ctx agent.ToolContext, t tool.Tool, args map[string]any) (map[string]any, error) {
+		BeforeToolCallbacks: []llmagent.BeforeToolCallback{func(ctx agent.Context, t tool.Tool, args map[string]any) (map[string]any, error) {
 			n, ok := ctx.Value(toolBudgetKey{}).(*atomic.Int32)
 			if !ok || int(n.Add(1)) > limit {
 				return map[string]any{"status": "failed", "reason_code": "tool.call_limit"}, nil

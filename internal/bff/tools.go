@@ -19,9 +19,9 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/adk/agent"
-	"google.golang.org/adk/model"
-	"google.golang.org/adk/tool"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 
 	"github.com/ikala/agent-platform/internal/auth"
@@ -44,6 +44,7 @@ type Clients struct {
 	agentTools map[string][]AgentTool
 	atTime     time.Time
 	agentDefs  map[string]cachedDefs // by token: authz returns only the agents that caller may use (P36)
+	skills     skillCache
 }
 
 type cachedDefs struct {
@@ -301,7 +302,7 @@ func (t *remoteTool) Declaration() *genai.FunctionDeclaration {
 
 // ProcessRequest packs the declaration into the LLM request (adk-go requires
 // every tool to do this itself; mirrors internal toolutils.PackTool).
-func (t *remoteTool) ProcessRequest(_ agent.ToolContext, req *model.LLMRequest) error {
+func (t *remoteTool) ProcessRequest(_ agent.Context, req *model.LLMRequest) error {
 	if req.Tools == nil {
 		req.Tools = map[string]any{}
 	}
@@ -322,7 +323,7 @@ func (t *remoteTool) ProcessRequest(_ agent.ToolContext, req *model.LLMRequest) 
 	return nil
 }
 
-func (t *remoteTool) Run(ctx agent.ToolContext, args any) (map[string]any, error) {
+func (t *remoteTool) Run(ctx agent.Context, args any) (map[string]any, error) {
 	m, _ := args.(map[string]any)
 	if m == nil {
 		m = map[string]any{}

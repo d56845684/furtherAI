@@ -117,6 +117,7 @@ func (s *Service) AdminRoutes(mux *http.ServeMux, requireUser func(http.Handler)
 	s.evalRoutes(mux, requireUser)
 	s.traceRoutes(mux, requireUser)
 	s.agentRoutes(mux, requireUser)
+	s.skillRoutes(mux, requireUser)
 }
 
 // admin runs f inside one audited transaction after verifying the caller

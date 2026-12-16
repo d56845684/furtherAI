@@ -1,0 +1,1 @@
+DROP TABLE authz.skills;
