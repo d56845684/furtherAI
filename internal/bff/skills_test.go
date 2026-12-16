@@ -1,6 +1,7 @@
 package bff
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -20,7 +21,8 @@ func TestSkillSource(t *testing.T) {
 	}))
 	defer srv.Close()
 	ctx := auth.WithClaims(t.Context(), auth.Claims{}, "tok")
-	src := skillSource{&Clients{AuthzURL: srv.URL, HTTP: srv.Client()}, "hr"}
+	var loaded []string
+	src := skillSource{&Clients{AuthzURL: srv.URL, HTTP: srv.Client(), OnSkillLoad: func(_ context.Context, agent, skill string) { loaded = append(loaded, agent+"/"+skill) }}, "hr"}
 	fms, err := src.ListFrontmatters(ctx)
 	if err != nil || len(fms) != 2 || fms[0].Name != "leave" || fms[1].Name != "tone" {
 		t.Fatalf("frontmatters = %v, err = %v", fms, err)
@@ -30,6 +32,9 @@ func TestSkillSource(t *testing.T) {
 	}
 	if _, err := src.LoadInstructions(ctx, "refunds"); !errors.Is(err, skill.ErrSkillNotFound) {
 		t.Fatalf("another agent's skill: err = %v", err)
+	}
+	if len(loaded) != 1 || loaded[0] != "hr/leave" { // the refused load is not reported
+		t.Fatalf("reported loads = %v", loaded)
 	}
 	if _, err := src.ListFrontmatters(t.Context()); err == nil {
 		t.Fatal("no token, yet skills were listed")

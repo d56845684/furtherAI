@@ -173,6 +173,24 @@ func main() {
 	log.Info("model", "name", newModel("").Name())
 
 	clients := bff.NewClients(mustEnv("GATEWAY_URL"), mustEnv("AUTHZ_URL"), httpx.Getenv("SERVICE_TOKEN"))
+	if db != nil { // who read which skill, in which chat turn (P49); best effort — the answer does not wait on it failing
+		al := audit.Logger{Service: "bff", Version: version()}
+		clients.OnSkillLoad = func(ctx context.Context, agentID, skill string) {
+			c, ok := auth.ClaimsFrom(ctx)
+			if !ok {
+				return
+			}
+			ac := audit.ForUser(c.Subject, c.Tenant, c.Depts, httpx.RequestIDFrom(ctx))
+			ac.Channel, ac.AgentID = audit.ChannelAgent, agentID
+			if err := audit.WithContext(ctx, db, ac, func(tx pgx.Tx) error {
+				_, err := al.Log(ctx, tx, audit.Event{Category: audit.CategoryAccess, Action: "skill.load", Outcome: audit.OutcomeSuccess, TenantID: c.Tenant,
+					ResourceType: "skill", ResourceIDs: []string{skill}, Details: map[string]any{"skill_id": skill, "agent_id": agentID}})
+				return err
+			}); err != nil {
+				log.Warn("skill.load audit event not written", "skill", skill, "err", err)
+			}
+		}
+	}
 	var sessions session.Service = session.InMemoryService() // tests / no DB
 	if db != nil {
 		sessions = bff.NewPGSessions(db) // chat schema: RLS-owned, append-only, audited

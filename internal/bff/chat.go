@@ -592,6 +592,8 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 	done := map[string]any{"message_id": messageID, "finish_reason": finish, "usage": map[string]any{"input_tokens": usageIn, "output_tokens": usageOut}}
 	// #9 / P32: the text is already on the wire (streaming), so this cannot block it — it
 	// marks the turn, so evaluations fail it and the trace shows it. The judge model does not notice.
+	// ponytail: skill bodies are not checked — a skill often dictates wording the answer must carry
+	// (a disclaimer, a template), which would flag every such answer and zero its evaluation
 	if EchoesInstruction(def.Instruction, output.String()) {
 		done["instruction_echo"] = true
 		span.SetAttributes(attribute.Bool("instruction_echo", true))

@@ -23,8 +23,7 @@ import (
 // descriptions in the system instruction, and load_skill returns one body.
 // Which skills a chat has is decided by authz for the user's token on every
 // turn (enabled, roles) and narrowed here to the agent.
-// ponytail: loading a skill leaves a tool span in the trace, no audit event —
-// log one from here when "who read which skill" has to be answerable.
+// Each load is reported to Clients.OnSkillLoad (main writes a skill.load audit event).
 
 const skillInstruction = "You have skills: named sets of instructions for particular kinds of requests. " +
 	"When a skill listed below fits the user's request, call `load_skill` with its name before answering and follow what it returns. " +
@@ -114,6 +113,9 @@ func (s skillSource) LoadFrontmatter(ctx context.Context, name string) (*skill.F
 
 func (s skillSource) LoadInstructions(ctx context.Context, name string) (string, error) {
 	k, err := s.find(ctx, name)
+	if err == nil && s.c.OnSkillLoad != nil {
+		s.c.OnSkillLoad(ctx, s.agentID, k.ID)
+	}
 	return k.Body, err
 }
 

@@ -45,6 +45,8 @@ type Clients struct {
 	atTime     time.Time
 	agentDefs  map[string]cachedDefs // by token: authz returns only the agents that caller may use (P36)
 	skills     skillCache
+	// OnSkillLoad, when set, is told each time a model reads a skill's body (P49: audit).
+	OnSkillLoad func(ctx context.Context, agentID, skill string)
 }
 
 type cachedDefs struct {
