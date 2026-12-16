@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -21,6 +22,7 @@ import (
 	"github.com/ikala/agent-platform/internal/authz"
 	"github.com/ikala/agent-platform/internal/httpx"
 	"github.com/ikala/agent-platform/internal/otelx"
+	"github.com/ikala/agent-platform/internal/tools"
 )
 
 func main() {
@@ -58,6 +60,10 @@ func main() {
 	}
 
 	svc := &authz.Service{DB: pool, Audit: audit.Logger{Service: "authz", Version: version()}, DeptsManagedByIdP: httpx.Getenv("SCIM_MANAGES_DEPTS") == "true"}
+	if svc.Tools, err = tools.Load(cmp.Or(httpx.Getenv("TOOLS_PATH"), "/etc/agent-platform/tools.yaml")); err != nil {
+		log.Warn("tool catalog not loaded: the tools a skill declares are not checked against it", "err", err)
+		svc.Tools = nil
+	}
 	svc.Langfuse = authz.Langfuse{URL: httpx.Getenv("LANGFUSE_URL"), PublicKey: httpx.Getenv("LANGFUSE_PUBLIC_KEY"),
 		SecretKey: httpx.Getenv("LANGFUSE_SECRET_KEY"), PublicURL: httpx.Getenv("LANGFUSE_PUBLIC_URL")}
 	if v := httpx.Getenv("EVAL_MONTHLY_BUDGET_USD"); v != "" {

@@ -19,6 +19,7 @@ import (
 	"github.com/ikala/agent-platform/internal/audit"
 	"github.com/ikala/agent-platform/internal/auth"
 	"github.com/ikala/agent-platform/internal/httpx"
+	"github.com/ikala/agent-platform/internal/tools"
 )
 
 // Admin + audit API over HTTP against real PG: role gate, reason → record_changes,
@@ -273,6 +274,37 @@ func TestIntegrationAdmin(t *testing.T) {
 	if out["created"] != true || out["enabled"] != false || has(admin) {
 		t.Fatalf("a newly imported skill is live: %v", out)
 	}
+	// tools (P51): declared tools must be in the catalog; what saving lets through comes back as issues
+	if svc.Tools, err = tools.Load("../../tools.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	st, out = skill(admin, map[string]any{"description": "d", "body": "b", "tools": []string{"no_such_tool"}, "reason": "r"})
+	want("skill with a tool that is not in the catalog", st, 400, out)
+	if out["reason_code"] != "skill.tool_unknown" {
+		t.Fatalf("unknown tool: %v", out)
+	}
+	st, out = skill(admin, map[string]any{"description": "d", "body": "先用 search_terms 找概念，再用 serch_docs 查文件，欄位 order_id 照填", "tools": []string{"search_evidence"}, "agents": []string{ag}, "reason": "r"})
+	want("skill with tools", st, 200, out)
+	iss, _ := out["issues"].(map[string]any)
+	if fmt.Sprint(iss["missing"]) != "map["+ag+":[search_evidence]]" || fmt.Sprint(iss["undeclared"]) != "[search_terms]" || fmt.Sprint(iss["typos"]) != "map[serch_docs:search_docs]" {
+		t.Fatalf("issues: %v", iss)
+	}
+	st, out, _ = call(admin, "GET", "/v1/admin/skills?limit=500", nil)
+	want("skill list with issues", st, 200, out)
+	if !slices.ContainsFunc(out["items"].([]any), func(x any) bool { k := x.(map[string]any); return k["id"] == sk && k["issues"] != nil }) {
+		t.Fatal("the list does not carry the skill's issues")
+	}
+	st, out, _ = call(admin, "POST", "/v1/admin/skills/import", map[string]any{"skill_md": "---\nname: " + sk + "\ndescription: d\nallowed-tools: search_docs Bash(git:*)\n---\n用 search_docs 查", "reason": "r"})
+	want("import with allowed-tools", st, 200, out)
+	if fmt.Sprint(out["tools"]) != "[search_docs]" || fmt.Sprint(out["unknown_tools"]) != "[Bash]" {
+		t.Fatalf("allowed-tools: tools %v, unknown %v", out["tools"], out["unknown_tools"])
+	}
+	st, out, _ = call(admin, "POST", "/v1/admin/skills/import", map[string]any{"skill_md": md, "reason": "r"})
+	want("import without allowed-tools", st, 200, out)
+	if fmt.Sprint(out["tools"]) != "[search_docs]" {
+		t.Fatalf("an upload that states no tools dropped the list: %v", out["tools"])
+	}
+	svc.Tools = nil
 	st, out, _ = call(admin, "DELETE", "/v1/admin/skills/"+sk, nil)
 	want("delete skill without a reason", st, 400, out)
 	st, out, _ = call(admin, "DELETE", "/v1/admin/skills/"+sk, nil, "X-Change-Reason", "不用了")

@@ -305,6 +305,7 @@ function Agents({ guard, roles, subjects: roleSubjects }: { guard: Guard; roles:
       }
     })
   const [evals, setEvals] = useState<{ items: EvalRun[]; suites: EvalSuite[] }>({ items: [], suites: [] })
+  const [skills, setSkills] = useState<Skill[]>([]) // for the warning that an enabled skill on this agent needs a tool it lacks (P51)
   const [edit, setEdit] = useState<AgentEdit | null>(null)
   const [history, setHistory] = useState<{ id: string; versions: AgentAdmin[]; open: number | null } | null>(null)
   // 用 AI 建立: a conversation that ends in a draft; the draft only fills the ordinary form below
@@ -363,6 +364,7 @@ function Agents({ guard, roles, subjects: roleSubjects }: { guard: Guard; roles:
       setLists(t.agents)
       setEvals(e)
       setModels((await api.admin.get<{ models: string[] }>('/v1/admin/models')).models)
+      setSkills(await every<Skill>('/v1/admin/skills'))
     })
   useEffect(() => void load(), [])
   const open = (a: AgentAdmin, isNew = false) => {
@@ -535,6 +537,13 @@ function Agents({ guard, roles, subjects: roleSubjects }: { guard: Guard; roles:
                       </Text>
                     )}
                   </Pill.Group>
+                  {skills
+                    .filter((k) => k.enabled && k.issues?.missing?.[a.id])
+                    .map((k) => (
+                      <Text key={k.id} size="xs" c="red">
+                        技能 {k.id} 需要 {k.issues!.missing![a.id].join('、')}
+                      </Text>
+                    ))}
                 </Table.Td>
                 <Table.Td title={a.updated_by}>
                   {a.id !== MCP && (
@@ -1686,11 +1695,12 @@ function Skills({ guard, opts, subjects }: { guard: Guard; opts: Options; subjec
       setAgentIds(agents.agents.map((a) => a.id))
     })
   useEffect(() => void load(), [])
-  const edit = (k: Skill | null) =>
+  // note: shown above the form (what an upload left out); suggest: tools to tick besides the declared ones
+  const edit = (k: Skill | null, note = '', suggest: string[] = []) =>
     guard(async () => {
       const v = await dialog.form({
         title: k ? `修改技能：${k.id}` : '新增技能',
-        body: '助理每次只看到名稱和「什麼時候用」，判斷用得上才會讀完整作法；所以「什麼時候用」要寫清楚適用的情境。',
+        body: note + '助理每次只看到名稱和「什麼時候用」，判斷用得上才會讀完整作法；所以「什麼時候用」要寫清楚適用的情境。',
         confirmText: '儲存',
         withReason: true,
         fields: [
@@ -1723,6 +1733,13 @@ function Skills({ guard, opts, subjects }: { guard: Guard; opts: Options; subjec
             multiline: true,
           },
           {
+            name: 'tools',
+            label: '作法會用到的工具',
+            hint: '作法裡要助理呼叫的工具都勾起來；存檔時會檢查工具存在，清單上會提醒哪個助理還沒有這些工具',
+            defaultValue: uniq([...(k?.tools ?? []), ...suggest]).join(', '),
+            options: opts.tools.map((t) => ({ value: t })),
+          },
+          {
             name: 'agents',
             label: '掛在哪些助理上',
             hint: '不選 = 所有助理都有這個技能',
@@ -1747,6 +1764,7 @@ function Skills({ guard, opts, subjects }: { guard: Guard; opts: Options; subjec
         body: v.body,
         agents: csv(v.agents),
         allow_roles: csv(v.allow_roles),
+        tools: csv(v.tools),
         enabled: v.enabled === 'on',
         reason: v.reason,
       })
@@ -1765,13 +1783,22 @@ function Skills({ guard, opts, subjects }: { guard: Guard; opts: Options; subjec
         fields: [],
       })
       if (!v) return
-      const k = await api.admin.send<Skill & { created: boolean }>('POST', '/v1/admin/skills/import', { skill_md: text, reason: v.reason })
+      const k = await api.admin.send<Skill & { created: boolean; unknown_tools: string[] }>('POST', '/v1/admin/skills/import', {
+        skill_md: text,
+        reason: v.reason,
+      })
       await load()
-      if (k.created) await edit({ ...k, enabled: true }) // the form opens with 啟用 ticked; cancelling leaves the skill off
+      const dropped = k.unknown_tools.length ? `檔案的 allowed-tools 裡這些不是本平台的工具，已略過：${k.unknown_tools.join('、')}。` : ''
+      const found = k.issues?.undeclared?.length ? `作法提到 ${k.issues.undeclared.join('、')}，已先幫你勾選，請確認。` : ''
+      // a new skill: the form opens with 啟用 ticked, cancelling leaves it off. An existing one: only when there is something to settle
+      if (k.created || dropped || found) await edit(k.created ? { ...k, enabled: true } : k, dropped + found, k.issues?.undeclared ?? [])
     })
   const download = (k: Skill) => {
     const a = document.createElement('a')
-    a.href = URL.createObjectURL(new Blob([`---\nname: ${k.id}\ndescription: ${JSON.stringify(k.description)}\n---\n\n${k.body}\n`], { type: 'text/markdown' }))
+    const tools = k.tools.length ? `allowed-tools: ${k.tools.join(' ')}\n` : ''
+    a.href = URL.createObjectURL(
+      new Blob([`---\nname: ${k.id}\ndescription: ${JSON.stringify(k.description)}\n${tools}---\n\n${k.body}\n`], { type: 'text/markdown' }),
+    )
     a.download = `${k.id}.SKILL.md`
     a.click()
     URL.revokeObjectURL(a.href)
@@ -1815,6 +1842,7 @@ function Skills({ guard, opts, subjects }: { guard: Guard; opts: Options; subjec
             <Table.Tr>
               <Table.Th>名稱</Table.Th>
               <Table.Th>什麼時候用</Table.Th>
+              <Table.Th>工具</Table.Th>
               <Table.Th>助理</Table.Th>
               <Table.Th>誰可以使用</Table.Th>
               <Table.Th w={80}>狀態</Table.Th>
@@ -1833,6 +1861,24 @@ function Skills({ guard, opts, subjects }: { guard: Guard; opts: Options; subjec
                   <Text size="xs" c="dimmed">
                     作法 {k.body.length} 字
                   </Text>
+                </Table.Td>
+                <Table.Td>
+                  {k.tools.length ? k.tools.join('、') : '—'}
+                  {Object.entries(k.issues?.missing ?? {}).map(([agent, tools]) => (
+                    <Text key={agent} size="xs" c="red">
+                      {agent} 沒有 {tools.join('、')}
+                    </Text>
+                  ))}
+                  {!!k.issues?.undeclared?.length && (
+                    <Text size="xs" c="orange">
+                      作法提到但沒勾：{k.issues.undeclared.join('、')}
+                    </Text>
+                  )}
+                  {Object.entries(k.issues?.typos ?? {}).map(([word, tool]) => (
+                    <Text key={word} size="xs" c="orange">
+                      {word} 是不是 {tool}？
+                    </Text>
+                  ))}
                 </Table.Td>
                 <Table.Td>{k.agents.length ? k.agents.join('、') : '全部'}</Table.Td>
                 <Table.Td>{k.allow_roles.length ? `限 ${k.allow_roles.join('、')}` : '所有人'}</Table.Td>
@@ -1858,7 +1904,7 @@ function Skills({ guard, opts, subjects }: { guard: Guard; opts: Options; subjec
             ))}
             {!items.length && (
               <Table.Tr>
-                <Table.Td colSpan={7} c="dimmed" ta="center">
+                <Table.Td colSpan={8} c="dimmed" ta="center">
                   還沒有技能
                 </Table.Td>
               </Table.Tr>

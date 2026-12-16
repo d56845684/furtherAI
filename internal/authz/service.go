@@ -17,6 +17,7 @@ import (
 
 	"github.com/ikala/agent-platform/internal/audit"
 	"github.com/ikala/agent-platform/internal/auth"
+	"github.com/ikala/agent-platform/internal/tools"
 )
 
 // Reason codes (docs/02-api.md §8).
@@ -87,6 +88,9 @@ type Service struct {
 	MetricDB *pgxpool.Pool
 	// EvalBudgetUSD caps a tenant's recorded evaluation cost per calendar month; 0 = no cap.
 	EvalBudgetUSD float64
+	// Tools is the tool catalog (tools.yaml), used to check the tools a skill declares (P51);
+	// nil = names are checked for shape only.
+	Tools *tools.Registry
 	// Langfuse backs the observability page (traces.go); zero value = page returns 503.
 	Langfuse Langfuse
 }

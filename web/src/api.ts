@@ -275,8 +275,12 @@ export interface Skill {
   enabled: boolean
   agents: string[] // empty = every agent
   allow_roles: string[] // empty = everyone who can use the agent
+  tools: string[] // tools the instructions call; each is in the catalog
   updated_at: string
   updated_by: string
+  // what saving lets through (P51): agents lacking a declared tool, catalog tools the text names
+  // without declaring them, words that nearly spell a tool name
+  issues?: { missing?: Record<string, string[]>; undeclared?: string[]; typos?: Record<string, string> }
 }
 export type EvalSuite = { name: string; cases: number; updated_at: string; description: string; agents: string[]; allow_roles: string[] }
 export type EvalList = { items: EvalRun[]; next_cursor: string | null; month_cost_usd: number; budget_usd: number }
