@@ -58,6 +58,8 @@ func TestParseRejectsBadDefinitions(t *testing.T) {
 		"additionalProperties":  strings.Replace(good, "additionalProperties: false", "additionalProperties: true", 1),
 		"bad action":            strings.Replace(good, "action: read", "action: delete", 1),
 		"bad risk":              strings.Replace(good, "risk: low", "risk: medium", 1),
+		"i18n bad locale":       strings.Replace(good, "  input_schema:", "  i18n: { chinese: { name: 訂單 } }\n  input_schema:", 1),
+		"i18n without a name":   strings.Replace(good, "  input_schema:", "  i18n: { zh-TW: { description: 查訂單 } }\n  input_schema:", 1),
 		"bad name":              strings.Replace(good, "name: query_orders", "name: Query-Orders", 1),
 		"duplicate":             good + good,
 		"limits on low risk":    strings.Replace(good, "  input_schema:", "  limits: { amount_field: limit, max_per_call: 10 }\n  input_schema:", 1),

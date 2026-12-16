@@ -129,7 +129,7 @@ func (d *Drafter) Routes(mux *http.ServeMux, c *Clients, requireUser func(http.H
 		sys.WriteString(draftSystem + "\n\n可用工具：\n")
 		for _, t := range defs {
 			risk := ""
-			if t.Risk == "high" {
+			if t.Risk == "high" || t.Risk == "critical" {
 				risk = "（高風險）"
 			}
 			fmt.Fprintf(&sys, "- %s%s：%s\n", t.Name, risk, t.Description)

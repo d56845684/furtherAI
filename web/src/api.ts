@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 // Thin client for the bff API (docs/openapi/bff.yaml). Same origin, cookie auth.
 
 export type Problem = {
@@ -38,7 +39,45 @@ export type Me = {
   provider: string
 }
 export type Agent = { id: string; description: string; tools: string[] }
-export type ToolDef = { name: string; description: string; action: 'read' | 'write'; risk: 'low' | 'high'; versions?: { id: string; description?: string }[] }
+export type ToolText = { name: string; description?: string; category?: string }
+export type ToolDef = {
+  name: string
+  description: string // what the model reads
+  action: 'read' | 'write'
+  risk: 'low' | 'high' | 'critical'
+  versions?: { id: string; description?: string }[]
+  i18n?: Record<string, ToolText> // what people read, by locale (P54)
+}
+
+// localized picks the entry for the browser's language: exact locale, then same language,
+// then zh-TW, then en, then whatever there is.
+// ponytail: the browser's language list is the user's locale; add a setting when the app itself is translated
+export function localized<T>(m?: Record<string, T>): T | undefined {
+  if (!m) return undefined
+  const langs = [...(typeof navigator === 'undefined' ? [] : navigator.languages), 'zh-TW', 'en']
+  for (const l of langs) {
+    const k = m[l] ? l : Object.keys(m).find((x) => x.split('-')[0] === l.split('-')[0])
+    if (k) return m[k]
+  }
+  return Object.values(m)[0]
+}
+export const toolTitle = (t: ToolDef) => localized(t.i18n)?.name ?? t.name
+
+// tools that are not in the catalog but show up in a chat
+const builtin: Record<string, Record<string, ToolText>> = { load_skill: { 'zh-TW': { name: '讀取技能' }, en: { name: 'Load a skill' } } }
+let titles: Promise<Record<string, string>> | undefined
+// useToolTitles: tool name → display name in the user's language, fetched once per page load; {} until it arrives
+export function useToolTitles(): Record<string, string> {
+  const [m, setM] = useState<Record<string, string>>({})
+  useEffect(() => {
+    titles ??= api
+      .tools()
+      .then((c) => Object.fromEntries([...Object.entries(builtin).map(([n, i]) => [n, localized(i)!.name]), ...c.tools.map((t) => [t.name, toolTitle(t)])]))
+      .catch(() => ({}))
+    void titles.then(setM)
+  }, [])
+  return m
+}
 export type AgentTool = { tool: string; version: string }
 export type AgentAdmin = {
   id: string
@@ -168,7 +207,8 @@ export const api = {
   admin: {
     get: <T>(path: string) => call<T>('GET', path),
     send: <T>(method: string, path: string, body: unknown, headers?: Record<string, string>) => call<T>(method, path, body, headers),
-    del: (path: string, reason: string) => call<void>('DELETE', path, undefined, { 'X-Change-Reason': reason }),
+    // header values must be Latin-1: the reason is percent-encoded and the server decodes it
+    del: (path: string, reason: string) => call<void>('DELETE', path, undefined, { 'X-Change-Reason': encodeURIComponent(reason) }),
     exportOntology: async () => {
       const r = await fetch('/v1/admin/ontology/export', { credentials: 'same-origin' })
       if (!r.ok) throw new ApiError((await r.json().catch(() => ({ status: r.status }))) as Problem)
@@ -178,7 +218,7 @@ export const api = {
       const r = await fetch('/v1/admin/ontology/import', {
         method: 'PUT',
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/yaml', 'X-Change-Reason': reason },
+        headers: { 'Content-Type': 'application/yaml', 'X-Change-Reason': encodeURIComponent(reason) },
         body: yaml,
       })
       const data = await r.json().catch(() => ({ status: r.status }))
@@ -267,6 +307,17 @@ export type EvalRun = {
 }
 
 // agents: the agents this suite is for (empty = any); allow_roles: who sees and runs it (empty = everyone on the page)
+// one person's time-limited permission to use a risk: critical tool (P52)
+export interface ToolGrant {
+  id: string
+  subject_id: string
+  tool: string
+  reason: string
+  granted_by: string
+  expires_at: string
+  revoked_at: string | null
+  created_at: string
+}
 // a set of instructions an agent loads only when a request calls for it (P47)
 export interface Skill {
   id: string

@@ -43,9 +43,12 @@ import {
   type Subject,
   type AgentAdmin,
   type Skill,
+  type ToolGrant,
   type AgentTool,
   type ToolAdmin,
   type ToolDef,
+  localized,
+  toolTitle,
 } from './api'
 import { Badge, classification, dialog } from './ui'
 
@@ -147,6 +150,7 @@ export default function Admin() {
       )}
       {tab === 'roles' && <Roles {...ctx} />}
       {tab === 'tools' && <Tools guard={guard} />}
+      {tab === 'tools' && <Grants guard={guard} subjects={opts.subjects} />}
       {tab === 'agents' && <Agents guard={guard} roles={opts.roles} subjects={opts.subjects} />}
       {tab === 'skills' && <Skills guard={guard} opts={opts} subjects={opts.subjects} />}
       {tab === 'subjects' && <Subjects {...ctx} />}
@@ -192,64 +196,73 @@ function Tools({ guard }: { guard: Guard }) {
       <Table verticalSpacing="sm">
         <Table.Thead>
           <Table.Tr>
-            <Table.Th>工具</Table.Th>
+            <Table.Th>分類</Table.Th>
+            <Table.Th>名稱</Table.Th>
+            <Table.Th>說明</Table.Th>
             <Table.Th w={130}>版本</Table.Th>
             <Table.Th>可用角色</Table.Th>
             <Table.Th>使用的 agent</Table.Th>
           </Table.Tr>
         </Table.Thead>
         <Table.Tbody>
-          {catalog.map((t) => (
-            <Table.Tr key={t.name}>
-              <Table.Td maw={460}>
-                <Group gap={6}>
-                  <Text ff="monospace" fz="sm">
-                    {t.name}
-                  </Text>
-                  <MBadge size="xs" variant="light" color={t.action === 'write' ? 'orange' : 'gray'}>
-                    {t.action}
-                  </MBadge>
-                  {t.risk === 'high' && (
-                    <MBadge size="xs" color="red" variant="light">
-                      高風險
-                    </MBadge>
-                  )}
-                </Group>
-                <Text size="xs" c="dimmed" lineClamp={2} title={t.description}>
-                  {t.description}
-                </Text>
-              </Table.Td>
-              <Table.Td>
-                <Group gap={4}>
-                  {(t.versions ?? []).map((v, i) => (
-                    <MBadge key={v.id} size="sm" variant="outline" color="gray" title={v.description}>
-                      {v.id}
-                      {i === 0 ? ' 預設' : ''}
-                    </MBadge>
-                  ))}
-                  {!t.versions?.length && (
-                    <Text size="xs" c="dimmed">
-                      —
+          {[...catalog]
+            .sort((a, b) => (localized(a.i18n)?.category ?? '').localeCompare(localized(b.i18n)?.category ?? ''))
+            .map((t) => (
+              <Table.Tr key={t.name}>
+                <Table.Td style={{ whiteSpace: 'nowrap' }}>{localized(t.i18n)?.category ?? '—'}</Table.Td>
+                <Table.Td style={{ whiteSpace: 'nowrap' }}>
+                  <Text fw={500}>{toolTitle(t)}</Text>
+                  <Group gap={6}>
+                    <Text ff="monospace" fz="xs" c="dimmed">
+                      {t.name}
                     </Text>
-                  )}
-                </Group>
-              </Table.Td>
-              {[admin.roles[t.name] ?? [], users(t.name)].map((list, i) => (
-                <Table.Td key={i}>
-                  <Pill.Group>
-                    {list.map((x) => (
-                      <Pill key={x}>{x}</Pill>
+                    <MBadge size="xs" variant="light" color={t.action === 'write' ? 'orange' : 'gray'}>
+                      {t.action}
+                    </MBadge>
+                    {t.risk !== 'low' && (
+                      <MBadge size="xs" color="red" variant={t.risk === 'critical' ? 'filled' : 'light'}>
+                        {t.risk === 'critical' ? '需個別授權' : '高風險'}
+                      </MBadge>
+                    )}
+                  </Group>
+                </Table.Td>
+                <Table.Td maw={380}>
+                  <Text size="sm">{localized(t.i18n)?.description ?? '—'}</Text>
+                  <Text size="xs" c="dimmed" lineClamp={1} title={t.description}>
+                    給模型的說明：{t.description}
+                  </Text>
+                </Table.Td>
+                <Table.Td>
+                  <Group gap={4}>
+                    {(t.versions ?? []).map((v, i) => (
+                      <MBadge key={v.id} size="sm" variant="outline" color="gray" title={v.description}>
+                        {v.id}
+                        {i === 0 ? ' 預設' : ''}
+                      </MBadge>
                     ))}
-                    {!list.length && (
+                    {!t.versions?.length && (
                       <Text size="xs" c="dimmed">
-                        {i === 0 ? '尚未授權' : '沒有 agent 使用'}
+                        —
                       </Text>
                     )}
-                  </Pill.Group>
+                  </Group>
                 </Table.Td>
-              ))}
-            </Table.Tr>
-          ))}
+                {[admin.roles[t.name] ?? [], users(t.name)].map((list, i) => (
+                  <Table.Td key={i}>
+                    <Pill.Group>
+                      {list.map((x) => (
+                        <Pill key={x}>{x}</Pill>
+                      ))}
+                      {!list.length && (
+                        <Text size="xs" c="dimmed">
+                          {i === 0 ? '尚未授權' : '沒有 agent 使用'}
+                        </Text>
+                      )}
+                    </Pill.Group>
+                  </Table.Td>
+                ))}
+              </Table.Tr>
+            ))}
         </Table.Tbody>
       </Table>
     </Paper>
@@ -265,6 +278,125 @@ const DROP = 5
 const MCP = 'mcp'
 type DraftMsg = { role: 'user' | 'assistant'; content: string }
 type AgentDraft = { id: string; description: string; instruction: string; max_turns: number; tools: string[] }
+// Grants (P52): tools marked risk: critical are not carried by any role. Each person
+// needs a grant of their own — from a platform_admin other than themselves, with a
+// reason and an end date — on top of the role permission and the agent's tool list.
+function Grants({ guard, subjects }: { guard: Guard; subjects: Subject[] }) {
+  const [items, setItems] = useState<ToolGrant[]>([])
+  const [critical, setCritical] = useState<string[]>([])
+  const load = () =>
+    guard(async () => {
+      const [grants, catalog] = await Promise.all([every<ToolGrant>('/v1/admin/tool-grants'), api.tools()])
+      setItems(grants)
+      setCritical(catalog.tools.filter((t) => t.risk === 'critical').map((t) => t.name))
+    })
+  useEffect(() => void load(), [])
+  const add = () =>
+    guard(async () => {
+      const v = await dialog.form({
+        title: '新增個別授權',
+        body: '被授權的人還要有角色權限，助理也要掛這個工具，三者都成立才能用。不能授權給自己。',
+        confirmText: '授權',
+        withReason: true,
+        fields: [
+          { name: 'tool', label: '工具', required: true, options: critical.map((t) => ({ value: t })) },
+          {
+            name: 'subject',
+            label: '授權給誰',
+            required: true,
+            options: subjects.filter((x) => !x.disabled).map((x) => ({ value: x.id, label: x.display_name || x.id })),
+          },
+          { name: 'days', label: '有效天數', defaultValue: '30', hint: '1 到 90 天，到期自動失效', required: true, pattern: /^([1-9]|[1-8][0-9]|90)$/ },
+        ],
+      })
+      if (!v) return
+      for (const subject_id of csv(v.subject))
+        for (const tool of csv(v.tool)) await api.admin.send('POST', '/v1/admin/tool-grants', { subject_id, tool, days: Number(v.days), reason: v.reason })
+      await load()
+    })
+  const revoke = (g: ToolGrant) =>
+    guard(async () => {
+      const v = await dialog.form({
+        title: `撤銷 ${nameOf(subjects, g.subject_id)} 的 ${g.tool} 授權`,
+        body: '撤銷後立即失效，紀錄會留著。',
+        danger: true,
+        withReason: true,
+        confirmText: '撤銷',
+        fields: [],
+      })
+      if (!v) return
+      await api.admin.del(`/v1/admin/tool-grants/${g.id}`, v.reason)
+      await load()
+    })
+  const live = (g: ToolGrant) => !g.revoked_at && new Date(g.expires_at) > new Date()
+  return (
+    <Paper p="md">
+      <Group mb="sm" justify="space-between">
+        <Group>
+          <Text fw={600}>個別授權</Text>
+          <MBadge color="gray">{items.filter(live).length} 有效</MBadge>
+          <Text size="sm" c="dimmed">
+            標示「需個別授權」的工具不隨角色附帶，platform_admin 也一樣；要另外逐人授權、有期限
+          </Text>
+        </Group>
+        <Button size="xs" disabled={!critical.length} onClick={() => void add()}>
+          新增授權
+        </Button>
+      </Group>
+      {!critical.length && (
+        <Text size="sm" c="dimmed" mb="sm">
+          目前工具目錄裡沒有需要個別授權的工具（tools.yaml 的 risk: critical）。
+        </Text>
+      )}
+      <Table.ScrollContainer minWidth={700}>
+        <Table highlightOnHover verticalSpacing="sm">
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>使用者</Table.Th>
+              <Table.Th>工具</Table.Th>
+              <Table.Th>理由</Table.Th>
+              <Table.Th>授權者</Table.Th>
+              <Table.Th>到期</Table.Th>
+              <Table.Th w={90}>狀態</Table.Th>
+              <Table.Th></Table.Th>
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            {items.map((g) => (
+              <Table.Tr key={g.id} c={live(g) ? undefined : 'dimmed'}>
+                <Table.Td title={g.subject_id}>{nameOf(subjects, g.subject_id)}</Table.Td>
+                <Table.Td ff="monospace" fz="sm">
+                  {g.tool}
+                </Table.Td>
+                <Table.Td>{g.reason}</Table.Td>
+                <Table.Td>{nameOf(subjects, g.granted_by)}</Table.Td>
+                <Table.Td style={{ whiteSpace: 'nowrap' }}>{when(g.expires_at)}</Table.Td>
+                <Table.Td>
+                  {g.revoked_at ? <Badge tone="muted">已撤銷</Badge> : live(g) ? <Badge tone="ok">有效</Badge> : <Badge tone="warn">已過期</Badge>}
+                </Table.Td>
+                <Table.Td ta="right">
+                  {live(g) && (
+                    <Button size="compact-xs" variant="subtle" color="red" onClick={() => void revoke(g)}>
+                      撤銷
+                    </Button>
+                  )}
+                </Table.Td>
+              </Table.Tr>
+            ))}
+            {!items.length && (
+              <Table.Tr>
+                <Table.Td colSpan={7} c="dimmed" ta="center">
+                  還沒有授權
+                </Table.Td>
+              </Table.Tr>
+            )}
+          </Table.Tbody>
+        </Table>
+      </Table.ScrollContainer>
+    </Paper>
+  )
+}
+
 type AgentEdit = { isNew: boolean; a: AgentAdmin; picked: Record<string, string>; reason: string; guard?: boolean } // picked: tool → version
 const blankAgent: AgentAdmin = {
   id: '',
@@ -701,9 +833,14 @@ function Agents({ guard, roles, subjects: roleSubjects }: { guard: Guard; roles:
                         <Text span ff="monospace" fz="sm">
                           {t.name}
                         </Text>
-                        {t.risk === 'high' && (
+                        {toolTitle(t) !== t.name && (
+                          <Text span size="sm" ml={6}>
+                            {toolTitle(t)}
+                          </Text>
+                        )}
+                        {t.risk !== 'low' && (
                           <MBadge ml={6} size="xs" color="red" variant="light">
-                            高風險
+                            {t.risk === 'critical' ? '需個別授權（勾選後仍要逐人授權才能用）' : '高風險'}
                           </MBadge>
                         )}
                       </>

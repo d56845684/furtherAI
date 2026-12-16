@@ -6,10 +6,12 @@ package tools
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"gopkg.in/yaml.v3"
@@ -20,7 +22,7 @@ type Tool struct {
 	Description  string         `yaml:"description" json:"description"`
 	Action       string         `yaml:"action" json:"action"`               // read | write
 	ResourceType string         `yaml:"resource_type" json:"resource_type"` // document | order | ...
-	Risk         string         `yaml:"risk" json:"risk"`                   // low | high (high = user confirmation)
+	Risk         string         `yaml:"risk" json:"risk"`                   // low | high (user confirmation) | critical (confirmation + an individual grant)
 	InputSchema  map[string]any `yaml:"input_schema" json:"input_schema"`
 	Limits       *Limits        `yaml:"limits,omitempty" json:"limits,omitempty"`
 	// Versions are implementations of the same tool under one name and one
@@ -28,6 +30,9 @@ type Tool struct {
 	// (an agent's tool list, an MCP call). Not a permission: whoever may use
 	// the tool may use any version.
 	Versions []Version `yaml:"versions,omitempty" json:"versions,omitempty"`
+	// I18n is what people see (P54), by locale ("zh-TW", "en"): a display name and a
+	// description written for them. Description above stays what the model reads.
+	I18n map[string]Text `yaml:"i18n,omitempty" json:"i18n,omitempty"`
 
 	schema *jsonschema.Schema
 }
@@ -70,6 +75,18 @@ type Limits struct {
 	SecondApproverAbove *float64 `yaml:"second_approver_above" json:"second_approver_above,omitempty"` // nil = never; 0 = always
 	ApproverRoles       []string `yaml:"approver_roles" json:"approver_roles,omitempty"`
 }
+
+// Text is a tool's display name, description and category in one language.
+type Text struct {
+	Name        string `yaml:"name" json:"name"`
+	Description string `yaml:"description,omitempty" json:"description,omitempty"`
+	Category    string `yaml:"category,omitempty" json:"category,omitempty"` // what the catalog groups by, e.g. 知識庫 / Knowledge
+}
+
+var localeRe = regexp.MustCompile(`^[a-z]{2}(-[A-Z]{2})?$`)
+
+// NeedsConfirmation: the user confirms each call on screen before it runs.
+func (t *Tool) NeedsConfirmation() bool { return t.Risk == "high" || t.Risk == "critical" }
 
 // Amount reads the limited argument; missing or non-numeric → 0.
 func (t *Tool) Amount(args map[string]any) float64 {
@@ -149,10 +166,15 @@ func (t *Tool) validateDefinition() error {
 		return errors.New("action must be read or write")
 	case t.ResourceType == "":
 		return errors.New("resource_type required")
-	case t.Risk != "low" && t.Risk != "high":
-		return errors.New("risk must be low or high")
+	case t.Risk != "low" && t.Risk != "high" && t.Risk != "critical":
+		return errors.New("risk must be low, high or critical")
 	case t.InputSchema == nil:
 		return errors.New("input_schema required")
+	case slices.ContainsFunc(slices.Collect(maps.Keys(t.I18n)), func(l string) bool {
+		x := t.I18n[l]
+		return !localeRe.MatchString(l) || x.Name == "" || utf8.RuneCountInString(x.Name) > 40 || utf8.RuneCountInString(x.Description) > 300 || utf8.RuneCountInString(x.Category) > 20
+	}):
+		return errors.New("i18n: keys are locales like zh-TW or en; each needs a name (≤ 40 characters) and may have a description (≤ 300) and a category (≤ 20)")
 	case t.InputSchema["type"] != "object":
 		return errors.New("input_schema.type must be object")
 	case t.InputSchema["additionalProperties"] != false:
@@ -170,8 +192,8 @@ func (t *Tool) validateDefinition() error {
 		props, _ := t.InputSchema["properties"].(map[string]any)
 		prop, _ := props[l.AmountField].(map[string]any)
 		switch {
-		case t.Risk != "high":
-			return errors.New("limits only apply to risk: high tools")
+		case !t.NeedsConfirmation():
+			return errors.New("limits only apply to risk: high / critical tools")
 		case prop["type"] != "number" && prop["type"] != "integer":
 			return fmt.Errorf("limits.amount_field %q must be a number/integer property", l.AmountField)
 		case l.MaxPerCall < 0 || l.MaxPerDay < 0 || (l.SecondApproverAbove != nil && *l.SecondApproverAbove < 0):

@@ -391,7 +391,7 @@ func (s *Service) deleteConcept(w http.ResponseWriter, r *http.Request, sub Subj
 	if err := ifMatch(r, x.RowVersion); err != nil {
 		return err
 	}
-	if err := reason(r.Context(), tx, r.Header.Get("X-Change-Reason")); err != nil {
+	if err := reason(r.Context(), tx, httpx.ChangeReason(r)); err != nil {
 		return err
 	}
 	// cascades to children (FK) and labels; every row lands in record_changes
@@ -444,7 +444,7 @@ func (s *Service) importOntology(w http.ResponseWriter, r *http.Request, sub Sub
 	if len(f.Concepts) == 0 || len(f.Concepts) > 2000 {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "concepts: 1..2000 entries")
 	}
-	if err := reason(r.Context(), tx, r.Header.Get("X-Change-Reason")); err != nil {
+	if err := reason(r.Context(), tx, httpx.ChangeReason(r)); err != nil {
 		return err
 	}
 	ids := make([]string, 0, len(f.Concepts))
@@ -472,7 +472,7 @@ func (s *Service) importOntology(w http.ResponseWriter, r *http.Request, sub Sub
 		}
 		ids = append(ids, c.ID)
 	}
-	if err := s.ontologyEvent(r.Context(), tx, sub, "ontology.import", "concept", ids, map[string]any{"count": len(ids)}, r.Header.Get("X-Change-Reason")); err != nil {
+	if err := s.ontologyEvent(r.Context(), tx, sub, "ontology.import", "concept", ids, map[string]any{"count": len(ids)}, httpx.ChangeReason(r)); err != nil {
 		return err
 	}
 	httpx.WriteJSON(w, 200, map[string]any{"imported": len(ids)})

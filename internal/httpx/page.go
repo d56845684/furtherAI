@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"net/http"
+	"net/url"
 	"strconv"
 )
 
@@ -36,4 +37,16 @@ func NextOffset(n, limit, offset int) *string {
 	}
 	c := strconv.Itoa(offset + n)
 	return &c
+}
+
+// ChangeReason is the X-Change-Reason header of a request that has no body to
+// carry a reason (DELETE, a YAML upload). Header values are Latin-1 on the wire
+// and browsers refuse anything else, so clients percent-encode it; a value that
+// is not valid percent-encoding is taken as it is.
+func ChangeReason(r *http.Request) string {
+	v := r.Header.Get("X-Change-Reason")
+	if d, err := url.PathUnescape(v); err == nil {
+		return d
+	}
+	return v
 }

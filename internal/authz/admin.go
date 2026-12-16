@@ -118,6 +118,7 @@ func (s *Service) AdminRoutes(mux *http.ServeMux, requireUser func(http.Handler)
 	s.traceRoutes(mux, requireUser)
 	s.agentRoutes(mux, requireUser)
 	s.skillRoutes(mux, requireUser)
+	s.grantRoutes(mux, requireUser)
 }
 
 // admin runs f inside one audited transaction after verifying the caller
@@ -130,7 +131,7 @@ func (s *Service) admin(w http.ResponseWriter, r *http.Request, role string, f f
 	if role == "" {
 		ac.Channel = audit.ChannelWeb
 	}
-	ac.Reason = r.Header.Get("X-Change-Reason")
+	ac.Reason = httpx.ChangeReason(r)
 	var denied *Denied
 	err := audit.WithContext(r.Context(), s.DB, ac, func(tx pgx.Tx) error {
 		sub, d, err := s.subjectOrDeny(r.Context(), tx, c)
@@ -294,7 +295,7 @@ func (s *Service) deleteRole(w http.ResponseWriter, r *http.Request, sub Subject
 	if err := ifMatch(r, x.RowVersion); err != nil {
 		return err
 	}
-	if err := reason(r.Context(), tx, r.Header.Get("X-Change-Reason")); err != nil {
+	if err := reason(r.Context(), tx, httpx.ChangeReason(r)); err != nil {
 		return err
 	}
 	// ON DELETE CASCADE removes subject_roles / role_permissions; each row is in record_changes

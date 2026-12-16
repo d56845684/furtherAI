@@ -259,7 +259,7 @@ func (s *Service) Confirm(ctx context.Context, c auth.Claims, token, requestID s
 	if authzAgent == "api" {
 		authzAgent = ""
 	}
-	ar, err := s.Authz.Authorize(ctx, token, requestID, authz.AuthorizeRequest{Tool: name, Action: tool.Action, AgentID: authzAgent})
+	ar, err := s.Authz.Authorize(ctx, token, requestID, authz.AuthorizeRequest{Tool: name, Action: tool.Action, AgentID: authzAgent, Risk: tool.Risk})
 	if err != nil {
 		s.finish(ctx, ac, approvalID, "failed", audit.Event{Category: audit.CategoryPermission, Action: "tool.confirm.approved", Outcome: audit.OutcomeDenied, ReasonCode: "authz.denied_on_confirm", Tool: name})
 		var d *authz.Denied

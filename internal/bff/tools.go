@@ -114,6 +114,14 @@ type ToolDef struct {
 	Risk         string         `json:"risk"`
 	InputSchema  map[string]any `json:"input_schema"`
 	Versions     []ToolVersion  `json:"versions,omitempty"`
+	// I18n: display name and description per locale, for the UI only — the model gets Description
+	I18n map[string]ToolText `json:"i18n,omitempty"`
+}
+
+type ToolText struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Category    string `json:"category,omitempty"`
 }
 
 func NewClients(gatewayURL, authzURL, serviceToken string) *Clients {

@@ -14,7 +14,7 @@ import {
   type ThreadMessageLike,
   type ToolCallMessagePartProps,
 } from '@assistant-ui/react'
-import { api, ApiError, streamMessage, type HistoryMessage } from './api'
+import { api, ApiError, streamMessage, useToolTitles, type HistoryMessage } from './api'
 import { agentIcon } from './App'
 import ConfirmCard, { type Confirmation } from './ConfirmCard'
 import Markdown from './Markdown'
@@ -31,14 +31,6 @@ type Part = Extract<ThreadMessageLike['content'], readonly unknown[]>[number]
 const suggestions: Record<string, string[]> = {
   ops_assistant: ['幫我查已付款的訂單，總金額多少？', '各狀態的訂單各有幾筆、總金額多少？', '把訂單 <order_id> 退款 1000 元，原因：客戶要求'],
   doc_assistant: ['出差搭高鐵可以報商務車廂嗎？', '到職滿一年有幾天特休？', 'HR 登入密碼被鎖了怎麼辦？'],
-}
-const toolLabel: Record<string, string> = {
-  query_orders: '查詢訂單',
-  search_terms: '查主題分類',
-  run_metric: '執行指標',
-  refund_order: '退款',
-  search_docs: '搜尋文件',
-  search_evidence: '追查證據',
 }
 const toolIcon: Record<string, typeof Wrench> = {
   query_orders: Receipt,
@@ -389,7 +381,10 @@ function AssistantMessage() {
     <MessagePrimitive.Root className="aui-msg assistant">
       {thinking && <Loader type="dots" size="sm" color="gray" />}
       <MessagePrimitive.Parts
-        components={{ Text: MarkdownText, tools: { by_name: { search_docs: SearchDocsTool, search_evidence: SearchDocsTool, refund_order: ConfirmTool }, Fallback: ToolLine } }}
+        components={{
+          Text: MarkdownText,
+          tools: { by_name: { search_docs: SearchDocsTool, search_evidence: SearchDocsTool, refund_order: ConfirmTool }, Fallback: ToolLine },
+        }}
       />
       {status?.type === 'incomplete' && status.reason === 'error' && (
         <Text size="sm" c="red">
@@ -420,6 +415,7 @@ function AssistantMessage() {
 // one quiet line per tool call, like "Searched the web"
 function ToolLine({ toolName, result }: ToolCallMessagePartProps) {
   const Icon = toolIcon[toolName] ?? Wrench
+  const titles = useToolTitles()
   const r = result as ToolResult | undefined
   const tone = !r
     ? 'pending'
@@ -434,7 +430,7 @@ function ToolLine({ toolName, result }: ToolCallMessagePartProps) {
     <div className={'tool ' + tone}>
       <span className="name">
         <Icon size={15} />
-        {toolLabel[toolName] ?? toolName}
+        {titles[toolName] ?? toolName}
       </span>
       <span className="status">
         {!r

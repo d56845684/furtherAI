@@ -348,7 +348,7 @@ func (s *Service) saveSkill(w http.ResponseWriter, r *http.Request, sub Subject,
 }
 
 func (s *Service) deleteSkill(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
-	if err := reason(r.Context(), tx, r.Header.Get("X-Change-Reason")); err != nil {
+	if err := reason(r.Context(), tx, httpx.ChangeReason(r)); err != nil {
 		return err
 	}
 	tag, err := tx.Exec(r.Context(), `DELETE FROM authz.skills WHERE id = $1`, r.PathValue("id"))

@@ -29,6 +29,7 @@
 | `0025_eval_suite_scope` | `authz.eval_suites` 加 `description`、`agents`（適用的 agent）、`allow_roles`（誰看得到、跑得了）（P38） | `migrator` |
 | `0026_skills` | `authz.skills`：給 agent 的技能（名稱、什麼時候用、完整作法、掛在哪些 agent、哪些角色適用）（P47） | `migrator` |
 | `0027_skill_tools` | `authz.skills.tools`：技能宣告會用到的工具，存檔時對工具目錄檢查（P51） | `migrator` |
+| `0028_tool_grants` | `authz.tool_grants`：`risk: critical` 工具的個別授權（誰、哪個工具、理由、授權者、到期、撤銷）（P52） | `migrator` |
 
 ## 執行
 

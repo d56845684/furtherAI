@@ -47,6 +47,8 @@ type AuthorizeRequest struct {
 	Tool    string `json:"tool"`
 	Action  string `json:"action"`
 	AgentID string `json:"agent_id,omitempty"`
+	// Risk is the tool's risk as the gateway's catalog has it; "critical" asks for a grant (grants.go).
+	Risk string `json:"risk,omitempty"`
 }
 
 type AuthorizeResponse struct {
@@ -141,6 +143,18 @@ func (s *Service) AllowedTools(ctx context.Context, c auth.Claims, ac audit.Cont
 			return s.logDeny(ctx, tx, sub, d, AuthorizeRequest{}, "", nil)
 		}
 		tools, err = allowedTools(ctx, tx, sub.ID)
+		if err == nil { // a critical tool is offered only to someone holding a grant for it
+			var gerr error
+			tools = slices.DeleteFunc(tools, func(t string) bool {
+				if gerr != nil || !s.critical(t, "") {
+					return false
+				}
+				var id string
+				id, gerr = activeGrant(ctx, tx, sub.ID, t)
+				return id == ""
+			})
+			err = gerr
+		}
 		if len(c.Scopes) > 0 {
 			tools = slices.DeleteFunc(tools, func(t string) bool { return !slices.Contains(c.Scopes, t) })
 		}
@@ -186,11 +200,19 @@ func (s *Service) Authorize(ctx context.Context, c auth.Claims, ac audit.Context
 					d = &Denied{CodeAgentNotAllowed, fmt.Sprintf("tool %s is not in agent %s allow-list", req.Tool, req.AgentID), http.StatusForbidden}
 				}
 			}
-			if d == nil {
-				resp = &AuthorizeResponse{
-					Allow: true, Subject: sub, EvaluatedAt: time.Now().UTC(),
-					DecisionBasis: map[string]string{"role": role, "perm": req.Tool + ":" + req.Action},
+			basis := map[string]string{"role": role, "perm": req.Tool + ":" + req.Action}
+			if d == nil && s.critical(req.Tool, req.Risk) { // P52: a critical tool also needs the caller's own grant
+				grant, err := activeGrant(ctx, tx, sub.ID, req.Tool)
+				if err != nil {
+					return err
 				}
+				if grant == "" {
+					d = &Denied{CodeGrantRequired, fmt.Sprintf("tool %s needs an individual grant, and %s has none in force", req.Tool, sub.ID), http.StatusForbidden}
+				}
+				basis["grant"] = grant
+			}
+			if d == nil {
+				resp = &AuthorizeResponse{Allow: true, Subject: sub, EvaluatedAt: time.Now().UTC(), DecisionBasis: basis}
 				return nil
 			}
 		}

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Alert, Button, Code, Group, Paper, Stack, Table, Text, Title } from '@mantine/core'
 import { ClipboardCheck } from 'lucide-react'
-import { api, ApiError, type Approval } from './api'
+import { api, ApiError, useToolTitles, type Approval } from './api'
 import { Badge, dialog } from './ui'
 
 // 待核准 (P16): high-risk calls above a tool's second_approver_above wait here
@@ -33,6 +33,7 @@ const label: Record<Approval['status'], string> = {
 
 export default function Approvals() {
   const [items, setItems] = useState<Approval[]>([])
+  const titles = useToolTitles()
   const [error, setError] = useState<string | null>(null)
   const load = () =>
     api
@@ -43,7 +44,7 @@ export default function Approvals() {
 
   const decide = async (a: Approval, decision: 'approve' | 'reject') => {
     const v = await dialog.form({
-      title: decision === 'approve' ? `核准執行 ${a.tool}` : `拒絕 ${a.tool}`,
+      title: decision === 'approve' ? `核准執行 ${titles[a.tool] ?? a.tool}` : `拒絕 ${titles[a.tool] ?? a.tool}`,
       body: (
         <Text size="sm">
           申請人 {a.subject_name}
@@ -108,6 +109,7 @@ export default function Approvals() {
 }
 
 function Rows({ items, onDecide }: { items: Approval[]; onDecide?: (a: Approval, d: 'approve' | 'reject') => void }) {
+  const titles = useToolTitles()
   return (
     <Table.ScrollContainer minWidth={720}>
       <Table verticalSpacing="xs" fz="sm">
@@ -127,6 +129,7 @@ function Rows({ items, onDecide }: { items: Approval[]; onDecide?: (a: Approval,
             <Table.Tr key={a.id}>
               <Table.Td style={{ whiteSpace: 'nowrap' }}>{when(a.requested_at)}</Table.Td>
               <Table.Td>
+                {titles[a.tool] && <Text size="sm">{titles[a.tool]}</Text>}
                 <Code>{a.tool}</Code>
               </Table.Td>
               <Table.Td>{a.subject_name}</Table.Td>

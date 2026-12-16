@@ -16,3 +16,13 @@ func TestPageParams(t *testing.T) {
 		t.Error("NextOffset")
 	}
 }
+
+func TestChangeReason(t *testing.T) {
+	for sent, want := range map[string]string{"%E4%B8%8D%E7%94%A8%E4%BA%86": "不用了", "OPS-1 cleanup": "OPS-1 cleanup", "100% sure": "100% sure", "": ""} {
+		r := httptest.NewRequest("DELETE", "/", nil)
+		r.Header.Set("X-Change-Reason", sent)
+		if got := ChangeReason(r); got != want {
+			t.Errorf("%q → %q, want %q", sent, got, want)
+		}
+	}
+}

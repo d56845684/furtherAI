@@ -3,6 +3,7 @@ package authz
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -399,6 +400,99 @@ func TestIntegrationAdmin(t *testing.T) {
 	want("bad range", st, 400, out)
 	st, out, _ = call(alice, "GET", "/v1/audit/events?from="+from+"&to="+to, nil)
 	want("alice audit", st, 403, out)
+
+	// grants (P52): a critical tool needs the caller's own grant on top of the role — no role stands in for it
+	if svc.Tools, err = tools.Parse([]byte("- name: run_code\n  description: d\n  action: write\n  resource_type: sandbox\n  risk: critical\n  input_schema: {type: object, additionalProperties: false, properties: {}}\n" +
+		"- name: search_docs\n  description: d\n  action: read\n  resource_type: document\n  risk: low\n  input_schema: {type: object, additionalProperties: false, properties: {}}\n")); err != nil {
+		t.Fatal(err)
+	}
+	st, out, _ = call(admin, "PUT", "/v1/admin/roles/"+role+"/permissions", map[string]any{"permissions": []map[string]string{{"tool": "run_code", "action": "write"}}, "reason": "r"})
+	want("role with the critical tool", st, 200, out)
+	st, out, _ = call(admin, "PUT", "/v1/admin/subjects/"+alice+"/roles", map[string]any{"role_ids": []string{role}, "reason": "r"})
+	want("alice gets the role", st, 200, out)
+	st, out, _ = call(admin, "PATCH", "/v1/admin/subjects/"+alice, map[string]any{"disabled": false, "reason": "r"}) // disabled earlier in this test
+	want("alice enabled", st, 200, out)
+	if err := audit.WithContext(ctx, pool, seed, func(tx pgx.Tx) error { // the admin too, next to the seeded roles
+		_, err := tx.Exec(ctx, `INSERT INTO authz.subject_roles (subject_id, role_id) VALUES ($1, $2)`, admin, role)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// the decision itself, as gateway asks for it: "" = allowed, otherwise the denial's code; and the grant it rested on
+	runCode := func(as string) (code, grant string) {
+		t.Helper()
+		resp, err := svc.Authorize(ctx, auth.Claims{Subject: as, Tenant: tenant}, audit.ForUser(as, tenant, nil, httpx.NewUUID()), AuthorizeRequest{Tool: "run_code", Action: "write"})
+		var d *Denied
+		if errors.As(err, &d) {
+			return d.Code, ""
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "", resp.DecisionBasis["grant"]
+	}
+	offered := func(as string) bool {
+		t.Helper()
+		list, err := svc.AllowedTools(ctx, auth.Claims{Subject: as, Tenant: tenant}, audit.ForUser(as, tenant, nil, httpx.NewUUID()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(list, "run_code")
+	}
+	if code, _ := runCode(alice); code != CodeGrantRequired || offered(alice) {
+		t.Fatalf("critical tool without a grant: %q, offered = %v", code, offered(alice))
+	}
+	if code, _ := runCode(admin); code != CodeGrantRequired {
+		t.Fatalf("platform_admin passed without a grant: %q", code)
+	}
+	grant := func(as string, body map[string]any) (int, map[string]any) {
+		st, out, _ := call(as, "POST", "/v1/admin/tool-grants", body)
+		return st, out
+	}
+	st, out = grant(alice, map[string]any{"subject_id": admin, "tool": "run_code", "days": 7, "reason": "r"})
+	want("grant by a non-admin", st, 403, out)
+	st, out = grant(admin, map[string]any{"subject_id": admin, "tool": "run_code", "days": 7, "reason": "r"})
+	want("grant to yourself", st, 403, out)
+	st, out = grant(admin, map[string]any{"subject_id": alice, "tool": "search_docs", "days": 7, "reason": "r"})
+	want("grant for an ordinary tool", st, 400, out)
+	st, out = grant(admin, map[string]any{"subject_id": alice, "tool": "run_code", "days": 7})
+	want("grant without a reason", st, 400, out)
+	st, out = grant(admin, map[string]any{"subject_id": alice, "tool": "run_code", "days": 400, "reason": "r"})
+	want("grant for too long", st, 400, out)
+	st, out = grant(admin, map[string]any{"subject_id": other, "tool": "run_code", "days": 7, "reason": "r"})
+	want("grant across tenants", st, 404, out)
+	st, out = grant(admin, map[string]any{"subject_id": alice, "tool": "run_code", "days": 7, "reason": "資料分析專案"})
+	want("grant", st, 201, out)
+	gid := out["id"].(string)
+	if code, g := runCode(alice); code != "" || g != gid || !offered(alice) {
+		t.Fatalf("critical tool with a grant: %q, grant %q, offered = %v", code, g, offered(alice))
+	}
+	st, out, _ = call(admin, "GET", "/v1/admin/tool-grants", nil)
+	want("grant list", st, 200, out)
+	if len(out["items"].([]any)) != 1 {
+		t.Fatalf("grant list: %v", out)
+	}
+	st, out, _ = call(admin, "DELETE", "/v1/admin/tool-grants/"+gid, nil)
+	want("revoke without a reason", st, 400, out)
+	st, out, _ = call(admin, "DELETE", "/v1/admin/tool-grants/"+gid, nil, "X-Change-Reason", "專案結束")
+	want("revoke", st, 204, out)
+	if code, _ := runCode(alice); code != CodeGrantRequired {
+		t.Fatalf("revoked grant still works: %q", code)
+	}
+	st, out, _ = call(admin, "DELETE", "/v1/admin/tool-grants/"+gid, nil, "X-Change-Reason", "again")
+	want("revoke twice", st, 404, out)
+	st, out = grant(admin, map[string]any{"subject_id": alice, "tool": "run_code", "days": 1, "reason": "過期測試"})
+	want("second grant", st, 201, out)
+	if err := audit.WithContext(ctx, pool, seed, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE authz.tool_grants SET expires_at = now() - interval '1 minute' WHERE id = $1::uuid`, out["id"])
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := runCode(alice); code != CodeGrantRequired {
+		t.Fatalf("expired grant still works: %q", code)
+	}
+	svc.Tools = nil
 
 	// delete role: reason via header; cascades
 	st, out, _ = call(admin, "DELETE", "/v1/admin/roles/"+role, nil)

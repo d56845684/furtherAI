@@ -205,7 +205,7 @@ func (s *Service) revoke(ctx context.Context, tx pgx.Tx, sub Subject, id string,
 }
 
 func (s *Service) revokeMyKey(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
-	if err := s.revoke(r.Context(), tx, sub, r.PathValue("id"), true, strings.TrimSpace(r.Header.Get("X-Change-Reason"))); err != nil {
+	if err := s.revoke(r.Context(), tx, sub, r.PathValue("id"), true, strings.TrimSpace(httpx.ChangeReason(r))); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -213,7 +213,7 @@ func (s *Service) revokeMyKey(w http.ResponseWriter, r *http.Request, sub Subjec
 }
 
 func (s *Service) revokeAnyKey(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
-	why := strings.TrimSpace(r.Header.Get("X-Change-Reason"))
+	why := strings.TrimSpace(httpx.ChangeReason(r))
 	if why == "" {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "X-Change-Reason required")
 	}

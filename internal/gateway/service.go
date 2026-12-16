@@ -157,7 +157,7 @@ func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID st
 		return nil, err
 	}
 	// 3. authz decides; it writes its own audit row on deny
-	ar, err := s.Authz.Authorize(ctx, token, requestID, authz.AuthorizeRequest{Tool: name, Action: tool.Action, AgentID: meta.AgentID})
+	ar, err := s.Authz.Authorize(ctx, token, requestID, authz.AuthorizeRequest{Tool: name, Action: tool.Action, AgentID: meta.AgentID, Risk: tool.Risk})
 	if err != nil {
 		var d *authz.Denied
 		if errors.As(err, &d) {
@@ -167,7 +167,7 @@ func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID st
 	}
 	sub := ar.Subject
 	// 5. high-risk: record and hand back a nonce; the user confirms out of band (approvals.go)
-	if tool.Risk == "high" {
+	if tool.NeedsConfirmation() {
 		return s.requestConfirmation(ctx, sub, requestID, meta, tool, args)
 	}
 

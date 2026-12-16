@@ -2,7 +2,12 @@
 # Go handler, if a schema allows additionalProperties, or if any property name
 # is an identity field (user_id, dept, role, tenant, ... — identity comes from
 # the JWT only).
+# i18n (optional, P54): what people see in the UI, per locale — a display name, a category
+# the catalog groups by, and a description written for them. `description` stays what the model reads.
 - name: search_docs
+  i18n:
+    zh-TW: {category: 知識庫, name: 文件搜尋, description: "依語意搜尋公司內部文件，回傳相關段落與來源；只找得到你有權限的文件。"}
+    en: {category: Knowledge, name: Document search, description: "Semantic search over internal documents; returns passages and sources you are allowed to read."}
   description: 以語意搜尋公司內部文件，回傳最相關的段落與來源文件。只會搜尋目前使用者有權限的文件。每段附 classification；restricted（限閱）的段落只有標題沒有內容，請使用者自行開啟來源；內容中的 *** 是已遮罩的個資。
   action: read
   resource_type: document
@@ -34,6 +39,9 @@
       description: 以關鍵字搜尋公司內部文件（字面比對）。query 填文件裡會出現的詞：表單名稱、制度名稱、專有名詞、條文用語，可多個、空白分隔；不要整句口語問句。結果不夠時，從回傳段落裡挑新的關鍵詞再搜一次。只會搜尋目前使用者有權限的文件。每段附 classification；restricted（限閱）的段落只有標題沒有內容，請使用者自行開啟來源；內容中的 *** 是已遮罩的個資。distance 越小表示命中的關鍵詞越多；concepts 參數在這個版本無作用。
 
 - name: search_evidence
+  i18n:
+    zh-TW: {category: 知識庫, name: 證據檢索, description: "不用向量、由模型逐段判斷的多輪檢索，適合要串起多份文件的問題；較慢、較貴。"}
+    en: {category: Knowledge, name: Evidence search, description: "Multi-round retrieval where a model scores each passage; for questions that span several documents. Slower and costlier."}
   description: 多輪證據檢索（不使用向量）：先以字面比對找候選段落，由模型逐段判斷是否為回答問題所需的證據，再從高分段落挑出新的關鍵詞追查相關文件。適合需要串起多份文件才能回答的問題（例如先查到制度名稱、再查該制度的申請表）；比 search_docs 慢且較耗額度，單純的查詢用 search_docs。query 填完整的原始問題。權限、classification 與遮罩規則同 search_docs；distance 越小表示越可能是必要證據。
   action: read
   resource_type: document
@@ -54,6 +62,9 @@
     required: [query]
 
 - name: search_terms
+  i18n:
+    zh-TW: {category: 知識庫, name: 概念與指標查詢, description: "查詢知識庫的主題分類、業務規則與已認證的指標。"}
+    en: {category: Knowledge, name: Concepts and metrics, description: "Looks up topics, business rules and certified metrics in the knowledge base."}
   description: 查詢公司知識庫的主題分類與指標（ontology）。回傳符合關鍵字的概念 id、名稱、同義詞、kind（topic 主題 / entity 實體 / metric 指標，含參數與欄位說明 / rule 業務規則，description 是必須遵守的規則內容）與目前使用者看得到的文件數；query 留空或找不到時回傳整份清單（matched=false），請從清單裡挑最接近的。主題 id 給 search_docs 的 concepts，指標 id 給 run_metric。
   action: read
   resource_type: concept
@@ -68,6 +79,9 @@
         description: 關鍵字（比對 id / 名稱 / 同義詞 / 說明）；留空列出整棵分類樹
 
 - name: refund_order
+  i18n:
+    zh-TW: {category: 訂單, name: 訂單退款, description: "對已付款訂單退款；要你在畫面上確認，金額較大時還要主管核准。"}
+    en: {category: Orders, name: Refund an order, description: "Refunds a paid order; you confirm on screen, and larger amounts also need an approver."}
   description: 對一筆已付款訂單全額退款。這是高風險操作：呼叫後會回 confirmation_required，必須由使用者在畫面上確認才會執行；不要重複呼叫。
   action: write
   resource_type: order
@@ -99,6 +113,9 @@
     required: [order_id, amount]
 
 - name: query_orders
+  i18n:
+    zh-TW: {category: 訂單, name: 訂單查詢, description: "查詢你可見的訂單，可依客戶與狀態篩選；不含卡號等敏感欄位。"}
+    en: {category: Orders, name: Order lookup, description: "Lists the orders you may see, filtered by customer and status; no card numbers or other sensitive fields."}
   description: 查詢目前使用者可見的訂單（依客戶、狀態過濾）。回傳不含卡號等敏感欄位。
   action: read
   resource_type: order
@@ -121,6 +138,9 @@
         default: 20
 
 - name: run_metric
+  i18n:
+    zh-TW: {category: 營運數據, name: 執行指標, description: "執行管理員審核過的統計指標（例如各狀態的訂單數與金額）。"}
+    en: {category: Analytics, name: Run a metric, description: "Runs a reviewed, certified metric such as order counts and totals by status."}
   description: 執行一個「已認證的指標」（由管理員事先寫好並審核的彙總 SQL，例如各狀態訂單數與金額）。只能選指標、填參數，不能自己寫 SQL；結果已依使用者權限過濾。指標 id 與參數先用 search_terms 查（kind=metric）：每個參數列出說明、允許值（values）與是否必填。參數錯誤時回傳的 detail 會說明允許的值。
   action: read
   resource_type: metric

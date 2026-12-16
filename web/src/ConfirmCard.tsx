@@ -2,6 +2,7 @@
 // approves. args shown here are the user's own pending parameters.
 import { Button, Group, Paper, Table, Text } from '@mantine/core'
 import { TriangleAlert } from 'lucide-react'
+import { useToolTitles } from './api'
 
 export type Confirmation = {
   nonce: string
@@ -14,11 +15,12 @@ export type Confirmation = {
 
 export default function ConfirmCard({ c, onDecide }: { c: Confirmation; onDecide: (nonce: string, d: 'approve' | 'reject', tool: string) => void }) {
   const expired = c.expires_at ? new Date(c.expires_at).getTime() < Date.now() : false
+  const titles = useToolTitles()
   return (
     <Paper p="md" className="confirm" maw={560}>
       <Group gap="xs" mb={6}>
         <TriangleAlert size={16} color="var(--mantine-color-orange-6)" />
-        <Text fw={600}>需要你的確認：{c.tool}</Text>
+        <Text fw={600}>需要你的確認：{titles[c.tool] ?? c.tool}</Text>
       </Group>
       {c.summary && (
         <Text size="sm" c="dimmed" mb="xs">
