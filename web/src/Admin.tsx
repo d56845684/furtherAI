@@ -26,6 +26,7 @@ import {
 import { Compass, FileText, Gauge, KeyRound, Bot, ScrollText, Shield, Sparkles, Users, Wrench, type LucideIcon } from 'lucide-react'
 import {
   api,
+  every,
   ApiError,
   type APIKey,
   type AuditChange,
@@ -1655,7 +1656,7 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
 // Every API key in the tenant with its usage; revoking needs a reason.
 function APIKeys({ guard }: { guard: Guard }) {
   const [items, setItems] = useState<APIKey[]>([])
-  const load = () => guard(async () => setItems((await api.admin.get<{ items: APIKey[] }>('/v1/admin/api-keys')).items))
+  const load = () => guard(async () => setItems(await every<APIKey>('/v1/admin/api-keys')))
   useEffect(() => void load(), [])
   const revoke = (k: APIKey) =>
     guard(async () => {

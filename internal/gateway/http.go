@@ -52,12 +52,17 @@ func (h *HTTP) Routes(mux *http.ServeMux, requireUser func(http.Handler) http.Ha
 // listApprovals: the caller's own requests plus the ones awaiting a role they hold.
 func (h *HTTP) listApprovals(w http.ResponseWriter, r *http.Request) {
 	c, _ := auth.ClaimsFrom(r.Context())
-	items, err := h.Svc.ListApprovals(r.Context(), c)
+	limit, offset, ok := httpx.PageParams(r)
+	if !ok {
+		httpx.WriteProblem(w, r, http.StatusBadRequest, "validation.invalid_params", "limit must be 1..500; cursor is not one this endpoint returned")
+		return
+	}
+	items, err := h.Svc.ListApprovals(r.Context(), c, limit, offset)
 	if err != nil {
 		writeErr(w, r, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": httpx.NextOffset(len(items), limit, offset)})
 }
 
 // decide: second approver's verdict (P16). Like confirm, the browser calls it, never the LLM.

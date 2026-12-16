@@ -321,8 +321,15 @@ func (c *Chat) listChats(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteProblem(w, r, http.StatusInternalServerError, "internal.error", "could not list chats")
 		return
 	}
+	limit, offset, ok := httpx.PageParams(r)
+	if !ok {
+		httpx.WriteProblem(w, r, http.StatusBadRequest, "validation.invalid_params", "limit must be 1..500; cursor is not one this endpoint returned")
+		return
+	}
+	// ponytail: the session service returns every chat of the user and the page is cut here; push
+	// limit/offset into its query when someone has thousands of chats
 	chats := []map[string]any{}
-	for i := len(resp.Sessions) - 1; i >= 0; i-- { // most recent first
+	for i := len(resp.Sessions) - 1 - offset; i >= 0 && len(chats) < limit; i-- { // most recent first
 		s := resp.Sessions[i]
 		agentID, _ := s.State().Get("agent_id")
 		title := ""
@@ -345,7 +352,7 @@ func (c *Chat) listChats(w http.ResponseWriter, r *http.Request) {
 		}
 		chats = append(chats, map[string]any{"chat_id": s.ID(), "agent_id": agentID, "title": title, "updated_at": s.LastUpdateTime()})
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"chats": chats})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"chats": chats, "next_cursor": httpx.NextOffset(len(chats), limit, offset)})
 }
 
 // documentURL proxies to gateway, which runs authz /v1/check and presigns.

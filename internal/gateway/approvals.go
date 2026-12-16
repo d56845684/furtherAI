@@ -383,8 +383,8 @@ func (s *Service) approverFor(roles []string) []string {
 }
 
 // ListApprovals returns the caller's own recent requests plus every row in the
-// tenant that is waiting for an approver role the caller holds.
-func (s *Service) ListApprovals(ctx context.Context, c auth.Claims) ([]Approval, error) {
+// tenant that is waiting for an approver role the caller holds, newest first, one page.
+func (s *Service) ListApprovals(ctx context.Context, c auth.Claims, limit, offset int) ([]Approval, error) {
 	me, err := s.subject(ctx, c.Subject, "", "")
 	if err != nil {
 		return nil, err
@@ -395,7 +395,7 @@ func (s *Service) ListApprovals(ctx context.Context, c auth.Claims) ([]Approval,
 		       a.requested_at, a.expires_at, a.confirmed_at, a.justification, a.approver_id, a.approved_at, a.approver_justification
 		  FROM gw.approvals a JOIN authz.subjects s ON s.id = a.subject_id
 		 WHERE a.tenant_id = $1 AND (a.subject_id = $2 OR (a.status = 'awaiting_approver' AND a.expires_at > clock_timestamp() AND a.tool = ANY($3)))
-		 ORDER BY a.requested_at DESC LIMIT 100`, me.TenantID, c.Subject, decidable)
+		 ORDER BY a.requested_at DESC, a.id LIMIT $4 OFFSET $5`, me.TenantID, c.Subject, decidable, limit, offset)
 	if err != nil {
 		return nil, err
 	}

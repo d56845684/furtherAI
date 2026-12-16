@@ -311,9 +311,17 @@ func TestIntegrationSecondApprover(t *testing.T) {
 		}
 		return nil
 	}
-	mine, _ := svc.ListApprovals(ctx, claims[alice])
-	theirs, _ := svc.ListApprovals(ctx, claims[boss])
-	none, _ := svc.ListApprovals(ctx, claims[bob])
+	mine, _ := svc.ListApprovals(ctx, claims[alice], 100, 0)
+	theirs, _ := svc.ListApprovals(ctx, claims[boss], 100, 0)
+	// paging: page 2 continues where page 1 stopped
+	if len(mine) >= 2 {
+		p1, _ := svc.ListApprovals(ctx, claims[alice], 1, 0)
+		p2, _ := svc.ListApprovals(ctx, claims[alice], 1, 1)
+		if len(p1) != 1 || len(p2) != 1 || p1[0].ID != mine[0].ID || p2[0].ID != mine[1].ID {
+			t.Fatalf("paging: %v / %v, want %s then %s", p1, p2, mine[0].ID, mine[1].ID)
+		}
+	}
+	none, _ := svc.ListApprovals(ctx, claims[bob], 100, 0)
 	if a := find(mine, big.ApprovalID); a == nil || a.CanDecide || a.Amount == nil || *a.Amount != 95000 {
 		t.Fatalf("alice's view: %+v", a)
 	}

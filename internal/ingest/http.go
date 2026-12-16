@@ -110,9 +110,14 @@ func (h *HTTP) manual(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *HTTP) failures(w http.ResponseWriter, r *http.Request) {
+	limit, offset, ok := httpx.PageParams(r)
+	if !ok {
+		httpx.WriteProblem(w, r, http.StatusBadRequest, "validation.invalid_params", "limit must be 1..500; cursor is not one this endpoint returned")
+		return
+	}
 	rows, err := h.Svc.DB.Query(r.Context(), `
 		SELECT id, coalesce(tenant_id,''), s3_key, event_type, error, attempts, last_attempt_at, resolved_at
-		  FROM kb.ingest_failures ORDER BY (resolved_at IS NULL) DESC, last_attempt_at DESC LIMIT 200`)
+		  FROM kb.ingest_failures ORDER BY (resolved_at IS NULL) DESC, last_attempt_at DESC, id LIMIT $1 OFFSET $2`, limit, offset)
 	if err != nil {
 		httpx.WriteProblem(w, r, http.StatusInternalServerError, "internal.error", "query failed")
 		return
@@ -139,7 +144,7 @@ func (h *HTTP) failures(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []failure{}
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"failures": list})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"failures": list, "next_cursor": httpx.NextOffset(len(list), limit, offset)})
 }
 
 func (h *HTTP) retry(w http.ResponseWriter, r *http.Request) {

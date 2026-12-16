@@ -91,24 +91,32 @@ func (s *Service) usage(ctx context.Context, tenant string, keys []APIKey) {
 }
 
 func (s *Service) listMyKeys(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
-	rows, _ := tx.Query(r.Context(), `SELECT `+keyCols+` WHERE k.tenant_id = $1 AND k.subject_id = $2 ORDER BY k.created_at DESC`, sub.TenantID, sub.ID)
+	limit, offset, ok := httpx.PageParams(r)
+	if !ok {
+		return bad(http.StatusBadRequest, "validation.invalid_params", "limit must be 1..500; cursor is not one this endpoint returned")
+	}
+	rows, _ := tx.Query(r.Context(), `SELECT `+keyCols+` WHERE k.tenant_id = $1 AND k.subject_id = $2 ORDER BY k.created_at DESC, k.id LIMIT $3 OFFSET $4`, sub.TenantID, sub.ID, limit, offset)
 	items, err := pgx.CollectRows(rows, scanKey)
 	if err != nil {
 		return err
 	}
 	s.usage(r.Context(), sub.TenantID, items)
-	httpx.WriteJSON(w, 200, map[string]any{"items": orEmpty(items)})
+	httpx.WriteJSON(w, 200, map[string]any{"items": orEmpty(items), "next_cursor": httpx.NextOffset(len(items), limit, offset)})
 	return nil
 }
 
 func (s *Service) listAllKeys(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
-	rows, _ := tx.Query(r.Context(), `SELECT `+keyCols+` WHERE k.tenant_id = $1 ORDER BY k.revoked_at IS NOT NULL, k.created_at DESC LIMIT 500`, sub.TenantID)
+	limit, offset, ok := httpx.PageParams(r)
+	if !ok {
+		return bad(http.StatusBadRequest, "validation.invalid_params", "limit must be 1..500; cursor is not one this endpoint returned")
+	}
+	rows, _ := tx.Query(r.Context(), `SELECT `+keyCols+` WHERE k.tenant_id = $1 ORDER BY k.revoked_at IS NOT NULL, k.created_at DESC, k.id LIMIT $2 OFFSET $3`, sub.TenantID, limit, offset)
 	items, err := pgx.CollectRows(rows, scanKey)
 	if err != nil {
 		return err
 	}
 	s.usage(r.Context(), sub.TenantID, items)
-	httpx.WriteJSON(w, 200, map[string]any{"items": orEmpty(items)})
+	httpx.WriteJSON(w, 200, map[string]any{"items": orEmpty(items), "next_cursor": httpx.NextOffset(len(items), limit, offset)})
 	return nil
 }
 

@@ -504,13 +504,17 @@ const readable = `($2 = ANY (a.allow_users) OR a.allow_depts && $3::text[])`
 
 // myDocuments: what the caller can read, with labels.
 func (s *Service) myDocuments(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
+	limit, cursor, err := limitCursor(r) // keyset over s3_key
+	if err != nil {
+		return err
+	}
 	rows, _ := tx.Query(r.Context(), `
 		SELECT a.doc_id::text, a.title, a.s3_key, a.allow_depts, a.allow_users, a.classification, a.updated_at::text,
 		       coalesce((SELECT json_agg(json_build_object('concept_id', l.concept_id, 'source', l.source) ORDER BY l.source, l.concept_id)
 		                   FROM kb.doc_labels l WHERE l.doc_id = a.doc_id), '[]'::json)
 		  FROM authz.document_acl a
-		 WHERE a.tenant_id = $1 AND `+readable+`
-		 ORDER BY a.s3_key LIMIT 500`, sub.TenantID, sub.ID, orEmpty(sub.DeptIDs))
+		 WHERE a.tenant_id = $1 AND `+readable+` AND a.s3_key > $4
+		 ORDER BY a.s3_key LIMIT $5`, sub.TenantID, sub.ID, orEmpty(sub.DeptIDs), cursor, limit)
 	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (MyDocument, error) {
 		var x MyDocument
 		var labels []byte
@@ -523,7 +527,7 @@ func (s *Service) myDocuments(w http.ResponseWriter, r *http.Request, sub Subjec
 	if err != nil {
 		return err
 	}
-	httpx.WriteJSON(w, 200, map[string]any{"items": orEmpty(items)})
+	httpx.WriteJSON(w, 200, page[MyDocument]{Items: orEmpty(items), NextCursor: next(items, limit, func(x MyDocument) string { return x.S3Key })})
 	return nil
 }
 

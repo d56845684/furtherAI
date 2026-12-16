@@ -96,11 +96,27 @@ export type HistoryMessage = {
   tool_results: ToolResult[] | null
 }
 
+// every follows next_cursor to the end of a paged list (P43). For lists a person owns or works
+// through as a whole (own chats, keys, documents, approvals); long admin lists page in the UI instead.
+// ponytail: capped at 20 pages of 500 — past that the screen needs its own paging, not a bigger loop.
+export async function every<T>(path: string, key = 'items'): Promise<T[]> {
+  const out: T[] = []
+  let cursor: string | null = null
+  for (let i = 0; i < 20; i++) {
+    const q: string = `${path.includes('?') ? '&' : '?'}limit=500${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`
+    const r = await call<Record<string, unknown>>('GET', path + q)
+    out.push(...((r[key] as T[] | undefined) ?? []))
+    cursor = (r.next_cursor as string | null | undefined) ?? null
+    if (!cursor) break
+  }
+  return out
+}
+
 export const api = {
   me: () => call<Me>('GET', '/v1/me'),
   agents: () => call<{ agents: Agent[] }>('GET', '/v1/agents'),
   tools: () => call<{ tools: ToolDef[] }>('GET', '/v1/tools'),
-  chats: () => call<{ chats: ChatSummary[] }>('GET', '/v1/chats'),
+  chats: async () => ({ chats: await every<ChatSummary>('/v1/chats', 'chats') }),
   createChat: (agent_id: string) =>
     call<{ chat_id: string; agent_id: string }>('POST', '/v1/chats', {
       agent_id,
@@ -126,11 +142,11 @@ export const api = {
     }>('POST', `/v1/chats/${id}/confirm`, { nonce, decision, tool }),
   logout: () => call<{ logout_url: string }>('POST', '/auth/logout'),
   // P16: own high-risk requests + the ones awaiting an approver role I hold (bff proxies to gateway)
-  approvals: () => call<{ items: Approval[] }>('GET', '/v1/approvals'),
+  approvals: async () => ({ items: await every<Approval>('/v1/approvals') }),
   decide: (id: string, decision: 'approve' | 'reject', justification: string) =>
     call<{ status: string; result?: unknown; approval_id?: string }>('POST', `/v1/approvals/${id}/decide`, { decision, justification }),
   // personal API keys (bff proxies to authz); the full key is returned once on create
-  myKeys: () => call<{ items: APIKey[] }>('GET', '/v1/me/api-keys'),
+  myKeys: async () => ({ items: await every<APIKey>('/v1/me/api-keys') }),
   createKey: (name: string, expires_in_days: number, scopes: string[] = [], ip_allow: string[] = []) =>
     call<{ id: string; key_id: string; name: string; expires_at: string | null; key: string }>('POST', '/v1/me/api-keys', {
       name,
@@ -141,7 +157,7 @@ export const api = {
   revokeKey: (id: string) => call<void>('DELETE', `/v1/me/api-keys/${id}`),
   // ontology (bff proxies to authz): certified concepts, my documents + labels
   concepts: () => call<{ items: Concept[] }>('GET', '/v1/concepts'),
-  myDocuments: () => call<{ items: MyDocument[] }>('GET', '/v1/me/documents'),
+  myDocuments: async () => ({ items: await every<MyDocument>('/v1/me/documents') }),
   // manual labels are set-replaced; suggestions stay unless accepted (listed) or dismissed
   setLabels: (docId: string, concept_ids: string[], dismiss: string[] = []) =>
     call<{ doc_id: string; concept_ids: string[] }>('PUT', `/v1/me/documents/${docId}/labels`, { concept_ids, dismiss }),
