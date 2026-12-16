@@ -1,6 +1,8 @@
 // Package llm adapts LiteLLM's OpenAI-compatible chat API to adk-go's
 // model.LLM (DESIGN §5, ADR-0006), plus a scripted Fake for tests and
-// bring-up. Delete the adapter when adk-go ships openaimodel.
+// bring-up. ADK v2's openaimodel was tried in its place (P50) and does not fit: it
+// drops Gemini's thought_signature, so the turn after a tool call is refused, and
+// it has no per-request `user`. Look again when it carries provider-specific fields.
 package llm
 
 import (

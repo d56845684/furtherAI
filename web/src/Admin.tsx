@@ -1752,6 +1752,30 @@ function Skills({ guard, opts, subjects }: { guard: Guard; opts: Options; subjec
       })
       await load()
     })
+  // an Agent Skills file (SKILL.md): the server reads name / description / body from it
+  const upload = (file?: File) =>
+    guard(async () => {
+      if (!file) return
+      const text = await file.text()
+      const v = await dialog.form({
+        title: `上傳技能檔：${file.name}`,
+        body: '檔案要是 SKILL.md 格式（開頭的 --- 區塊裡有 name 和 description，下面是完整作法）。新技能上傳後先是停用狀態，接著會開啟設定讓你選助理、權限並啟用；同名技能只換內容，原本的設定不變。只讀這一個檔，不含附檔。',
+        confirmText: '上傳',
+        withReason: true,
+        fields: [],
+      })
+      if (!v) return
+      const k = await api.admin.send<Skill & { created: boolean }>('POST', '/v1/admin/skills/import', { skill_md: text, reason: v.reason })
+      await load()
+      if (k.created) await edit({ ...k, enabled: true }) // the form opens with 啟用 ticked; cancelling leaves the skill off
+    })
+  const download = (k: Skill) => {
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob([`---\nname: ${k.id}\ndescription: ${JSON.stringify(k.description)}\n---\n\n${k.body}\n`], { type: 'text/markdown' }))
+    a.download = `${k.id}.SKILL.md`
+    a.click()
+    URL.revokeObjectURL(a.href)
+  }
   const remove = (k: Skill) =>
     guard(async () => {
       const v = await dialog.form({
@@ -1775,9 +1799,15 @@ function Skills({ guard, opts, subjects }: { guard: Guard; opts: Options; subjec
             給助理的作法說明，用得上才讀；只有 platform_admin 能新增、修改、刪除
           </Text>
         </Group>
-        <Button size="xs" onClick={() => void edit(null)}>
-          新增技能
-        </Button>
+        <Group gap="xs">
+          <Button size="xs" variant="default" component="label">
+            上傳 SKILL.md
+            <input type="file" accept=".md,text/markdown,text/plain" hidden onChange={(e) => (void upload(e.target.files?.[0]), (e.target.value = ''))} />
+          </Button>
+          <Button size="xs" onClick={() => void edit(null)}>
+            新增技能
+          </Button>
+        </Group>
       </Group>
       <Table.ScrollContainer minWidth={800}>
         <Table highlightOnHover verticalSpacing="sm">
@@ -1816,6 +1846,9 @@ function Skills({ guard, opts, subjects }: { guard: Guard; opts: Options; subjec
                 <Table.Td ta="right" style={{ whiteSpace: 'nowrap' }}>
                   <Button size="compact-xs" variant="subtle" onClick={() => void edit(k)}>
                     修改
+                  </Button>
+                  <Button size="compact-xs" variant="subtle" onClick={() => download(k)}>
+                    下載
                   </Button>
                   <Button size="compact-xs" variant="subtle" color="red" onClick={() => void remove(k)}>
                     刪除

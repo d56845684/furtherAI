@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"gopkg.in/yaml.v3"
 
 	"github.com/ikala/agent-platform/internal/httpx"
 )
@@ -46,6 +47,7 @@ func (s *Service) skillRoutes(mux *http.ServeMux, requireUser func(http.Handler)
 	mux.Handle("GET /v1/admin/skills/{id}", h(RoleAdmin, s.getSkill))
 	mux.Handle("PUT /v1/admin/skills/{id}", h(RoleAdmin, s.putSkill))
 	mux.Handle("DELETE /v1/admin/skills/{id}", h(RoleAdmin, s.deleteSkill))
+	mux.Handle("POST /v1/admin/skills/import", h(RoleAdmin, s.importSkill)) // an uploaded SKILL.md
 }
 
 // listSkills: the enabled skills this caller's chats may use, with the agents each belongs to.
@@ -100,7 +102,55 @@ func (s *Service) putSkill(w http.ResponseWriter, r *http.Request, sub Subject, 
 		return bad(http.StatusBadRequest, "validation.invalid_params", err.Error())
 	}
 	x := b.Skill
-	x.ID, x.Description, x.Body, x.Enabled = r.PathValue("id"), strings.TrimSpace(x.Description), strings.TrimSpace(x.Body), b.Enabled == nil || *b.Enabled
+	x.ID, x.Enabled = r.PathValue("id"), b.Enabled == nil || *b.Enabled
+	return s.saveSkill(w, r, sub, tx, x, b.Reason, false)
+}
+
+// importSkill takes an Agent Skills file (SKILL.md: YAML frontmatter with name and
+// description, then the instructions) and stores it under its name. A new skill
+// arrives switched off and unlinked settings empty, so nothing uses it until an
+// admin has looked at it; an existing one keeps its agents, roles and on/off state
+// and gets the new text.
+// ponytail: the file only — a skill folder's references/ assets/ scripts/ are not taken.
+func (s *Service) importSkill(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
+	var b struct {
+		SkillMD string `json:"skill_md"`
+		Reason  string `json:"reason"`
+	}
+	if err := httpx.DecodeJSON(r, &b); err != nil {
+		return bad(http.StatusBadRequest, "validation.invalid_params", err.Error())
+	}
+	x, err := parseSkillMD(b.SkillMD)
+	if err != nil {
+		return bad(http.StatusBadRequest, "skill.invalid_file", err.Error())
+	}
+	return s.saveSkill(w, r, sub, tx, x, b.Reason, true)
+}
+
+// parseSkillMD reads the name, description and body of a SKILL.md.
+func parseSkillMD(text string) (Skill, error) {
+	text = strings.ReplaceAll(strings.TrimPrefix(text, "\ufeff"), "\r\n", "\n")
+	head, body, ok := strings.Cut(strings.TrimPrefix(text, "---\n"), "\n---\n")
+	if !strings.HasPrefix(text, "---\n") || !ok {
+		return Skill{}, errors.New("the file must start with a frontmatter block between two --- lines")
+	}
+	var fm struct {
+		Name        string `yaml:"name"`
+		Description string `yaml:"description"`
+	}
+	if err := yaml.Unmarshal([]byte(head), &fm); err != nil {
+		return Skill{}, errors.New("frontmatter is not valid YAML: " + err.Error())
+	}
+	if fm.Name == "" || fm.Description == "" {
+		return Skill{}, errors.New("frontmatter needs name and description")
+	}
+	return Skill{ID: fm.Name, Description: fm.Description, Body: body}, nil
+}
+
+// saveSkill validates and stores x. keep (an import) leaves an existing skill's
+// agents, roles and on/off state alone and creates a new one switched off.
+func (s *Service) saveSkill(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx, x Skill, why string, keep bool) error {
+	x.Description, x.Body = strings.TrimSpace(x.Description), strings.TrimSpace(x.Body)
 	ids := func(l []string, re *regexp.Regexp) bool {
 		return len(l) <= 50 && !slices.ContainsFunc(l, func(v string) bool { return v == "" || len(v) > 100 || (re != nil && !re.MatchString(v)) })
 	}
@@ -112,12 +162,16 @@ func (s *Service) putSkill(w http.ResponseWriter, r *http.Request, sub Subject, 
 	case !ids(x.Agents, toolNameRe) || !ids(x.AllowRoles, nil):
 		return bad(http.StatusBadRequest, "validation.invalid_params", "agents: at most 50 agent ids; allow_roles: at most 50 role ids")
 	}
-	if err := reason(r.Context(), tx, b.Reason); err != nil {
+	if err := reason(r.Context(), tx, why); err != nil {
 		return err
+	}
+	set := `enabled = EXCLUDED.enabled, agents = EXCLUDED.agents, allow_roles = EXCLUDED.allow_roles, `
+	if keep {
+		x.Enabled, set = false, ``
 	}
 	var created bool
 	rows, _ := tx.Query(r.Context(), `INSERT INTO authz.skills (id, description, body, enabled, agents, allow_roles) VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (id) DO UPDATE SET description = EXCLUDED.description, body = EXCLUDED.body, enabled = EXCLUDED.enabled, agents = EXCLUDED.agents, allow_roles = EXCLUDED.allow_roles
+		ON CONFLICT (id) DO UPDATE SET `+set+`description = EXCLUDED.description, body = EXCLUDED.body
 		RETURNING `+skillCols+`, xmax = 0`, x.ID, x.Description, x.Body, x.Enabled, orEmpty(x.Agents), orEmpty(x.AllowRoles))
 	x, err := pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (Skill, error) {
 		var k Skill
@@ -131,11 +185,11 @@ func (s *Service) putSkill(w http.ResponseWriter, r *http.Request, sub Subject, 
 		action = "skill.create"
 	}
 	// the text itself is in record_changes; the event says who changed which skill and its reach
-	if err := s.event(r.Context(), tx, sub, action, "skill", []string{x.ID}, map[string]any{"skill_id": x.ID, "enabled": x.Enabled, "agents": x.Agents, "allow_roles": x.AllowRoles}, b.Reason); err != nil {
+	if err := s.event(r.Context(), tx, sub, action, "skill", []string{x.ID}, map[string]any{"skill_id": x.ID, "enabled": x.Enabled, "agents": x.Agents, "allow_roles": x.AllowRoles, "imported": keep}, why); err != nil {
 		return err
 	}
-	httpx.WriteJSON(w, 200, x)
-	return nil
+	out := map[string]any{"created": created}
+	return writeMerged(w, x, out)
 }
 
 func (s *Service) deleteSkill(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {

@@ -253,6 +253,26 @@ func TestIntegrationAdmin(t *testing.T) {
 	if has(admin) {
 		t.Fatal("a disabled skill is still handed out")
 	}
+	// upload (P50): a SKILL.md replaces the text and leaves reach and on/off alone; a new one arrives switched off
+	md := "---\nname: " + sk + "\ndescription: >\n  上傳的說明\n  第二行\n---\n\n# 作法\n上傳的內容\n"
+	st, out, _ = call(admin, "POST", "/v1/admin/skills/import", map[string]any{"skill_md": md, "reason": "上傳"})
+	want("import over an existing skill", st, 200, out)
+	if out["created"] != false || out["enabled"] != false || out["body"] != "# 作法\n上傳的內容" || out["description"] != "上傳的說明 第二行" {
+		t.Fatalf("imported skill: %v", out)
+	}
+	st, out, _ = call(admin, "POST", "/v1/admin/skills/import", map[string]any{"skill_md": "no frontmatter", "reason": "r"})
+	want("import without frontmatter", st, 400, out)
+	st, out, _ = call(admin, "POST", "/v1/admin/skills/import", map[string]any{"skill_md": "---\nname: Bad Name\ndescription: d\n---\nb", "reason": "r"})
+	want("import with a bad name", st, 400, out)
+	st, out, _ = call(alice, "POST", "/v1/admin/skills/import", map[string]any{"skill_md": md, "reason": "r"})
+	want("import by a non-admin", st, 403, out)
+	st, out, _ = call(admin, "DELETE", "/v1/admin/skills/"+sk, nil, "X-Change-Reason", "重來")
+	want("delete before a fresh import", st, 204, out)
+	st, out, _ = call(admin, "POST", "/v1/admin/skills/import", map[string]any{"skill_md": md, "reason": "上傳"})
+	want("import a new skill", st, 200, out)
+	if out["created"] != true || out["enabled"] != false || has(admin) {
+		t.Fatalf("a newly imported skill is live: %v", out)
+	}
 	st, out, _ = call(admin, "DELETE", "/v1/admin/skills/"+sk, nil)
 	want("delete skill without a reason", st, 400, out)
 	st, out, _ = call(admin, "DELETE", "/v1/admin/skills/"+sk, nil, "X-Change-Reason", "不用了")
