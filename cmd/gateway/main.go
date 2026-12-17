@@ -92,6 +92,9 @@ func main() {
 		Candidates: envInt(log, "SAG_CANDIDATES", 60), Seeds: envInt(log, "SAG_SEEDS", 6), Hops: envInt(log, "SAG_HOPS", 1), Terms: envInt(log, "SAG_TERMS", 12),
 		JevURL: envOr("JEV_BASE_URL", "https://openrouter.ai/api/alpha/decisions"), JevKey: httpx.Getenv("OPENROUTER_API_KEY"), JevModel: envOr("JEV_MODEL", "typesafe/jev-1.13")}
 	svc.RegisterPlatform("search_evidence", sag.SearchEvidence())
+	if u := httpx.Getenv("SANDBOX_URL"); u != "" { // unset: run_python stays declared and answers 501
+		svc.Register("run_python", gateway.RunPython(u))
+	}
 	if err := svc.Check(); err != nil {
 		fatal(log, "tool registry", err)
 	}

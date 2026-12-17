@@ -317,6 +317,9 @@ func (s *Service) execute(ctx context.Context, ac audit.Context, tool *tools.Too
 	if ac.ActorID != "user:"+sub.ID {
 		ev.Details["on_behalf_of"] = sub.ID
 	}
+	if res.Details != nil {
+		ev.Details["run"] = res.Details
+	}
 	status := "executed"
 	if runErr != nil {
 		ev.Outcome, ev.ReasonCode, status = audit.OutcomeFailed, CodeToolFailed, "failed"

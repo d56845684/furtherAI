@@ -169,3 +169,26 @@
               maxLength: 200
           required: [name, value]
     required: [metric]
+
+# P56: code execution. critical = an administrator grants it to a named person
+# (never to a role, never to themselves) and that person confirms each run on
+# screen with the code in front of them. The code runs in the sandbox service:
+# no network, no credentials, no platform data.
+- name: run_python
+  i18n:
+    zh-TW: {category: 程式執行, name: 執行 Python, description: "在隔離的沙箱裡執行一段 Python 做計算或資料整理；沒有網路、讀不到公司資料。需要管理員個別授權，每次執行都要你確認程式碼。"}
+    en: {category: Code execution, name: Run Python, description: "Runs a Python snippet in an isolated sandbox for calculation or data shaping; no network, no company data. Needs an individual grant, and you confirm the code before every run."}
+  description: 在隔離的沙箱執行一段 Python 3（僅標準函式庫），回傳 stdout、stderr 與 exit_code。適合精確計算、日期運算、整理或統計對話中已有的資料。沙箱沒有網路、沒有檔案、讀不到任何公司資料或其他工具的結果——需要的資料請直接寫進程式碼。用 print 輸出結果；單次最長 10 秒、輸出最多 64 KB。這是高風險操作：呼叫後會回 confirmation_required，使用者在畫面上看過程式碼並確認後才會執行；不要重複呼叫。
+  action: write
+  resource_type: sandbox
+  risk: critical
+  input_schema:
+    type: object
+    additionalProperties: false
+    properties:
+      code:
+        type: string
+        minLength: 1
+        maxLength: 20000
+        description: 完整的 Python 3 程式碼
+    required: [code]

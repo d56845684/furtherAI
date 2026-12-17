@@ -34,7 +34,7 @@ export default function ConfirmCard({ c, onDecide }: { c: Confirmation; onDecide
               <Table.Th w={120} c="dimmed" fw={500}>
                 {k}
               </Table.Th>
-              <Table.Td ff="monospace" fz="xs">
+              <Table.Td ff="monospace" fz="xs" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                 {typeof v === 'string' ? v : JSON.stringify(v)}
               </Table.Td>
             </Table.Tr>
