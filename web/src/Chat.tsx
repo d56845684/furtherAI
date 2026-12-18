@@ -383,7 +383,7 @@ function AssistantMessage() {
       <MessagePrimitive.Parts
         components={{
           Text: MarkdownText,
-          tools: { by_name: { search_docs: SearchDocsTool, search_evidence: SearchDocsTool, refund_order: ConfirmTool }, Fallback: ToolLine },
+          tools: { by_name: { search_docs: SearchDocsTool, search_evidence: SearchDocsTool }, Fallback: ConfirmTool },
         }}
       />
       {status?.type === 'incomplete' && status.reason === 'error' && (
@@ -477,6 +477,7 @@ function ConfirmTool(props: ToolCallMessagePartProps) {
   const { decide } = useContext(ToolUIContext)
   const a = props.artifact as Partial<Confirmation> | undefined
   if (!a?.nonce) return <ToolLine {...props} />
+  const out = (props.result as { data?: { stdout?: string; stderr?: string; timed_out?: boolean; truncated?: boolean } } | undefined)?.data
   return (
     <>
       <ConfirmCard
@@ -491,6 +492,19 @@ function ConfirmTool(props: ToolCallMessagePartProps) {
         onDecide={decide}
       />
       {props.result && <ToolLine {...props} />}
+      {/* run_python (P56): the output goes to the person who confirmed. ponytail: the model does not see it — the confirm call bypasses the LLM; feed it back as a tool result when follow-up on the output matters */}
+      {out && typeof out.stdout === 'string' && (
+        <Paper p="xs" maw={560} withBorder>
+          <Text component="pre" ff="monospace" fz="xs" m={0} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+            {out.stdout + (out.stderr ? '\n' + out.stderr : '') || '（沒有輸出）'}
+          </Text>
+          {(out.timed_out || out.truncated) && (
+            <Text size="xs" c="dimmed">
+              {out.timed_out ? '執行逾時，已中止' : '輸出過長，已截斷'}
+            </Text>
+          )}
+        </Paper>
+      )}
     </>
   )
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
@@ -38,5 +39,28 @@ func TestSkillSource(t *testing.T) {
 	}
 	if _, err := src.ListFrontmatters(t.Context()); err == nil {
 		t.Fatal("no token, yet skills were listed")
+	}
+}
+
+func TestConfirmNote(t *testing.T) {
+	ok := confirmNote("run_python", "approve", 200, []byte(`{"status":"ok","result":{"stdout":"42\n"}}`))
+	if !strings.HasPrefix(ok, confirmMark) || !strings.Contains(ok, `"stdout":"42\n"`) {
+		t.Fatal(ok)
+	}
+	for _, c := range []struct {
+		decision, body, want string
+		status               int
+	}{
+		{"reject", ``, "拒絕", 200},
+		{"approve", `{"status":"awaiting_approver"}`, "第二人", 200},
+		{"approve", `{"reason_code":"tool.failed"}`, "失敗", 500},
+	} {
+		if got := confirmNote("t", c.decision, c.status, []byte(c.body)); !strings.Contains(got, c.want) {
+			t.Fatalf("%s/%d: %s", c.decision, c.status, got)
+		}
+	}
+	big := confirmNote("t", "approve", 200, []byte(`{"status":"ok","result":"`+strings.Repeat("a", 9000)+`"}`))
+	if len(big) > confirmNoteMax+300 || !strings.Contains(big, "已截斷") {
+		t.Fatal(len(big))
 	}
 }
