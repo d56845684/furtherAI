@@ -48,9 +48,9 @@ const nid = () => `m${++seq}`
 type Citation = { doc_id: string; title: string; classification?: string }
 type ToolResult = { status?: string; reason_code?: string; resource_ids?: string[]; truncated?: boolean; citations?: Citation[] }
 
-function fromHistory(m: HistoryMessage): Msg {
+// results: every tool result of the chat by call id — a call and its result are separate stored events
+function fromHistory(m: HistoryMessage, results: Map<string, NonNullable<HistoryMessage['tool_results']>[number]>): Msg {
   if (m.author === 'user') return { id: m.id, role: 'user', content: [{ type: 'text', text: m.text }] }
-  const results = new Map((m.tool_results ?? []).map((r) => [r.tool_call_id, r]))
   const parts: Part[] = (m.tool_calls ?? []).map((c) => {
     const r = results.get(c.tool_call_id)
     return {
@@ -83,7 +83,9 @@ export default function Chat({ chatId, onTurnDone, onMenu }: { chatId: string; o
       .then((r) => {
         setAgentId(r.agent_id)
         setTitle(r.title ?? '')
-        setMsgs(r.messages.map(fromHistory))
+        const results = new Map(r.messages.flatMap((m) => m.tool_results ?? []).map((t) => [t.tool_call_id, t]))
+        // an event that only carried results has nothing left to show
+        setMsgs(r.messages.filter((m) => m.author === 'user' || m.text || m.tool_calls?.length).map((m) => fromHistory(m, results)))
       })
       .catch((e) => setError(String(e)))
       .finally(() => {
@@ -112,7 +114,8 @@ export default function Chat({ chatId, onTurnDone, onMenu }: { chatId: string; o
     })
   const isCall = (p: Part, callId: string) => p.type === 'tool-call' && p.toolCallId === callId
 
-  const run = async (text: string) => {
+  // hidden: a platform note (P59) — sent to the model, no user bubble
+  const run = async (text: string, hidden = false) => {
     text = text.trim()
     if (!text || running) return
     setError(null)
@@ -120,7 +123,7 @@ export default function Chat({ chatId, onTurnDone, onMenu }: { chatId: string; o
     const aid = nid()
     setMsgs((prev) => [
       ...prev,
-      { id: nid(), role: 'user', content: [{ type: 'text', text }] },
+      ...(hidden ? [] : [{ id: nid(), role: 'user' as const, content: [{ type: 'text' as const, text }] }]),
       { id: aid, role: 'assistant', content: [], status: { type: 'running' } },
     ])
     const ac = new AbortController()
@@ -192,6 +195,8 @@ export default function Chat({ chatId, onTurnDone, onMenu }: { chatId: string; o
             })
             break
           case 'confirmation.required':
+            // the card replaces the call's own line, which would sit at "執行中…" forever
+            patch(aid, (m) => ({ ...m, content: (m.content as readonly Part[]).filter((p) => !isCall(p, d.tool_call_id)) }))
             addPart(aid, {
               type: 'tool-call',
               toolCallId: 'confirm-' + d.nonce,
@@ -243,6 +248,9 @@ export default function Chat({ chatId, onTurnDone, onMenu }: { chatId: string; o
                 ),
         })),
       )
+      // P59: the model picks the result up right away instead of waiting to be asked.
+      // The prefix is bff's confirmMark, so history hides this message like the result note.
+      if (r.status === 'ok') void run('[平台紀錄] 請根據上面的執行結果，接著回答使用者原本的問題。', true)
     } catch (e) {
       setError(e instanceof ApiError ? `${e.problem.reason_code}: ${e.problem.detail}` : String(e))
     }
@@ -423,7 +431,7 @@ function ToolLine({ toolName, result }: ToolCallMessagePartProps) {
       ? 'ok'
       : r.status === 'denied'
         ? 'denied'
-        : r.status === 'awaiting_approver' || r.status === 'rejected'
+        : r.status === 'awaiting_approver' || r.status === 'rejected' || r.status === 'confirmation_required'
           ? 'pending'
           : 'failed'
   return (
@@ -437,7 +445,9 @@ function ToolLine({ toolName, result }: ToolCallMessagePartProps) {
           ? '執行中…'
           : r.status === 'ok'
             ? `完成${r.resource_ids ? ` · ${r.resource_ids.length} 筆` : ''}${r.truncated ? ' · 已截斷' : ''}`
-            : `${r.status === 'denied' ? '沒有權限' : '失敗'} · ${r.reason_code ?? ''}`}
+            : r.status === 'confirmation_required'
+              ? '已送出確認卡'
+              : `${r.status === 'denied' ? '沒有權限' : '失敗'} · ${r.reason_code ?? ''}`}
       </span>
     </div>
   )

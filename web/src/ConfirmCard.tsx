@@ -22,7 +22,8 @@ export default function ConfirmCard({ c, onDecide }: { c: Confirmation; onDecide
         <TriangleAlert size={16} color="var(--mantine-color-orange-6)" />
         <Text fw={600}>需要你的確認：{titles[c.tool] ?? c.tool}</Text>
       </Group>
-      {c.summary && (
+      {/* a cut-off summary only repeats the arguments below, badly */}
+      {c.summary && !c.summary.includes('…') && (
         <Text size="sm" c="dimmed" mb="xs">
           {c.summary}
         </Text>

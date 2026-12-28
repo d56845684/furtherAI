@@ -607,7 +607,8 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 				if st, _ := p.FunctionResponse.Response["status"].(string); st == "confirmation_required" {
 					r := p.FunctionResponse.Response
 					sse.send("confirmation.required", map[string]any{"nonce": r["nonce"], "approval_id": r["approval_id"], "tool": p.FunctionResponse.Name,
-						"args": r["args"], "summary": r["summary"], "expires_at": r["expires_at"]})
+						"tool_call_id": callID(p.FunctionResponse.ID, p.FunctionResponse.Name),
+						"args":         r["args"], "summary": r["summary"], "expires_at": r["expires_at"]})
 					continue
 				}
 				sse.send("tool.result", toolResult(p.FunctionResponse))
