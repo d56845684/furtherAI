@@ -4,9 +4,7 @@
 // container's job (compose.yaml `sandbox`: no egress, read-only root, no
 // capabilities, memory / pid caps); this package only bounds one run.
 //
-// ponytail: every run shares one container and the host kernel, and a process
-// that leaves its group (setsid) outlives its run until the container restarts.
-// Production: one gVisor Pod per run (DESIGN.md P56), same HTTP contract.
+// ponytail: every run shares one container and the host kernel. Production: one gVisor Pod per run (DESIGN.md P56), same HTTP contract.
 package sandbox
 
 import (
@@ -44,7 +42,11 @@ type Runner struct {
 	Cmd     []string      // interpreter + flags; the script path is appended
 	Timeout time.Duration // wall clock per run
 	Dir     string        // the only writable place; emptied after every run
-	slots   chan struct{}
+	// Sweep kills every other process after a run, so one that left its group
+	// (setsid, double fork) does not outlive it. Only for a runner that is PID 1
+	// of its own container: kill(-1) spares the caller and init, nothing else.
+	Sweep bool
+	slots chan struct{}
 }
 
 // New runs one program at a time: Dir is wiped after each run so nothing a
@@ -95,6 +97,9 @@ func (r *Runner) Run(ctx context.Context, code string) (Response, error) {
 	runErr := cmd.Run()
 	if cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // background children of a run that exited normally
+	}
+	if r.Sweep {
+		_ = syscall.Kill(-1, syscall.SIGKILL)
 	}
 	res := Response{Stdout: out.buf.String(), Stderr: errOut.buf.String(), Truncated: out.cut || errOut.cut, DurationMS: time.Since(start).Milliseconds()}
 	var ee *exec.ExitError
