@@ -147,6 +147,10 @@ export type DataSource = {
   error?: string
   builtin: boolean
   enabled: boolean
+  max_concurrent?: number
+  timeout_s?: number
+  daily_queries?: number
+  used_today: number
   updated_at?: string
   updated_by?: string
   tables: { table: string; metrics: SourceMetric[] }[]

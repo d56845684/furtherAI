@@ -80,7 +80,12 @@ func RunMetric(platform *pgxpool.Pool, srcs *sources.Manager) Handler {
 		}
 		queried := time.Now().UTC()
 		res, err := src.Query(ctx, sources.Query{Audit: in.Audit, SQL: q, Args: args, Limit: metricRowCap, Timeout: 5 * time.Second, FreshnessSQL: spec.FreshnessSQL})
-		if err != nil {
+		switch {
+		case errors.Is(err, sources.ErrBusy): // the model can say so; retrying in a loop would not help
+			return Result{}, &Failure{"source.busy", "the data source " + src.Config().Label + " is busy with other queries; try again in a moment", http.StatusTooManyRequests, nil}
+		case errors.Is(err, sources.ErrQuota):
+			return Result{}, &Failure{"source.quota_exceeded", "the data source " + src.Config().Label + " has reached its daily query limit; it resets at 00:00 UTC", http.StatusTooManyRequests, nil}
+		case err != nil:
 			return Result{}, fmt.Errorf("metric %q: %w", id, err)
 		}
 		truncated := len(res.Rows) > metricRowCap

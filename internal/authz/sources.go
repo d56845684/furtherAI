@@ -42,14 +42,19 @@ type sourceTable struct {
 
 type sourceView struct {
 	sources.Config
-	Builtin   bool          `json:"builtin"`
-	Enabled   bool          `json:"enabled"`
-	Isolation string        `json:"isolation,omitempty"`
-	Connected bool          `json:"connected"`       // it answered just now
-	Error     string        `json:"error,omitempty"` // why not
-	UpdatedAt *time.Time    `json:"updated_at,omitempty"`
-	UpdatedBy string        `json:"updated_by,omitempty"`
-	Tables    []sourceTable `json:"tables"`
+	Builtin   bool   `json:"builtin"`
+	Enabled   bool   `json:"enabled"`
+	Isolation string `json:"isolation,omitempty"`
+	// P67 limits; zero values on the built-in source, which has none
+	MaxConcurrent int           `json:"max_concurrent,omitempty"`
+	TimeoutS      int           `json:"timeout_s,omitempty"`
+	DailyQueries  *int          `json:"daily_queries,omitempty"` // nil = unlimited
+	UsedToday     int           `json:"used_today"`
+	Connected     bool          `json:"connected"`       // it answered just now
+	Error         string        `json:"error,omitempty"` // why not
+	UpdatedAt     *time.Time    `json:"updated_at,omitempty"`
+	UpdatedBy     string        `json:"updated_by,omitempty"`
+	Tables        []sourceTable `json:"tables"`
 	// Untraced: metrics on this source with no recorded tables — drafts, or
 	// certified while the source could not be reached. Re-save to record lineage.
 	Untraced []sourceMetric `json:"untraced"`
@@ -78,12 +83,14 @@ func (s *Service) probe(ctx context.Context, tenant string, v *sourceView) {
 
 func (s *Service) listSources(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
 	views := []sourceView{{Config: sources.Config{ID: sources.Default, Kind: "postgres", Label: "業務資料庫"}, Builtin: true, Enabled: true}}
-	rows, err := tx.Query(r.Context(), `SELECT id, kind, label, enabled, updated_at, updated_by FROM authz.sources WHERE tenant_id = $1 ORDER BY id`, sub.TenantID)
+	rows, err := tx.Query(r.Context(), `SELECT s.id, s.kind, s.label, s.enabled, s.updated_at, s.updated_by, s.max_concurrent, s.timeout_s, s.daily_queries, coalesce(u.queries, 0)
+		  FROM authz.sources s LEFT JOIN gw.source_usage u ON u.tenant_id = s.tenant_id AND u.source_id = s.id AND u.day = (now() AT TIME ZONE 'utc')::date
+		 WHERE s.tenant_id = $1 ORDER BY s.id`, sub.TenantID)
 	if err != nil {
 		return err
 	}
 	var v sourceView
-	if _, err := pgx.ForEachRow(rows, []any{&v.ID, &v.Kind, &v.Label, &v.Enabled, &v.UpdatedAt, &v.UpdatedBy}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&v.ID, &v.Kind, &v.Label, &v.Enabled, &v.UpdatedAt, &v.UpdatedBy, &v.MaxConcurrent, &v.TimeoutS, &v.DailyQueries, &v.UsedToday}, func() error {
 		views = append(views, v)
 		return nil
 	}); err != nil {
@@ -138,6 +145,10 @@ type sourceBody struct {
 	URL     *string `json:"url"`
 	Enabled *bool   `json:"enabled"`
 	Reason  string  `json:"reason"`
+	// P67, on update; omitted keeps the stored value. daily_queries 0 = unlimited.
+	MaxConcurrent *int `json:"max_concurrent"`
+	TimeoutS      *int `json:"timeout_s"`
+	DailyQueries  *int `json:"daily_queries"`
 }
 
 // seal checks that the source answers and returns its connection string sealed.
@@ -212,6 +223,10 @@ func (s *Service) putSource(w http.ResponseWriter, r *http.Request, sub Subject,
 	if b.Label == "" || len(b.Label) > 100 || b.Enabled == nil {
 		return bad(http.StatusBadRequest, "validation.invalid_params", "label (≤ 100 chars) and enabled required")
 	}
+	between := func(v *int, lo, hi int) bool { return v == nil || (*v >= lo && *v <= hi) }
+	if !between(b.MaxConcurrent, 1, 16) || !between(b.TimeoutS, 1, 30) || !between(b.DailyQueries, 0, 1000000) {
+		return bad(http.StatusBadRequest, "validation.invalid_params", "max_concurrent 1..16, timeout_s 1..30, daily_queries 0 (unlimited)..1000000")
+	}
 	if err := s.editable(); err != nil {
 		return err
 	}
@@ -233,11 +248,14 @@ func (s *Service) putSource(w http.ResponseWriter, r *http.Request, sub Subject,
 		}
 		sealed = &v
 	}
-	if _, err := tx.Exec(r.Context(), `UPDATE authz.sources SET label = $3, enabled = $4, url_sealed = coalesce($5, url_sealed) WHERE tenant_id = $1 AND id = $2`,
-		sub.TenantID, id, b.Label, *b.Enabled, sealed); err != nil {
+	if _, err := tx.Exec(r.Context(), `UPDATE authz.sources SET label = $3, enabled = $4, url_sealed = coalesce($5, url_sealed),
+			max_concurrent = coalesce($6, max_concurrent), timeout_s = coalesce($7, timeout_s),
+			daily_queries = CASE WHEN $8::int IS NULL THEN daily_queries ELSE nullif($8::int, 0) END
+		WHERE tenant_id = $1 AND id = $2`,
+		sub.TenantID, id, b.Label, *b.Enabled, sealed, b.MaxConcurrent, b.TimeoutS, b.DailyQueries); err != nil {
 		return err
 	}
-	if err := s.event(r.Context(), tx, sub, "source.update", "source", []string{id}, map[string]any{"label": b.Label, "enabled": *b.Enabled, "url_changed": sealed != nil}, b.Reason); err != nil {
+	if err := s.event(r.Context(), tx, sub, "source.update", "source", []string{id}, map[string]any{"label": b.Label, "enabled": *b.Enabled, "url_changed": sealed != nil, "max_concurrent": b.MaxConcurrent, "timeout_s": b.TimeoutS, "daily_queries": b.DailyQueries}, b.Reason); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)

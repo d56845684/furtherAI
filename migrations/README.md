@@ -31,6 +31,7 @@
 | `0027_skill_tools` | `authz.skills.tools`：技能宣告會用到的工具，存檔時對工具目錄檢查（P51） | `migrator` |
 | `0028_tool_grants` | `authz.tool_grants`：`risk: critical` 工具的個別授權（誰、哪個工具、理由、授權者、到期、撤銷）（P52） | `migrator` |
 | `0029_sources` | `authz.sources`：管理員自訂的資料來源（類型、顯示名稱、加密後的連線字串）；`agent_gateway` 可讀（P65） | `migrator` |
+| `0030_source_limits` | `authz.sources` 加同時查詢數／逾時／每日查詢上限；`gw.source_usage` 每日用量計數（P67） | `migrator` |
 
 ## 執行
 

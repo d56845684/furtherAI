@@ -227,6 +227,30 @@ function Sources({ guard }: { guard: Guard }) {
           { name: 'label', label: '顯示名稱', defaultValue: s.label, required: true },
           { name: 'url', label: '新的連線字串', hint: data?.kinds.find((k) => k.id === s.kind)?.example, secret: true },
           {
+            name: 'max_concurrent',
+            label: '同時查詢上限',
+            defaultValue: String(s.max_concurrent ?? 2),
+            hint: '1 到 16；超過的查詢等 2 秒，還排不到就請使用者稍後再試',
+            required: true,
+            pattern: /^([1-9]|1[0-6])$/,
+          },
+          {
+            name: 'timeout_s',
+            label: '單次查詢逾時（秒）',
+            defaultValue: String(s.timeout_s ?? 5),
+            hint: '1 到 30；預設 5',
+            required: true,
+            pattern: /^([1-9]|[12][0-9]|30)$/,
+          },
+          {
+            name: 'daily_queries',
+            label: '每日查詢上限',
+            defaultValue: String(s.daily_queries ?? 0),
+            hint: '0 = 不限；每天 00:00 UTC 重新計算',
+            required: true,
+            pattern: /^(0|[1-9][0-9]{0,5}|1000000)$/,
+          },
+          {
             name: 'enabled',
             label: '狀態',
             defaultValue: s.enabled ? 'on' : 'off',
@@ -243,6 +267,9 @@ function Sources({ guard }: { guard: Guard }) {
         label: v.label,
         url: v.url || undefined,
         enabled: csv(v.enabled).at(-1) === 'on',
+        max_concurrent: Number(v.max_concurrent),
+        timeout_s: Number(v.timeout_s),
+        daily_queries: Number(v.daily_queries),
         reason: v.reason,
       })
       await load()
@@ -307,9 +334,14 @@ function Sources({ guard }: { guard: Guard }) {
                   </MBadge>
                 </Tooltip>
               )}
-              {s.builtin && (
+              {s.builtin ? (
                 <Text size="xs" c="dimmed">
                   內建，由部署設定決定
+                </Text>
+              ) : (
+                <Text size="xs" c={s.daily_queries && s.used_today >= s.daily_queries ? 'red' : 'dimmed'}>
+                  今日 {s.used_today}
+                  {s.daily_queries ? ` / ${s.daily_queries}` : ''} 次 · 同時 {s.max_concurrent} · 逾時 {s.timeout_s} 秒
                 </Text>
               )}
             </Group>

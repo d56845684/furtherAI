@@ -137,3 +137,41 @@ func toString(v any) string {
 
 func strconvF(f float64) string { return strconv.FormatFloat(f, 'f', 1, 64) }
 func sprint(v any) string       { return fmt.Sprint(v) }
+
+// fake counts and can stall, to test the wrapper without a database
+type fake struct {
+	Source
+	hold    chan struct{}
+	timeout time.Duration
+}
+
+func (f *fake) Config() Config { return Config{ID: "f"} }
+func (f *fake) Query(_ context.Context, q Query) (Result, error) {
+	f.timeout = q.Timeout
+	if f.hold != nil {
+		<-f.hold
+	}
+	return Result{}, nil
+}
+
+func TestLimitedConcurrencyAndTimeout(t *testing.T) {
+	f := &fake{hold: make(chan struct{})}
+	l := &limited{Source: f, slots: make(chan struct{}, 1), timeout: 3 * time.Second}
+	done := make(chan error)
+	go func() { _, err := l.Query(context.Background(), Query{Timeout: 5 * time.Second}); done <- err }()
+	for len(l.slots) == 0 { // the first query holds the only slot
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond) // do not sit out slotWait in a test
+	defer cancel()
+	if _, err := l.Query(ctx, Query{Timeout: time.Second}); !errors.Is(err, ErrBusy) {
+		t.Fatalf("second query: %v", err)
+	}
+	close(f.hold)
+	if err := <-done; err != nil || f.timeout != 3*time.Second { // the source's setting replaces the caller's 5 s
+		t.Fatalf("first query: %v, timeout passed down %v", err, f.timeout)
+	}
+	if _, err := l.Query(context.Background(), Query{Timeout: time.Second}); err != nil {
+		t.Fatalf("slot not released: %v", err)
+	}
+}

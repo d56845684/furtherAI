@@ -136,7 +136,57 @@ func OpenPlatform(ctx context.Context, url string) (Source, error) {
 	return openPostgres(ctx, Config{ID: Default, Kind: "postgres", Label: "業務資料庫"}, url, true)
 }
 
-var ErrUnknown = errors.New("no such data source")
+var (
+	ErrUnknown = errors.New("no such data source")
+	// ErrBusy: the source is already running as many queries as it is allowed (P67).
+	ErrBusy = errors.New("data source is busy")
+	// ErrQuota: the source's daily query allowance is used up (P67).
+	ErrQuota = errors.New("data source reached its daily query limit")
+)
+
+// limited keeps the platform a modest client of someone else's database (P67):
+// a cap on queries in flight, a ceiling on how long one may run, and a daily
+// allowance counted in the platform PG so every gateway shares it. Only
+// administrator-defined sources are wrapped; the business database is the
+// platform's own.
+type limited struct {
+	Source
+	db      *pgxpool.Pool
+	tenant  string
+	slots   chan struct{} // ponytail: per gateway process, so n replicas allow n × max_concurrent; a shared semaphore (Valkey) if that is too many
+	timeout time.Duration
+	daily   int // 0 = unlimited
+}
+
+// how long a query waits for a free slot before the caller is told to retry
+const slotWait = 2 * time.Second
+
+func (l *limited) Query(ctx context.Context, q Query) (Result, error) {
+	wait, cancel := context.WithTimeout(ctx, slotWait)
+	defer cancel()
+	select {
+	case l.slots <- struct{}{}:
+		defer func() { <-l.slots }()
+	case <-wait.Done():
+		return Result{}, ErrBusy
+	}
+	if l.daily > 0 {
+		// one statement increments and checks: no row back means the day is used up.
+		// A query that then fails still counts — it reached the source.
+		var n int
+		err := l.db.QueryRow(ctx, `INSERT INTO gw.source_usage AS u (tenant_id, source_id, day, queries) VALUES ($1, $2, (now() AT TIME ZONE 'utc')::date, 1)
+			ON CONFLICT (tenant_id, source_id, day) DO UPDATE SET queries = u.queries + 1 WHERE u.queries < $3 RETURNING queries`,
+			l.tenant, l.Config().ID, l.daily).Scan(&n)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Result{}, ErrQuota
+		}
+		if err != nil {
+			return Result{}, err
+		}
+	}
+	q.Timeout = l.timeout // the source's own setting, shorter or longer than the caller's default
+	return l.Source.Query(ctx, q)
+}
 
 // Manager resolves a metric's source for a tenant: the built-in default, or a
 // row of authz.sources opened on first use and reopened when the row changes.
@@ -181,8 +231,10 @@ func (m *Manager) Get(ctx context.Context, tenant, id string) (Source, error) {
 	var cfg Config
 	var sealed string
 	var version int64
-	err := m.DB.QueryRow(ctx, `SELECT kind, label, url_sealed, row_version FROM authz.sources WHERE tenant_id = $1 AND id = $2 AND enabled`, tenant, id).
-		Scan(&cfg.Kind, &cfg.Label, &sealed, &version)
+	var concurrent, timeoutS int
+	var daily *int
+	err := m.DB.QueryRow(ctx, `SELECT kind, label, url_sealed, row_version, max_concurrent, timeout_s, daily_queries FROM authz.sources WHERE tenant_id = $1 AND id = $2 AND enabled`, tenant, id).
+		Scan(&cfg.Kind, &cfg.Label, &sealed, &version, &concurrent, &timeoutS, &daily)
 	if errors.Is(err, pgx.ErrNoRows) {
 		m.drop(key)
 		return nil, ErrUnknown
@@ -207,8 +259,12 @@ func (m *Manager) Get(ctx context.Context, tenant, id string) (Source, error) {
 	if m.cache == nil {
 		m.cache = map[string]*entry{}
 	}
-	m.cache[key] = &entry{src: src, version: version, checked: time.Now()}
-	return src, nil
+	lim := &limited{Source: src, db: m.DB, tenant: tenant, slots: make(chan struct{}, concurrent), timeout: time.Duration(timeoutS) * time.Second}
+	if daily != nil {
+		lim.daily = *daily
+	}
+	m.cache[key] = &entry{src: lim, version: version, checked: time.Now()}
+	return lim, nil
 }
 
 func (m *Manager) drop(key string) {
