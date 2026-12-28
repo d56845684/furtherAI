@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
+	"google.golang.org/genai"
 
 	"github.com/ikala/agent-platform/internal/auth"
 )
@@ -62,5 +64,26 @@ func TestConfirmNote(t *testing.T) {
 	big := confirmNote("t", "approve", 200, []byte(`{"status":"ok","result":"`+strings.Repeat("a", 9000)+`"}`))
 	if len(big) > confirmNoteMax+300 || !strings.Contains(big, "已截斷") {
 		t.Fatal(len(big))
+	}
+}
+
+func TestWithCards(t *testing.T) {
+	nonce := strings.Repeat("ab", 32)
+	body := []byte(`{"status":"ok","result":{"stdout":"42\n"}}`)
+	note := &session.Event{}
+	note.InvocationID = confirmInv + confirmOutcome("approve", 200, body) + "-" + nonce[:16]
+	note.Content = genai.NewContentFromText(confirmNote("run_python", "approve", 200, body), genai.RoleUser)
+	card := map[string]any{"nonce": nonce}
+	other := map[string]any{"nonce": strings.Repeat("cd", 32)}
+	msgs := []map[string]any{{"tool_results": []map[string]any{{"confirmation": card}, {"confirmation": other}, {"status": "ok"}}}}
+	withCards([]*session.Event{note, {}}, msgs)
+	if res, _ := card["result"].(map[string]any); card["decided"] != "approve" || res["stdout"] != "42\n" {
+		t.Fatalf("%v", card)
+	}
+	if _, ok := other["decided"]; ok {
+		t.Fatal("undecided card marked")
+	}
+	if confirmOutcome("reject", 200, nil) != "reject" || confirmOutcome("approve", 500, nil) != "failed" || confirmOutcome("approve", 200, []byte(`{"status":"awaiting_approver"}`)) != "awaiting" {
+		t.Fatal("outcome")
 	}
 }

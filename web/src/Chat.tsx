@@ -53,6 +53,16 @@ function fromHistory(m: HistoryMessage, results: Map<string, NonNullable<History
   if (m.author === 'user') return { id: m.id, role: 'user', content: [{ type: 'text', text: m.text }] }
   const parts: Part[] = (m.tool_calls ?? []).map((c) => {
     const r = results.get(c.tool_call_id)
+    const card = r?.confirmation
+    if (card)
+      return {
+        type: 'tool-call',
+        toolCallId: 'confirm-' + card.nonce,
+        toolName: c.tool,
+        args: (card.args ?? {}) as Part extends { args?: infer A } ? A : never,
+        artifact: { nonce: card.nonce, summary: card.summary, expires_at: card.expires_at, decided: card.decided === 'failed' ? 'approve' : card.decided },
+        result: card.decided === 'approve' ? { status: 'ok', data: card.result } : card.decided === 'failed' ? { status: 'failed' } : undefined,
+      }
     return {
       type: 'tool-call',
       toolCallId: c.tool_call_id,

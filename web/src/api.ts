@@ -121,7 +121,16 @@ export type ToolCall = { tool_call_id: string; tool: string }
 export type ToolResult = {
   tool_call_id: string
   tool: string
-  status: 'ok' | 'denied' | 'failed'
+  status: 'ok' | 'denied' | 'failed' | 'confirmation_required'
+  // P60, history only: the card of a call that asked for confirmation, and what became of it
+  confirmation?: {
+    nonce: string
+    args?: Record<string, unknown>
+    summary?: string
+    expires_at?: string
+    decided?: 'approve' | 'reject' | 'awaiting' | 'failed'
+    result?: unknown
+  }
   reason_code?: string
   truncated?: boolean
   resource_ids?: string[]

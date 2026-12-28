@@ -402,7 +402,8 @@ func (c *Chat) confirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if note := confirmNote(req.Tool, req.Decision, status, body); note != "" {
-		ev := session.NewEvent(r.Context(), "confirm-"+req.Nonce[:min(8, len(req.Nonce))])
+		// the invocation id is how a reloaded chat finds what became of a card (pendingCards)
+		ev := session.NewEvent(r.Context(), confirmInv+confirmOutcome(req.Decision, status, body)+"-"+req.Nonce[:min(16, len(req.Nonce))])
 		ev.Author, ev.Content = "user", genai.NewContentFromText(note, genai.RoleUser)
 		if err := c.Sessions.AppendEvent(r.Context(), s, ev); err != nil { // the call already ran; the model just won't know
 			slog.WarnContext(r.Context(), "confirm note", "err", err)
@@ -419,6 +420,58 @@ func (c *Chat) confirm(w http.ResponseWriter, r *http.Request) {
 // ponytail: the model reads it with the next message, it does not answer on its
 // own; run a turn from here if an immediate comment on the result is wanted.
 const confirmMark = "[平台紀錄]"
+
+const confirmInv = "confirm-" // + outcome + "-" + first 16 chars of the nonce
+
+// confirmOutcome: approve | reject | awaiting | failed — what the card shows after a reload.
+func confirmOutcome(decision string, status int, body []byte) string {
+	var r struct {
+		Status string `json:"status"`
+	}
+	switch {
+	case decision == "reject":
+		return "reject"
+	case status != http.StatusOK || json.Unmarshal(body, &r) != nil:
+		return "failed"
+	case r.Status == "awaiting_approver":
+		return "awaiting"
+	}
+	return "approve"
+}
+
+// withCards gives a reloaded chat its confirmation cards back (P60): the pending
+// call's nonce and arguments are in the stored tool response, the decision and
+// the result in the note confirm left. Only the chat's owner reads this, the
+// same person the nonce went to over SSE.
+func withCards(events []*session.Event, msgs []map[string]any) {
+	type outcome struct {
+		decided string
+		result  any
+	}
+	done := map[string]outcome{}
+	for _, ev := range events {
+		rest, ok := strings.CutPrefix(ev.InvocationID, confirmInv)
+		decided, nonce, ok2 := strings.Cut(rest, "-")
+		if !ok || !ok2 || ev.Content == nil || len(ev.Content.Parts) == 0 || ev.Content.Parts[0] == nil {
+			continue
+		}
+		o := outcome{decided: decided}
+		if _, res, found := strings.Cut(ev.Content.Parts[0].Text, "\n"); found {
+			_ = json.Unmarshal([]byte(res), &o.result) // a truncated result just stays nil
+		}
+		done[nonce] = o
+	}
+	for _, m := range msgs {
+		results, _ := m["tool_results"].([]map[string]any)
+		for _, r := range results {
+			card, _ := r["confirmation"].(map[string]any)
+			nonce, _ := card["nonce"].(string)
+			if o, ok := done[nonce[:min(16, len(nonce))]]; ok && nonce != "" {
+				card["decided"], card["result"] = o.decided, o.result
+			}
+		}
+	}
+}
 
 const confirmNoteMax = 8000 // bytes of result carried into the conversation
 
@@ -463,11 +516,14 @@ func (c *Chat) getChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var msgs []map[string]any
+	var events []*session.Event
 	for ev := range s.Events().All() {
+		events = append(events, ev)
 		if m := messageOf(ev); m != nil {
 			msgs = append(msgs, m)
 		}
 	}
+	withCards(events, msgs)
 	if msgs == nil {
 		msgs = []map[string]any{}
 	}
@@ -493,7 +549,11 @@ func messageOf(ev *session.Event) map[string]any {
 		case p.FunctionCall != nil:
 			calls = append(calls, map[string]any{"tool_call_id": callID(p.FunctionCall.ID, p.FunctionCall.Name), "tool": p.FunctionCall.Name})
 		case p.FunctionResponse != nil:
-			results = append(results, toolResult(p.FunctionResponse))
+			res := toolResult(p.FunctionResponse)
+			if r := p.FunctionResponse.Response; res["status"] == "confirmation_required" {
+				res["confirmation"] = map[string]any{"nonce": r["nonce"], "args": r["args"], "summary": r["summary"], "expires_at": r["expires_at"]}
+			}
+			results = append(results, res)
 		}
 	}
 	if strings.HasPrefix(text.String(), confirmMark) {
