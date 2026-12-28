@@ -135,6 +135,23 @@ export type ToolResult = {
   truncated?: boolean
   resource_ids?: string[]
 }
+// P63/P64: a configured data source and which of its tables feed which metrics
+export type SourceMetric = { id: string; label: string; status: string }
+export type SourceKind = { id: string; label: string; example: string }
+export type DataSource = {
+  id: string
+  kind: string
+  label: string
+  isolation?: string
+  connected: boolean
+  error?: string
+  builtin: boolean
+  enabled: boolean
+  updated_at?: string
+  updated_by?: string
+  tables: { table: string; metrics: SourceMetric[] }[]
+  untraced: SourceMetric[]
+}
 export type HistoryMessage = {
   id: string
   author: string
@@ -164,6 +181,7 @@ export const api = {
   me: () => call<Me>('GET', '/v1/me'),
   agents: () => call<{ agents: Agent[] }>('GET', '/v1/agents'),
   tools: () => call<{ tools: ToolDef[] }>('GET', '/v1/tools'),
+  sources: () => call<{ sources: DataSource[]; kinds: SourceKind[]; editable: boolean }>('GET', '/v1/admin/sources'),
   chats: async () => ({ chats: await every<ChatSummary>('/v1/chats', 'chats') }),
   createChat: (agent_id: string) =>
     call<{ chat_id: string; agent_id: string }>('POST', '/v1/chats', {

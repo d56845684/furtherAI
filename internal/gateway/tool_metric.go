@@ -5,23 +5,34 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/ikala/agent-platform/internal/sources"
 	"github.com/ikala/agent-platform/internal/tools"
 )
 
 const metricRowCap = 200
 
 // RunMetric implements tools.yaml `run_metric`: look up a certified
-// kind=metric concept (platform PG), bind its named parameters, and run it on
-// BizDB inside the caller's audited transaction — READ ONLY, 5s timeout, row
-// cap, RLS from app.* as for every other tool. The LLM chooses a metric; it
-// never supplies SQL (DESIGN §19 P11). The platform lookup is a plain SELECT
-// outside the audited tx: concepts are not user data and carry no RLS.
-func RunMetric(platform *pgxpool.Pool) Handler {
-	return func(ctx context.Context, tx pgx.Tx, in Invocation) (Result, error) {
+// kind=metric concept (platform PG), bind its named parameters, and hand the
+// SQL to the data source the metric names (internal/sources, P63). The source
+// runs it as the caller — read only, 5 s, row cap — and how the caller's
+// identity reaches the rows is the connector's business, not this handler's.
+// The LLM chooses a metric; it never supplies SQL (DESIGN §19 P11).
+//
+// Every result says where it came from (P64): the source, the tables the SQL
+// reads (recorded when the metric was certified), when it was queried and, if
+// the metric declares freshness_sql, how current the data is. The same facts
+// go to the audit event, so "which tables fed this answer" has an answer.
+//
+// ponytail: the handler's own transaction (opened by Invoke on BizDB) sits idle
+// while the source runs its own; a handler kind without one when that costs.
+func RunMetric(platform *pgxpool.Pool, srcs *sources.Manager) Handler {
+	return func(ctx context.Context, _ pgx.Tx, in Invocation) (Result, error) {
 		id, _ := in.Args["metric"].(string)
 		params := map[string]string{}
 		if raw, ok := in.Args["params"].([]any); ok {
@@ -50,52 +61,50 @@ func RunMetric(platform *pgxpool.Pool) Handler {
 		if err != nil {
 			return Result{}, fmt.Errorf("metric %q rejected: %w", id, err)
 		}
+		src, err := srcs.Get(ctx, in.Subject.TenantID, spec.SourceID())
+		if err != nil { // removed, disabled or unreachable: not something the model can fix by retrying
+			return Result{}, fmt.Errorf("metric %q: source %q: %w", id, spec.SourceID(), err)
+		}
+		// certification checked this already; the row could have been edited since
+		if err := spec.CheckIsolation(src.Isolation() == sources.IsolationRLS); err != nil {
+			return Result{}, fmt.Errorf("metric %q rejected: %w", id, err)
+		}
 		if params, err = spec.Resolve(params); err != nil {
 			return Result{}, hint("metric %q: %v", id, err)
 		}
-		q, args, err := tools.BindMetric(spec.SQL, params)
+		// who is asking, from the verified token — the model has no say in these
+		caller := map[string]string{"caller_tenant": in.Subject.TenantID, "caller_user": in.Subject.ID, "caller_depts": strings.Join(in.Subject.DeptIDs, ",")}
+		q, args, err := tools.BindMetric(spec.SQL, params, caller, src.Placeholder)
 		if err != nil {
 			return Result{}, err
 		}
-		for _, stmt := range []string{`SET TRANSACTION READ ONLY`, `SET LOCAL statement_timeout = '5s'`} {
-			if _, err := tx.Exec(ctx, stmt); err != nil {
-				return Result{}, err
-			}
-		}
-		rows, err := tx.Query(ctx, fmt.Sprintf(`SELECT * FROM (%s) metric LIMIT %d`, q, metricRowCap+1), args...)
+		queried := time.Now().UTC()
+		res, err := src.Query(ctx, sources.Query{Audit: in.Audit, SQL: q, Args: args, Limit: metricRowCap, Timeout: 5 * time.Second, FreshnessSQL: spec.FreshnessSQL})
 		if err != nil {
 			return Result{}, fmt.Errorf("metric %q: %w", id, err)
 		}
-		defer rows.Close()
-		cols := make([]string, 0, len(rows.FieldDescriptions()))
-		for _, fd := range rows.FieldDescriptions() {
-			cols = append(cols, fd.Name)
-		}
-		var out []map[string]any
-		for rows.Next() {
-			vals, err := rows.Values()
-			if err != nil {
-				return Result{}, err
-			}
-			row := make(map[string]any, len(cols))
-			for i, c := range cols {
-				row[c] = vals[i]
-			}
-			out = append(out, row)
-		}
-		if err := rows.Err(); err != nil {
-			return Result{}, fmt.Errorf("metric %q: %w", id, err)
-		}
-		truncated := len(out) > metricRowCap
+		truncated := len(res.Rows) > metricRowCap
 		if truncated {
-			out = out[:metricRowCap]
+			res.Rows = res.Rows[:metricRowCap]
 		}
-		data := map[string]any{"metric": id, "label": label, "params": params, "columns": cols, "rows": orEmptyRows(out), "truncated": truncated}
+		cfg := src.Config()
+		lineage := map[string]any{"source": cfg.ID, "source_label": cfg.Label, "tables": orEmpty(spec.Tables), "queried_at": queried}
+		if res.AsOf != nil {
+			lineage["data_as_of"] = res.AsOf.UTC()
+		}
+		data := map[string]any{"metric": id, "label": label, "params": params, "columns": res.Columns, "rows": orEmptyRows(res.Rows), "truncated": truncated, "lineage": lineage}
 		if len(spec.Columns) > 0 {
 			data["column_info"] = spec.Columns // units and meaning, so the answer does not guess them
 		}
-		return Result{Data: data, ResourceIDs: []string{id}}, nil
+		return Result{Data: data, ResourceIDs: []string{id}, Details: map[string]any{"lineage": lineage, "source_kind": cfg.Kind, "isolation": src.Isolation(), "rows": len(res.Rows)}}, nil
 	}
+}
+
+func orEmpty(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 func orEmptyRows(r []map[string]any) []map[string]any {

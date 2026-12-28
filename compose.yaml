@@ -22,6 +22,7 @@ x-go-service: &go-service
     OTEL_CAPTURE_CONTENT: ${OTEL_CAPTURE_CONTENT:-true}   # local only; prod default false (docs/06)
     ENV: local
     SERVICE_TOKEN: ${SERVICE_TOKEN:-local-service-token}   # bff → gateway context headers
+    SOURCE_ENC_KEYS: ${SOURCE_ENC_KEYS:-v1:eYT22XsponCqYQvCYWWGNust8kxyuG/gm4f++P9jfgc=}   # P65: seals data-source connection strings (authz writes, gateway reads); local-only key, prod: KMS data key via secret store
     SESSION_ENC_KEYS: ${SESSION_ENC_KEYS:-v1:niFzzKHhpuqKy5MudC4dKmCAAcPsJ8sELyRydPaabkQ=}   # AES-256-GCM for Valkey session blobs; prod: KMS data key via secret store
     LITELLM_API_KEY: ${LITELLM_MASTER_KEY:-sk-local-master}
     LLM_PROVIDER: ${LLM_PROVIDER:-litellm}
@@ -115,7 +116,7 @@ services:
       LANGFUSE_URL: http://langfuse-web:3000                                  # P24: the observability page reads traces back from Langfuse
       LANGFUSE_PUBLIC_URL: http://localhost:${PORT_LANGFUSE:-20300}          # "open in Langfuse" links
       EVAL_MONTHLY_BUDGET_USD: ${EVAL_MONTHLY_BUDGET_USD:-}   # P22: cap on recorded evaluation cost per month; empty = no cap
-      METRIC_CHECK_DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # P20: PREPARE metric SQL on certify; unset = skip
+      METRIC_CHECK_DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # P20/P64: the default source's URL for authz — plans metric SQL on certify (check + lineage); unset = skip
       SCIM_TOKEN: ${SCIM_TOKEN:-local-scim-token}      # IdP provisioning bearer (/scim/v2); empty disables SCIM
       SCIM_TENANT: t1
       SCIM_BASE_URL: http://localhost:${PORT_AUTHZ:-20082}/scim/v2

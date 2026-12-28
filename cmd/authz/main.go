@@ -22,6 +22,8 @@ import (
 	"github.com/ikala/agent-platform/internal/authz"
 	"github.com/ikala/agent-platform/internal/httpx"
 	"github.com/ikala/agent-platform/internal/otelx"
+	"github.com/ikala/agent-platform/internal/secretbox"
+	"github.com/ikala/agent-platform/internal/sources"
 	"github.com/ikala/agent-platform/internal/tools"
 )
 
@@ -71,12 +73,20 @@ func main() {
 			fatal(log, "EVAL_MONTHLY_BUDGET_USD", errors.New("must be a non-negative number"))
 		}
 	}
-	if u := httpx.Getenv("METRIC_CHECK_DATABASE_URL"); u != "" { // business PG, gateway's role: PREPARE a metric's SQL when it is certified
-		if svc.MetricDB, err = pgxpool.New(ctx, u); err != nil {
+	// P63/P65: the data sources metrics run on. authz plans a metric's SQL on its
+	// source when it is certified, and seals the connection strings administrators enter.
+	svc.Sources = &sources.Manager{DB: pool}
+	if u := httpx.Getenv("METRIC_CHECK_DATABASE_URL"); u != "" { // business PG with gateway's role; unset = default-source metrics are not checked
+		if svc.Sources.Default, err = sources.OpenPlatform(ctx, u); err != nil {
 			fatal(log, "metric check db", err)
 		}
-		defer svc.MetricDB.Close()
 	}
+	if k := httpx.Getenv("SOURCE_ENC_KEYS"); k != "" {
+		if svc.Sources.Box, err = secretbox.New("SOURCE_ENC_KEYS", k); err != nil {
+			fatal(log, "sources", err)
+		}
+	}
+	defer svc.Sources.Close()
 	if u := httpx.Getenv("AUDIT_DATABASE_URL"); u != "" { // auditor role: the only one with SELECT on audit.*
 		if svc.AuditDB, err = pgxpool.New(ctx, u); err != nil {
 			fatal(log, "audit db", err)

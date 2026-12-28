@@ -473,6 +473,70 @@ func withCards(events []*session.Event, msgs []map[string]any) {
 	}
 }
 
+const approvalInv = "approval-" // + gw.approvals id: the second approver's verdict has been noted
+
+// settleAwaiting tells the model what the second approver decided (P62). The
+// approver acts on another page, as another user, so nothing reaches this chat
+// when they do; the requester's next message picks it up instead. Chats that
+// never parked a call for an approver pay nothing.
+// ponytail: looks at the requester's newest 100 approvals, and only when they
+// write again; a push from gateway if the chat should react on its own.
+func (c *Chat) settleAwaiting(ctx context.Context, s session.Session) {
+	awaiting, noted := 0, map[string]bool{}
+	for ev := range s.Events().All() {
+		if strings.HasPrefix(ev.InvocationID, confirmInv+"awaiting-") {
+			awaiting++
+		} else if id, ok := strings.CutPrefix(ev.InvocationID, approvalInv); ok {
+			noted[id] = true
+		}
+	}
+	if awaiting <= len(noted) {
+		return
+	}
+	var list struct {
+		Items []approvalRow `json:"items"`
+	}
+	if err := c.Clients.get(ctx, c.Clients.GatewayURL+"/v1/approvals?limit=100", auth.TokenFrom(ctx), &list); err != nil {
+		slog.WarnContext(ctx, "approvals", "err", err)
+		return
+	}
+	for _, a := range list.Items {
+		note := approvalNote(a, s.ID())
+		if note == "" || noted[a.ID] {
+			continue
+		}
+		ev := session.NewEvent(ctx, approvalInv+a.ID)
+		ev.Author, ev.Content = "user", genai.NewContentFromText(note, genai.RoleUser)
+		if err := c.Sessions.AppendEvent(ctx, s, ev); err != nil {
+			slog.WarnContext(ctx, "approval note", "err", err)
+		}
+	}
+}
+
+type approvalRow struct {
+	ID         string  `json:"id"`
+	Tool       string  `json:"tool"`
+	Status     string  `json:"status"`
+	ChatID     *string `json:"chat_id"`
+	ApproverID *string `json:"approver_id"`
+}
+
+// approvalNote: "" unless a second approver has ruled on a call of this chat.
+func approvalNote(a approvalRow, chatID string) string {
+	if a.ChatID == nil || *a.ChatID != chatID || a.ApproverID == nil {
+		return ""
+	}
+	switch a.Status {
+	case "executed":
+		return confirmMark + " 第二人已核准，" + a.Tool + " 已執行完成。"
+	case "rejected":
+		return confirmMark + " 第二人拒絕了 " + a.Tool + "，沒有執行。"
+	case "failed":
+		return confirmMark + " 第二人已核准 " + a.Tool + "，但執行失敗。"
+	}
+	return ""
+}
+
 const confirmNoteMax = 8000 // bytes of result carried into the conversation
 
 func confirmNote(tool, decision string, status int, body []byte) string {
@@ -603,6 +667,8 @@ func (c *Chat) postMessage(w http.ResponseWriter, r *http.Request) {
 	if captureContent() {
 		span.SetAttributes(attribute.String("langfuse.trace.input", req.Text), attribute.String("langfuse.observation.input", req.Text))
 	}
+
+	c.settleAwaiting(ctx, s)
 
 	sse := newSSE(w)
 	if sse == nil {

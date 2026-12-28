@@ -25,6 +25,8 @@ import (
 	"github.com/ikala/agent-platform/internal/ingest"
 	"github.com/ikala/agent-platform/internal/llm"
 	"github.com/ikala/agent-platform/internal/otelx"
+	"github.com/ikala/agent-platform/internal/secretbox"
+	"github.com/ikala/agent-platform/internal/sources"
 	"github.com/ikala/agent-platform/internal/tools"
 )
 
@@ -73,7 +75,19 @@ func main() {
 	}
 	svc.Register("query_orders", gateway.QueryOrders)
 	svc.Register("refund_order", gateway.RefundOrder)
-	svc.Register("run_metric", gateway.RunMetric(db)) // definition from platform PG, runs on BizDB
+	// P63/P65: the data sources metrics run on — the business database, plus what
+	// administrators added (authz.sources, connection strings sealed with SOURCE_ENC_KEYS)
+	srcs := &sources.Manager{DB: db}
+	if srcs.Default, err = sources.OpenPlatform(ctx, envOr("BUSINESS_DATABASE_URL", mustEnv("DATABASE_URL"))); err != nil {
+		fatal(log, "business database", err)
+	}
+	if k := httpx.Getenv("SOURCE_ENC_KEYS"); k != "" {
+		if srcs.Box, err = secretbox.New("SOURCE_ENC_KEYS", k); err != nil {
+			fatal(log, "sources", err)
+		}
+	}
+	defer srcs.Close()
+	svc.Register("run_metric", gateway.RunMetric(db, srcs)) // definition from platform PG, runs on the metric's source
 	dim, _ := strconv.Atoi(envOr("EMBED_DIM", "1024"))
 	var emb llm.Embedder = llm.FakeEmbedder{D: dim}
 	if envOr("LLM_PROVIDER", "litellm") == "litellm" {

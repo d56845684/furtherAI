@@ -42,6 +42,7 @@ type Invocation struct {
 	Version string // tools.yaml versions id the call runs ("" when the tool has none)
 	Subject authz.Subject
 	Args    map[string]any
+	Audit   audit.Context // the call's identity and request context, for handlers that reach a source of their own (run_metric)
 }
 
 // Result is what a handler returns. ResourceIDs go to audit.events so "who
@@ -186,7 +187,7 @@ func (s *Service) Invoke(ctx context.Context, c auth.Claims, token, requestID st
 	}
 	runErr := audit.WithContext(ctx, db, ac, func(tx pgx.Tx) error {
 		var err error
-		res, err = h(ctx, tx, Invocation{Tool: tool, Version: ver.ID, Subject: sub, Args: args})
+		res, err = h(ctx, tx, Invocation{Tool: tool, Version: ver.ID, Subject: sub, Args: args, Audit: ac})
 		return err
 	})
 

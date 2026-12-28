@@ -87,3 +87,28 @@ func TestWithCards(t *testing.T) {
 		t.Fatal("outcome")
 	}
 }
+
+func TestApprovalNote(t *testing.T) {
+	chat, other, bob := "c1", "c2", "bob"
+	for _, c := range []struct {
+		a    approvalRow
+		want string
+	}{
+		{approvalRow{Tool: "refund_order", Status: "executed", ChatID: &chat, ApproverID: &bob}, "已執行"},
+		{approvalRow{Tool: "refund_order", Status: "rejected", ChatID: &chat, ApproverID: &bob}, "拒絕"},
+		{approvalRow{Status: "executed", ChatID: &chat}, ""},                    // confirmed by the user alone: confirm already noted it
+		{approvalRow{Status: "executed", ChatID: &other, ApproverID: &bob}, ""}, // another chat
+		{approvalRow{Status: "awaiting_approver", ChatID: &chat}, ""},           // not decided yet
+		{approvalRow{Status: "executed", ApproverID: &bob}, ""},                 // API call, no chat
+	} {
+		if got := approvalNote(c.a, chat); (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
+			t.Fatalf("%+v: %q", c.a, got)
+		}
+	}
+}
+
+func TestSessKeyHashes(t *testing.T) {
+	if sessKey("a") == sessKey("b") || strings.Contains(sessKey("cookie-value"), "cookie") {
+		t.Fatal("sessKey must hash")
+	}
+}

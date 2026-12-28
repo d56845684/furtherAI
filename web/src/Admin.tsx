@@ -7,6 +7,7 @@ import {
   Checkbox,
   Code,
   Group,
+  Loader,
   Modal,
   MultiSelect,
   NativeSelect,
@@ -22,10 +23,13 @@ import {
   Textarea,
   TextInput,
   Title,
+  Tooltip,
 } from '@mantine/core'
-import { BookOpen, Compass, FileText, Gauge, KeyRound, Bot, ScrollText, Shield, Sparkles, Users, Wrench, type LucideIcon } from 'lucide-react'
+import { BookOpen, Compass, Database, FileText, Gauge, KeyRound, Bot, ScrollText, Shield, Sparkles, Users, Wrench, type LucideIcon } from 'lucide-react'
 import {
   api,
+  type DataSource,
+  type SourceKind,
   every,
   ApiError,
   type APIKey,
@@ -58,7 +62,7 @@ import { Badge, classification, dialog } from './ui'
 // else's change. Pickers are checkbox lists built from data the page already
 // has (roles, subjects, agents' tools); free text stays possible.
 
-type Tab = 'roles' | 'tools' | 'agents' | 'skills' | 'subjects' | 'documents' | 'concepts' | 'quality' | 'keys' | 'audit'
+type Tab = 'roles' | 'tools' | 'agents' | 'skills' | 'subjects' | 'documents' | 'concepts' | 'sources' | 'quality' | 'keys' | 'audit'
 const tabs: [Tab, string, LucideIcon][] = [
   ['roles', '角色', Shield],
   ['tools', '工具', Wrench],
@@ -67,6 +71,7 @@ const tabs: [Tab, string, LucideIcon][] = [
   ['subjects', '使用者', Users],
   ['documents', '文件 ACL', FileText],
   ['concepts', '概念', Compass],
+  ['sources', '資料來源', Database],
   ['quality', '問答品質', Gauge],
   ['keys', 'API 金鑰', KeyRound],
   ['audit', '稽核', ScrollText],
@@ -156,6 +161,7 @@ export default function Admin() {
       {tab === 'subjects' && <Subjects {...ctx} />}
       {tab === 'documents' && <Documents {...ctx} />}
       {tab === 'concepts' && <Concepts guard={guard} opts={opts} />}
+      {tab === 'sources' && <Sources guard={guard} />}
       {tab === 'quality' && <Quality guard={guard} opts={opts} />}
       {tab === 'keys' && <APIKeys guard={guard} />}
       {tab === 'audit' && <Audit guard={guard} subjects={opts.subjects} />}
@@ -170,6 +176,190 @@ type Ctx = { guard: Guard; opts: Options; refreshOptions: () => Promise<void> }
 // deployment), the roles that may use each tool (edited on the 角色 tab) and
 // the agents that call it (edited on the Agent tab).
 const pinned = (t: AgentTool) => t.tool + (t.version ? '@' + t.version : '')
+// Data sources (P63/P65) and lineage (P64). The built-in default comes from deployment
+// configuration; the others are added here. A connection string is write-only: it is
+// checked, sealed and stored, and no screen or API shows it again.
+function Sources({ guard }: { guard: Guard }) {
+  const [data, setData] = useState<{ sources: DataSource[]; kinds: SourceKind[]; editable: boolean } | null>(null)
+  const load = () => guard(async () => setData(await api.sources()))
+  useEffect(() => void load(), [])
+  const isolationHint =
+    '這類資料來源不會依使用者過濾資料列。掛在上面的指標必須在 SQL 裡用 :caller_tenant、:caller_user 或 :caller_depts（由平台依登入身分填入）過濾，或在 mapping 寫 "shared": true 表示所有能跑這個指標的人看到同一份結果。'
+  const add = () =>
+    guard(async () => {
+      if (!data) return
+      const v = await dialog.form({
+        title: '新增資料來源',
+        body: `儲存前會先實際連線一次，連不上就不會儲存。請使用只有讀取權限的帳號。${isolationHint}`,
+        confirmText: '連線並儲存',
+        withReason: true,
+        fields: [
+          {
+            name: 'id',
+            label: '代號',
+            hint: '指標的 mapping.source 填這個；小寫英數與底線',
+            required: true,
+            pattern: /^[a-z][a-z0-9_]{0,63}$/,
+            autoFocus: true,
+          },
+          { name: 'label', label: '顯示名稱', hint: '會出現在回答的「資料來源」裡', required: true },
+          { name: 'kind', label: '類型', required: true, options: data.kinds.map((k) => ({ value: k.id, label: k.label })), hint: '選一種' },
+          {
+            name: 'url',
+            label: '連線字串',
+            hint: `加密儲存，之後不會再顯示。格式：${data.kinds.map((k) => k.example).join('　｜　')}`,
+            required: true,
+            secret: true,
+          },
+        ],
+      })
+      if (!v) return
+      await api.admin.send('POST', '/v1/admin/sources', { id: v.id, label: v.label, kind: csv(v.kind)[0], url: v.url, reason: v.reason })
+      await load()
+    })
+  const edit = (s: DataSource) =>
+    guard(async () => {
+      const v = await dialog.form({
+        title: `編輯資料來源 ${s.id}`,
+        body: '連線字串留空 = 沿用目前的。填了新的會先連線測試。',
+        withReason: true,
+        fields: [
+          { name: 'label', label: '顯示名稱', defaultValue: s.label, required: true },
+          { name: 'url', label: '新的連線字串', hint: data?.kinds.find((k) => k.id === s.kind)?.example, secret: true },
+          {
+            name: 'enabled',
+            label: '狀態',
+            defaultValue: s.enabled ? 'on' : 'off',
+            required: true,
+            options: [
+              { value: 'on', label: '啟用' },
+              { value: 'off', label: '停用（指標會失敗）' },
+            ],
+          },
+        ],
+      })
+      if (!v) return
+      await api.admin.send('PUT', `/v1/admin/sources/${s.id}`, {
+        label: v.label,
+        url: v.url || undefined,
+        enabled: csv(v.enabled).at(-1) === 'on',
+        reason: v.reason,
+      })
+      await load()
+    })
+  const remove = (s: DataSource) =>
+    guard(async () => {
+      const v = await dialog.form({ title: `刪除資料來源 ${s.id}`, body: '還有指標使用時不能刪除。', danger: true, withReason: true, fields: [] })
+      if (!v) return
+      await api.admin.del(`/v1/admin/sources/${s.id}`, v.reason)
+      await load()
+    })
+  const chips = (ms: DataSource['untraced']) => (
+    <Group gap={4}>
+      {ms.map((m) => (
+        <Tooltip key={m.id} label={m.id + (m.status === 'certified' ? '' : '（草稿）')} withArrow>
+          <MBadge variant={m.status === 'certified' ? 'light' : 'outline'} color={m.status === 'certified' ? 'blue' : 'gray'} tt="none">
+            {m.label}
+          </MBadge>
+        </Tooltip>
+      ))}
+    </Group>
+  )
+  if (!data) return <Loader size="sm" />
+  return (
+    <Stack gap="md">
+      <Group justify="space-between" align="flex-start" wrap="nowrap">
+        <Text size="sm" c="dimmed">
+          指標執行的資料庫，以及每張表被哪些指標用到——改表之前先看這裡。用到的表在指標認證時由資料來源解析得出。連線字串加密儲存，存入後任何畫面都不會再顯示。
+        </Text>
+        <Tooltip label="服務沒有設定 SOURCE_ENC_KEYS，無法儲存連線字串" disabled={data.editable} withArrow>
+          <Button size="xs" disabled={!data.editable} onClick={() => void add()} style={{ flexShrink: 0 }}>
+            新增資料來源
+          </Button>
+        </Tooltip>
+      </Group>
+      {data.sources.map((s) => (
+        <Paper key={s.id} withBorder p="md">
+          <Group gap="xs" mb="xs" justify="space-between">
+            <Group gap="xs">
+              <Database size={16} />
+              <Text fw={600}>{s.label || s.id}</Text>
+              <MBadge variant="default" tt="none">
+                {s.id}
+              </MBadge>
+              <MBadge variant="default" tt="none">
+                {data.kinds.find((k) => k.id === s.kind)?.label ?? s.kind}
+              </MBadge>
+              {!s.enabled ? (
+                <MBadge color="gray" tt="none">
+                  已停用
+                </MBadge>
+              ) : s.connected ? (
+                <Tooltip label={isolationHint} disabled={s.isolation === 'rls'} withArrow multiline w={360}>
+                  <MBadge color={s.isolation === 'rls' ? 'teal' : 'yellow'} variant="light" tt="none">
+                    {s.isolation === 'rls' ? '已連線 · 資料庫依使用者過濾資料列' : '已連線 · 不過濾資料列，由指標負責'}
+                  </MBadge>
+                </Tooltip>
+              ) : (
+                <Tooltip label={s.error} withArrow multiline w={360}>
+                  <MBadge color="red" variant="light" tt="none">
+                    連不上
+                  </MBadge>
+                </Tooltip>
+              )}
+              {s.builtin && (
+                <Text size="xs" c="dimmed">
+                  內建，由部署設定決定
+                </Text>
+              )}
+            </Group>
+            {!s.builtin && data.editable && (
+              <Group gap="xs">
+                <Button size="compact-xs" variant="default" onClick={() => void edit(s)}>
+                  編輯
+                </Button>
+                <Button size="compact-xs" variant="default" color="red" onClick={() => void remove(s)}>
+                  刪除
+                </Button>
+              </Group>
+            )}
+          </Group>
+          {s.tables.length === 0 && s.untraced.length === 0 ? (
+            <Text size="sm" c="dimmed">
+              還沒有指標使用這個來源{s.builtin ? '' : `；在指標的 mapping 加上 "source": "${s.id}"`}
+            </Text>
+          ) : (
+            <Table verticalSpacing={6} fz="sm">
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th w={280}>資料表</Table.Th>
+                  <Table.Th>用到它的指標</Table.Th>
+                </Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {s.tables.map((t) => (
+                  <Table.Tr key={t.table}>
+                    <Table.Td ff="monospace" fz="xs">
+                      {t.table}
+                    </Table.Td>
+                    <Table.Td>{chips(t.metrics)}</Table.Td>
+                  </Table.Tr>
+                ))}
+                {s.untraced.length > 0 && (
+                  <Table.Tr>
+                    <Table.Td c="dimmed">尚未記錄（草稿，或認證時連不上）</Table.Td>
+                    <Table.Td>{chips(s.untraced)}</Table.Td>
+                  </Table.Tr>
+                )}
+              </Table.Tbody>
+            </Table>
+          )}
+        </Paper>
+      ))}
+    </Stack>
+  )
+}
+
 function Tools({ guard }: { guard: Guard }) {
   const [catalog, setCatalog] = useState<ToolDef[]>([])
   const [admin, setAdmin] = useState<ToolAdmin>({ agents: {}, roles: {} })

@@ -19,6 +19,7 @@ import (
 	"github.com/ikala/agent-platform/internal/authz"
 	"github.com/ikala/agent-platform/internal/httpx"
 	"github.com/ikala/agent-platform/internal/llm"
+	"github.com/ikala/agent-platform/internal/sources"
 	"github.com/ikala/agent-platform/internal/tools"
 )
 
@@ -105,7 +106,13 @@ func TestIntegrationSemanticLayer(t *testing.T) {
 	svc := &Service{DB: pool, BizDB: pool, Tools: reg, Authz: fa, Audit: audit.Logger{Service: "gateway", Version: "test"}}
 	svc.RegisterPlatform("search_docs", SearchDocs(emb))
 	svc.RegisterPlatform("search_terms", SearchTerms)
-	svc.Register("run_metric", RunMetric(pool))
+	def, err := sources.OpenPlatform(ctx, os.Getenv("TEST_GATEWAY_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcs := &sources.Manager{Default: def}
+	t.Cleanup(srcs.Close)
+	svc.Register("run_metric", RunMetric(pool, srcs))
 	invoke := func(tool string, args map[string]any) (*InvokeResponse, error) {
 		return svc.Invoke(ctx, auth.Claims{}, "tok", httpx.NewUUID(), CallMeta{Channel: "agent"}, tool, args)
 	}

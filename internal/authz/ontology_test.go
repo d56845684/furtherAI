@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/ikala/agent-platform/internal/audit"
 	"github.com/ikala/agent-platform/internal/auth"
 	"github.com/ikala/agent-platform/internal/httpx"
+	"github.com/ikala/agent-platform/internal/sources"
 )
 
 // Ontology over HTTP against real PG: tree build (path), certify gate for users,
@@ -206,28 +208,37 @@ func TestIntegrationPlanMetric(t *testing.T) {
 		t.Skip("TEST_GATEWAY_DATABASE_URL not set")
 	}
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, u)
+	def, err := sources.OpenPlatform(ctx, os.Getenv("TEST_GATEWAY_DATABASE_URL"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(pool.Close)
-	svc := &Service{MetricDB: pool}
+	svc := &Service{Sources: &sources.Manager{Default: def}}
+	t.Cleanup(svc.Sources.Close)
 	metric := func(status, sql string) Concept {
 		return Concept{ID: "m", Kind: "metric", Status: status, Mapping: map[string]any{"sql": sql}}
 	}
-	if err := svc.planMetric(ctx, metric("certified", "SELECT count(*) FROM business.orders WHERE status = :status AND amount > :min::numeric")); err != nil {
-		t.Fatalf("good metric rejected: %v", err)
+	tables, ok, err := svc.metricTables(ctx, "t1", metric("certified", "SELECT count(*) FROM business.orders WHERE status = :status AND amount > :min::numeric"))
+	if err != nil || !ok || !slices.Equal(tables, []string{"business.orders"}) {
+		t.Fatalf("good metric: %v %v %v", tables, ok, err)
 	}
-	err = svc.planMetric(ctx, metric("certified", "SELECT sum(amout) FROM business.orders"))
+	_, _, err = svc.metricTables(ctx, "t1", metric("certified", "SELECT sum(amout) FROM business.orders"))
 	var d *Denied
 	if !errors.As(err, &d) || d.Status != 400 || !strings.Contains(d.Detail, "amout") {
 		t.Fatalf("misspelled column: %v", err)
 	}
-	if err := svc.planMetric(ctx, metric("certified", "SELECT 1 FROM business.no_such_table")); err == nil {
+	if _, _, err := svc.metricTables(ctx, "t1", metric("certified", "SELECT 1 FROM business.no_such_table")); err == nil {
 		t.Fatal("missing table accepted")
 	}
+	bad := Concept{ID: "m", Kind: "metric", Status: "certified", Mapping: map[string]any{"sql": "SELECT 1", "freshness_sql": "SELECT max(nope) FROM business.orders"}}
+	if _, _, err := svc.metricTables(ctx, "t1", bad); err == nil {
+		t.Fatal("freshness_sql not checked")
+	}
+	other := Concept{ID: "m", Kind: "metric", Status: "certified", Mapping: map[string]any{"sql": "SELECT 1", "source": "warehouse"}}
+	if _, _, err := svc.metricTables(ctx, "t1", other); !errors.As(err, &d) || !strings.Contains(d.Detail, "warehouse") {
+		t.Fatalf("unknown source: %v", err)
+	}
 	// a draft may be wrong; the check runs when it is certified
-	if err := svc.planMetric(ctx, metric("suggested", "SELECT sum(amout) FROM business.orders")); err != nil {
+	if _, ok, err := svc.metricTables(ctx, "t1", metric("suggested", "SELECT sum(amout) FROM business.orders")); err != nil || ok {
 		t.Fatalf("draft checked: %v", err)
 	}
 }

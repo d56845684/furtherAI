@@ -41,21 +41,41 @@ func TestBindMetric(t *testing.T) {
 	if got := MetricParams(sql); !reflect.DeepEqual(got, []string{"status", "dept", "min"}) {
 		t.Fatalf("params %v", got)
 	}
-	q, args, err := BindMetric(sql, map[string]string{"status": "paid", "dept": "sales", "min": "100"})
+	q, args, err := BindMetric(sql, map[string]string{"status": "paid", "dept": "sales", "min": "100"}, nil, PostgresPlaceholder)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q != "SELECT * FROM o WHERE status = $1::text AND dept = $2::text::text AND amount > $3::text AND status <> $1::text" {
+	if q != "SELECT * FROM o WHERE status = $1::text AND dept = $2::text::text AND amount > $3::text AND status <> $4::text" {
 		t.Fatalf("bound: %s", q)
 	}
-	if !reflect.DeepEqual(args, []any{"paid", "sales", "100"}) {
+	if !reflect.DeepEqual(args, []any{"paid", "sales", "100", "paid"}) {
 		t.Fatalf("args %v", args)
 	}
-	if _, _, err := BindMetric(sql, map[string]string{"status": "paid", "dept": "sales"}); err == nil {
+	if _, _, err := BindMetric(sql, map[string]string{"status": "paid", "dept": "sales"}, nil, PostgresPlaceholder); err == nil {
 		t.Fatal("missing param accepted")
 	}
-	if _, _, err := BindMetric("SELECT 1", map[string]string{"x": "1"}); err == nil {
+	if _, _, err := BindMetric("SELECT 1", map[string]string{"x": "1"}, nil, PostgresPlaceholder); err == nil {
 		t.Fatal("unknown param accepted")
+	}
+	// caller parameters (P65): filled by the platform, positional dialects get one argument per use
+	csql := "SELECT 1 FROM o WHERE tenant = :caller_tenant AND s = :status AND t2 = :caller_tenant"
+	if MetricParams(csql)[0] != "status" || len(MetricParams(csql)) != 1 || CallerParams(csql)[0] != "caller_tenant" {
+		t.Fatal("caller params not separated from the model's")
+	}
+	q, args, err = BindMetric(csql, map[string]string{"status": "paid"}, map[string]string{"caller_tenant": "t1"}, func(int) string { return "?" })
+	if err != nil || q != "SELECT 1 FROM o WHERE tenant = ? AND s = ? AND t2 = ?" || !reflect.DeepEqual(args, []any{"t1", "paid", "t1"}) {
+		t.Fatalf("caller bind: %s %v %v", q, args, err)
+	}
+	if _, _, err := BindMetric(csql, map[string]string{"status": "paid", "caller_tenant": "evil"}, map[string]string{"caller_tenant": "t1"}, PostgresPlaceholder); err == nil {
+		t.Fatal("the model supplied a caller parameter")
+	}
+	if _, err := ParseMetricSpec([]byte(`{"sql":"SELECT 1 FROM o WHERE x = :caller_role"}`)); err == nil {
+		t.Fatal("unknown caller parameter accepted")
+	}
+	plain := MetricSpec{SQL: "SELECT count(*) FROM o"}
+	if plain.CheckIsolation(true) != nil || plain.CheckIsolation(false) == nil || (MetricSpec{SQL: plain.SQL, Shared: true}).CheckIsolation(false) != nil ||
+		(MetricSpec{SQL: csql}).CheckIsolation(false) != nil {
+		t.Fatal("isolation check")
 	}
 	// a :: cast is not a placeholder
 	if got := MetricParams("SELECT '1'::int"); got != nil {

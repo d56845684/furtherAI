@@ -9,16 +9,17 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"gopkg.in/yaml.v3"
 
 	"github.com/ikala/agent-platform/internal/audit"
 	"github.com/ikala/agent-platform/internal/dlp"
 	"github.com/ikala/agent-platform/internal/httpx"
+	"github.com/ikala/agent-platform/internal/sources"
 	"github.com/ikala/agent-platform/internal/tools"
 )
 
@@ -160,44 +161,69 @@ func validConcept(b conceptBody) error {
 	return nil
 }
 
-// planMetric asks the business PG to PREPARE a certified metric's SQL (P20,
-// Wren's dry-plan): parse and analysis only, so a misspelled column or table
-// fails here with PG's own message instead of the first time a user asks.
-// Nothing is executed, no row is read and no RLS context is needed.
-func (s *Service) planMetric(ctx context.Context, c Concept) error {
-	if s.MetricDB == nil || c.Kind != "metric" || c.Status != "certified" {
-		return nil
+// metricTables plans a certified metric's SQL on its source (P20, Wren's
+// dry-plan; P64): parse and analysis only, so a misspelled column or table
+// fails here with the database's own message instead of the first time a user
+// asks, and the plan names the tables the metric reads. Nothing is executed and
+// no row is read. ok=false: not a certified metric, or its source is not
+// connected from authz — nothing was checked.
+func (s *Service) metricTables(ctx context.Context, tenant string, c Concept) (tables []string, ok bool, err error) {
+	if c.Kind != "metric" || c.Status != "certified" {
+		return nil, false, nil
 	}
 	raw, _ := json.Marshal(c.Mapping)
 	spec, err := tools.ParseMetricSpec(raw)
 	if err != nil {
-		return bad(http.StatusBadRequest, "validation.invalid_params", c.ID+": "+err.Error())
+		return nil, false, bad(http.StatusBadRequest, "validation.invalid_params", c.ID+": "+err.Error())
+	}
+	src, err := s.Sources.Get(ctx, tenant, spec.SourceID())
+	switch {
+	case errors.Is(err, sources.ErrUnknown) && spec.SourceID() == sources.Default:
+		return nil, false, nil // authz deployed without access to the business database
+	case errors.Is(err, sources.ErrUnknown):
+		return nil, false, bad(http.StatusBadRequest, "validation.invalid_params", c.ID+": mapping.source "+strconv.Quote(spec.SourceID())+" is not an enabled data source")
+	case err != nil:
+		return nil, false, bad(http.StatusBadRequest, "source.unreachable", c.ID+": "+err.Error())
+	}
+	if err := spec.CheckIsolation(src.Isolation() == sources.IsolationRLS); err != nil {
+		return nil, false, bad(http.StatusBadRequest, "validation.invalid_params", c.ID+": "+err.Error())
 	}
 	blank := map[string]string{}
 	for _, n := range tools.MetricParams(spec.SQL) {
 		blank[n] = ""
 	}
-	q, _, err := tools.BindMetric(spec.SQL, blank)
+	q, args, err := tools.BindMetric(spec.SQL, blank, map[string]string{"caller_tenant": "", "caller_user": "", "caller_depts": ""}, src.Placeholder)
 	if err != nil {
+		return nil, false, err
+	}
+	invalid := func(what string, err error) error {
+		var inv *sources.InvalidSQL
+		if errors.As(err, &inv) {
+			return bad(http.StatusBadRequest, "validation.invalid_params", c.ID+": mapping."+what+" is not accepted by source "+spec.SourceID()+": "+inv.Message)
+		}
+		return fmt.Errorf("source %s: %w", spec.SourceID(), err)
+	}
+	if tables, err = src.Tables(ctx, q, args); err != nil {
+		return nil, false, invalid("sql", err)
+	}
+	if spec.FreshnessSQL != "" { // checked, but not lineage: it says how fresh, not what was read
+		if _, err := src.Tables(ctx, spec.FreshnessSQL, nil); err != nil {
+			return nil, false, invalid("freshness_sql", err)
+		}
+	}
+	return tables, true, nil
+}
+
+// planMetric checks a certified metric and records its lineage in mapping.tables.
+func (s *Service) planMetric(ctx context.Context, tx pgx.Tx, tenant string, c Concept) error {
+	tables, ok, err := s.metricTables(ctx, tenant, c)
+	if err != nil || !ok {
 		return err
 	}
-	conn, err := s.MetricDB.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("metric check db: %w", err)
-	}
-	defer conn.Release()
-	if _, err := conn.Conn().Prepare(ctx, "", q); err != nil {
-		var pe *pgconn.PgError
-		if !errors.As(err, &pe) {
-			return fmt.Errorf("metric check db: %w", err)
-		}
-		msg := pe.Message
-		if pe.Hint != "" {
-			msg += " — " + pe.Hint
-		}
-		return bad(http.StatusBadRequest, "validation.invalid_params", c.ID+": mapping.sql does not plan on the business database: "+msg)
-	}
-	return nil
+	js, _ := json.Marshal(tables)
+	_, err = tx.Exec(ctx, `UPDATE kb.concepts SET mapping = jsonb_set(mapping, '{tables}', $3::jsonb)
+		WHERE tenant_id = $1 AND id = $2 AND mapping->'tables' IS DISTINCT FROM $3::jsonb`, tenant, c.ID, string(js))
+	return err
 }
 
 // suggestExample: bff posts the user's question after a chat turn in which
@@ -322,7 +348,10 @@ func (s *Service) createConcept(w http.ResponseWriter, r *http.Request, sub Subj
 	if err != nil {
 		return err
 	}
-	if err := s.planMetric(r.Context(), x); err != nil {
+	if err := s.planMetric(r.Context(), tx, sub.TenantID, x); err != nil {
+		return err
+	}
+	if x, err = s.loadConcept(r.Context(), tx, sub.TenantID, c.ID); err != nil { // with the lineage just recorded
 		return err
 	}
 	etag(w, x.RowVersion)
@@ -375,7 +404,10 @@ func (s *Service) patchConcept(w http.ResponseWriter, r *http.Request, sub Subje
 	if err != nil {
 		return err
 	}
-	if err := s.planMetric(r.Context(), after); err != nil { // certifying, or editing a certified metric
+	if err := s.planMetric(r.Context(), tx, sub.TenantID, after); err != nil { // certifying, or editing a certified metric
+		return err
+	}
+	if after, err = s.loadConcept(r.Context(), tx, sub.TenantID, x.ID); err != nil {
 		return err
 	}
 	etag(w, after.RowVersion)
@@ -467,7 +499,7 @@ func (s *Service) importOntology(w http.ResponseWriter, r *http.Request, sub Sub
 			}
 			return err
 		}
-		if err := s.planMetric(r.Context(), c); err != nil {
+		if err := s.planMetric(r.Context(), tx, sub.TenantID, c); err != nil {
 			return err
 		}
 		ids = append(ids, c.ID)

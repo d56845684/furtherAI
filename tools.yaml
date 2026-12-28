@@ -141,7 +141,7 @@
   i18n:
     zh-TW: {category: 營運數據, name: 執行指標, description: "執行管理員審核過的統計指標（例如各狀態的訂單數與金額）。"}
     en: {category: Analytics, name: Run a metric, description: "Runs a reviewed, certified metric such as order counts and totals by status."}
-  description: 執行一個「已認證的指標」（由管理員事先寫好並審核的彙總 SQL，例如各狀態訂單數與金額）。只能選指標、填參數，不能自己寫 SQL；結果已依使用者權限過濾。指標 id 與參數先用 search_terms 查（kind=metric）：每個參數列出說明、允許值（values）與是否必填。參數錯誤時回傳的 detail 會說明允許的值。
+  description: 執行一個「已認證的指標」（由管理員事先寫好並審核的彙總 SQL，例如各狀態訂單數與金額）。只能選指標、填參數，不能自己寫 SQL；結果已依使用者權限過濾。指標 id 與參數先用 search_terms 查（kind=metric）：每個參數列出說明、允許值（values）與是否必填。參數錯誤時回傳的 detail 會說明允許的值。結果的 lineage 說明數字的出處：source_label（資料來源）、tables（讀了哪些表）、queried_at（查詢時間）、data_as_of（資料更新到何時，有才會出現）；回答數字時用一句話附上資料來源，有 data_as_of 就說明資料截至何時。
   action: read
   resource_type: metric
   risk: low

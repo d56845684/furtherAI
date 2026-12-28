@@ -16,6 +16,7 @@ export type Field = {
   required?: boolean
   pattern?: RegExp
   autoFocus?: boolean
+  secret?: boolean // masked while typing (connection strings)
   // options turns the field into a checkbox list; value is the comma-joined
   // selection. allowOther adds a free-text box for values not in the list.
   options?: { value: string; label?: string; hint?: string }[]
@@ -162,7 +163,12 @@ export function DialogHost() {
               return f.multiline ? (
                 <Textarea {...common} autosize minRows={2} onChange={(e) => set(e.currentTarget.value)} />
               ) : (
-                <TextInput {...common} onChange={(e) => set(e.currentTarget.value)} />
+                <TextInput
+                  {...common}
+                  type={f.secret ? 'password' : undefined}
+                  autoComplete={f.secret ? 'off' : undefined}
+                  onChange={(e) => set(e.currentTarget.value)}
+                />
               )
             })}
             <Group justify="flex-end" mt="xs">

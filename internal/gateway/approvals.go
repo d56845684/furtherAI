@@ -305,7 +305,7 @@ func (s *Service) execute(ctx context.Context, ac audit.Context, tool *tools.Too
 	var res Result
 	runErr := audit.WithContext(ctx, db, ac, func(tx pgx.Tx) error {
 		var err error
-		res, err = h(ctx, tx, Invocation{Tool: tool, Subject: sub, Args: args})
+		res, err = h(ctx, tx, Invocation{Tool: tool, Subject: sub, Args: args, Audit: ac})
 		return err
 	})
 	ev := audit.Event{
