@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import {
   Alert,
   Anchor,
@@ -1303,6 +1303,8 @@ function Agents({ guard, roles, subjects: roleSubjects }: { guard: Guard; roles:
 
 function Roles({ guard, opts, refreshOptions }: Ctx) {
   const [roles, setRoles] = useState<Role[]>([])
+  const rolesNow = useRef(roles) // closeThen reads the list as it is after the reload, not as it was at the click
+  rolesNow.current = roles
   const [sel, setSel] = useState<Role | null>(null)
   const [perms, setPerms] = useState<Permission[]>([])
   const [permVersion, setPermVersion] = useState(0)
@@ -1384,7 +1386,7 @@ function Roles({ guard, opts, refreshOptions }: Ctx) {
     const keep = sel
     setSel(null)
     await f()
-    if (keep) setSel((cur) => cur ?? roles.find((r) => r.id === keep.id) ?? null)
+    if (keep) setSel((cur) => cur ?? rolesNow.current.find((r) => r.id === keep.id) ?? null)
   }
   return (
     <>
@@ -1723,6 +1725,8 @@ function Documents({ guard, opts }: Ctx) {
 function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
   const actorName = (a: string | null | undefined) => nameOf(opts.subjects, a)
   const [items, setItems] = useState<Concept[]>([])
+  const itemsNow = useRef(items) // same reason as rolesNow
+  itemsNow.current = items
   const [sel, setSel] = useState<Concept | null>(null)
   const [srcs, setSrcs] = useState<DataSource[]>([]) // P65: where a metric can run
   useEffect(
@@ -1922,7 +1926,7 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
     const keep = sel
     setSel(null)
     await f()
-    if (keep) setSel((cur) => cur ?? items.find((c) => c.id === keep.id) ?? null)
+    if (keep) setSel((cur) => cur ?? itemsNow.current.find((c) => c.id === keep.id) ?? null)
   }
   return (
     <>
