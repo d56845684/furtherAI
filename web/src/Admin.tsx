@@ -1692,6 +1692,16 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
   const actorName = (a: string | null | undefined) => nameOf(opts.subjects, a)
   const [items, setItems] = useState<Concept[]>([])
   const [sel, setSel] = useState<Concept | null>(null)
+  const [srcs, setSrcs] = useState<DataSource[]>([]) // P65: where a metric can run
+  useEffect(
+    () =>
+      void api
+        .sources()
+        .then((r) => setSrcs(r.sources.filter((s) => s.enabled)))
+        .catch(() => {}),
+    [],
+  )
+  const sourceOf = (c?: Concept) => (c?.mapping?.source as string | undefined) || 'default'
   const load = () =>
     guard(async () => {
       const r = await api.admin.get<{ items: Concept[] }>('/v1/admin/concepts')
@@ -1720,8 +1730,19 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
       defaultValue: (c?.mapping?.sql as string | undefined) ?? '',
       multiline: true,
       placeholder: 'SELECT status, count(*) AS orders FROM business.orders WHERE status = :status GROUP BY status',
-      hint: '單一 SELECT，不可有 ; 或註解；具名參數寫 :name，Agent 以字串傳入，自行加 cast。以呼叫者身分、唯讀交易、RLS 下執行',
+      hint: '單一 SELECT，不可有 ; 或註解；具名參數寫 :name，Agent 以字串傳入，自行加 cast。唯讀執行。:caller_tenant、:caller_user、:caller_depts（逗號分隔）由平台依登入身分填入——內建業務資料庫會自動依使用者過濾，其他資料來源必須用它們過濾',
     },
+    ...(srcs.length > 1
+      ? [
+          {
+            name: 'source',
+            label: '資料來源（kind = metric）',
+            defaultValue: sourceOf(c),
+            hint: '只選一個；SQL 要用該資料庫的語法',
+            options: srcs.map((s) => ({ value: s.id, label: `${s.label}（${s.id}）`, hint: s.isolation === 'rls' ? '依使用者過濾資料列' : '不過濾資料列' })),
+          },
+        ]
+      : []),
     {
       name: 'contract',
       label: '指標契約（JSON，選填）',
@@ -1729,16 +1750,22 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
       multiline: true,
       placeholder:
         '{"params":{"status":{"description":"訂單狀態","values":{"paid":"已付款"},"default":"paid"}},"columns":{"amount":{"unit":"TWD"}},"examples":["已付款訂單總金額"]}',
-      hint: 'params：每個 :name 的說明、允許值（值→意義）、預設值；columns：結果欄位的說明與單位；examples：這個指標能回答的問句（search_terms 會比對）',
+      hint: 'params：每個 :name 的說明、允許值（值→意義）、預設值；columns：結果欄位的說明與單位；examples：這個指標能回答的問句（search_terms 會比對）；freshness_sql：回傳一個時間的 SELECT，回答會附「資料截至何時」；shared: true：所有能跑這個指標的人看到同一份結果',
     },
   ]
   const contractOf = (c?: Concept) => {
-    const { sql: _sql, ...rest } = c?.mapping ?? {}
+    const { sql: _sql, source: _source, tables: _tables, ...rest } = c?.mapping ?? {} // source has its own field; tables are recorded by the server
     return Object.keys(rest).length ? JSON.stringify(rest, null, 1) : ''
   }
   const kindOf = (v: string) => (csv(v)[0] as Concept['kind']) || 'topic'
   // a contract that is not JSON throws here and guard() shows it; the server checks the keys
-  const mappingOf = (v: Record<string, string>) => (kindOf(v.kind) === 'metric' ? { ...(v.contract?.trim() ? JSON.parse(v.contract) : {}), sql: v.sql } : {})
+  const mappingOf = (v: Record<string, string>, c?: Concept) => {
+    if (kindOf(v.kind) !== 'metric') return {}
+    // the list allows several ticks: the one that is not the current source is the new choice
+    const picked = csv(v.source ?? sourceOf(c))
+    const source = picked.find((s) => s !== sourceOf(c)) ?? picked[0] ?? sourceOf(c)
+    return { ...(v.contract?.trim() ? JSON.parse(v.contract) : {}), sql: v.sql, ...(source === 'default' ? {} : { source }) }
+  }
   const create = (parent?: Concept) =>
     guard(async () => {
       const v = await dialog.form({
@@ -1770,7 +1797,7 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
       await api.admin.send(
         'PATCH',
         `/v1/admin/concepts/${c.id}`,
-        { label: v.label, synonyms: csv(v.synonyms), description: v.description, kind: kindOf(v.kind), mapping: mappingOf(v), reason: v.reason },
+        { label: v.label, synonyms: csv(v.synonyms), description: v.description, kind: kindOf(v.kind), mapping: mappingOf(v, c), reason: v.reason },
         { 'If-Match': `"${c.row_version}"` },
       )
       await load()
@@ -1972,6 +1999,18 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
                 </Table.Tr>
               </Table.Tbody>
             </Table>
+            {sel.kind === 'metric' && (
+              <Text size="sm">
+                <Text span c="dimmed">
+                  資料來源：
+                </Text>
+                {srcs.find((s) => s.id === sourceOf(sel))?.label ?? sourceOf(sel)}
+                <Text span c="dimmed">
+                  　讀取的表：
+                </Text>
+                {((sel.mapping?.tables as string[] | undefined) ?? []).join('、') || '尚未記錄（認證後才有）'}
+              </Text>
+            )}
             {sel.kind === 'metric' && <Code block>{String(sel.mapping?.sql ?? '')}</Code>}
             {sel.kind === 'metric' && contractOf(sel) && <Code block>{contractOf(sel)}</Code>}
             {((sel.mapping?.suggested_examples as string[] | undefined) ?? []).map((q) => (
