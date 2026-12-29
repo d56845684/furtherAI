@@ -292,3 +292,51 @@ func (s *Service) deleteSource(w http.ResponseWriter, r *http.Request, sub Subje
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
+
+type brokenMetric struct {
+	sourceMetric
+	Source string `json:"source"`
+	Error  string `json:"error"`
+}
+
+// checkSources re-plans every certified metric against its source as it is now
+// (P68): a column renamed or a table dropped after certification shows up here,
+// not the first time a user asks. Same dry plan as certification — nothing is
+// executed, no row is read, nothing is written.
+// ponytail: on demand and one metric after another; a scheduled run with an
+// alert when the list is not empty is the upgrade.
+func (s *Service) checkSources(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
+	items, err := s.concepts(r.Context(), tx, sub.TenantID, true)
+	if err != nil {
+		return err
+	}
+	checked, skipped, broken := 0, 0, []brokenMetric{}
+	for _, c := range items {
+		if c.Kind != "metric" {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		_, ok, err := s.metricTables(ctx, sub.TenantID, c)
+		cancel()
+		switch {
+		case err != nil:
+			msg := err.Error()
+			var d *Denied
+			if errors.As(err, &d) {
+				msg = strings.TrimPrefix(d.Detail, c.ID+": ")
+			}
+			src, _ := c.Mapping["source"].(string)
+			if src == "" {
+				src = sources.Default
+			}
+			broken = append(broken, brokenMetric{sourceMetric{ID: c.ID, Label: c.Label, Status: c.Status}, src, msg})
+			checked++
+		case ok:
+			checked++
+		default:
+			skipped++ // the default source is not connected from this service
+		}
+	}
+	httpx.WriteJSON(w, 200, map[string]any{"checked": checked, "skipped": skipped, "broken": broken})
+	return nil
+}

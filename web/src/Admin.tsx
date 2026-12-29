@@ -29,6 +29,7 @@ import { BookOpen, Compass, Database, FileText, Gauge, KeyRound, Bot, ScrollText
 import {
   api,
   type DataSource,
+  type SourceCheck,
   type SourceKind,
   every,
   ApiError,
@@ -182,6 +183,17 @@ const pinned = (t: AgentTool) => t.tool + (t.version ? '@' + t.version : '')
 function Sources({ guard }: { guard: Guard }) {
   const [data, setData] = useState<{ sources: DataSource[]; kinds: SourceKind[]; editable: boolean } | null>(null)
   const load = () => guard(async () => setData(await api.sources()))
+  const [check, setCheck] = useState<SourceCheck | null>(null) // P68: certified metrics re-planned against the sources as they are now
+  const [checking, setChecking] = useState(false)
+  const runCheck = () =>
+    guard(async () => {
+      setChecking(true)
+      try {
+        setCheck(await api.checkSources())
+      } finally {
+        setChecking(false)
+      }
+    })
   useEffect(() => void load(), [])
   const isolationHint =
     '這類資料來源不會依使用者過濾資料列。掛在上面的指標必須在 SQL 裡用 :caller_tenant、:caller_user 或 :caller_depts（由平台依登入身分填入）過濾，或在 mapping 寫 "shared": true 表示所有能跑這個指標的人看到同一份結果。'
@@ -300,12 +312,32 @@ function Sources({ guard }: { guard: Guard }) {
         <Text size="sm" c="dimmed">
           指標執行的資料庫，以及每張表被哪些指標用到——改表之前先看這裡。用到的表在指標認證時由資料來源解析得出。連線字串加密儲存，存入後任何畫面都不會再顯示。
         </Text>
-        <Tooltip label="服務沒有設定 SOURCE_ENC_KEYS，無法儲存連線字串" disabled={data.editable} withArrow>
-          <Button size="xs" disabled={!data.editable} onClick={() => void add()} style={{ flexShrink: 0 }}>
-            新增資料來源
-          </Button>
-        </Tooltip>
+        <Group gap="xs" wrap="nowrap" style={{ flexShrink: 0 }}>
+          <Tooltip label="把每個已認證指標的 SQL 拿到資料來源重新解析一次，不會執行查詢。改完表之後按這個" withArrow multiline w={300}>
+            <Button size="xs" variant="default" loading={checking} onClick={() => void runCheck()}>
+              檢查指標
+            </Button>
+          </Tooltip>
+          <Tooltip label="服務沒有設定 SOURCE_ENC_KEYS，無法儲存連線字串" disabled={data.editable} withArrow>
+            <Button size="xs" disabled={!data.editable} onClick={() => void add()}>
+              新增資料來源
+            </Button>
+          </Tooltip>
+        </Group>
       </Group>
+      {check && (
+        <Alert color={check.broken.length ? 'red' : 'teal'} withCloseButton onClose={() => setCheck(null)}>
+          <Text size="sm" fw={500}>
+            {check.broken.length ? `${check.broken.length} 個已認證指標現在跑不起來` : `${check.checked} 個已認證指標都能正常解析`}
+            {check.skipped > 0 && `（另有 ${check.skipped} 個沒檢查：這個服務連不到它的資料來源）`}
+          </Text>
+          {check.broken.map((b) => (
+            <Text key={b.id} size="sm" mt={4}>
+              {b.label} <Mono>{b.id}</Mono> · {data.sources.find((s) => s.id === b.source)?.label ?? b.source}：{b.error}
+            </Text>
+          ))}
+        </Alert>
+      )}
       {data.sources.map((s) => (
         <Paper key={s.id} withBorder p="md">
           <Group gap="xs" mb="xs" justify="space-between">
