@@ -21,6 +21,7 @@ export type Field = {
   // selection. allowOther adds a free-text box for values not in the list.
   options?: { value: string; label?: string; hint?: string }[]
   allowOther?: boolean
+  single?: boolean // options only: ticking one unticks the rest
 }
 
 const split = (s: string) =>
@@ -86,7 +87,7 @@ export function DialogHost() {
   const invalid = (f: Field) => {
     const v = (values[f.name] ?? '').trim()
     if (f.required && !v) return '必填'
-    if (v && f.pattern && !f.pattern.test(v)) return '格式不符'
+    if (v && f.pattern && !f.pattern.test(v)) return f.hint ? `格式不符：${f.hint}` : '格式不符'
     return null
   }
   const problems = fields.map(invalid)
@@ -193,7 +194,8 @@ function Choices({ field, value, onChange }: { field: Field; value: string; onCh
   const selected = split(value)
   const known = new Set((field.options ?? []).map((o) => o.value))
   const extra = selected.filter((v) => !known.has(v))
-  const toggle = (v: string, on: boolean) => onChange((on ? [...selected.filter((x) => x !== v), v] : selected.filter((x) => x !== v)).join(', '))
+  const toggle = (v: string, on: boolean) =>
+    field.single ? onChange(on ? v : '') : onChange((on ? [...selected.filter((x) => x !== v), v] : selected.filter((x) => x !== v)).join(', '))
   const addOther = () => {
     const vs = split(other).filter((v) => !selected.includes(v))
     if (vs.length) onChange([...selected, ...vs].join(', '))

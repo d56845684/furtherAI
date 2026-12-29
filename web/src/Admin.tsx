@@ -203,7 +203,7 @@ function Sources({ guard }: { guard: Guard }) {
             autoFocus: true,
           },
           { name: 'label', label: '顯示名稱', hint: '會出現在回答的「資料來源」裡', required: true },
-          { name: 'kind', label: '類型', required: true, options: data.kinds.map((k) => ({ value: k.id, label: k.label })), hint: '選一種' },
+          { name: 'kind', label: '類型', required: true, single: true, options: data.kinds.map((k) => ({ value: k.id, label: k.label })) },
           {
             name: 'url',
             label: '連線字串',
@@ -255,6 +255,7 @@ function Sources({ guard }: { guard: Guard }) {
             label: '狀態',
             defaultValue: s.enabled ? 'on' : 'off',
             required: true,
+            single: true,
             options: [
               { value: 'on', label: '啟用' },
               { value: 'off', label: '停用（指標會失敗）' },
@@ -1753,6 +1754,7 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
       name: 'kind',
       label: '類型',
       defaultValue: c?.kind ?? 'topic',
+      single: true,
       options: [
         { value: 'topic', label: 'topic', hint: '文件主題' },
         { value: 'entity', label: 'entity', hint: '業務實體（客戶、訂單…）' },
@@ -1774,7 +1776,8 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
             name: 'source',
             label: '資料來源（kind = metric）',
             defaultValue: sourceOf(c),
-            hint: '只選一個；SQL 要用該資料庫的語法',
+            single: true,
+            hint: 'SQL 要用該資料庫的語法',
             options: srcs.map((s) => ({ value: s.id, label: `${s.label}（${s.id}）`, hint: s.isolation === 'rls' ? '依使用者過濾資料列' : '不過濾資料列' })),
           },
         ]
@@ -1797,9 +1800,7 @@ function Concepts({ guard, opts }: { guard: Guard; opts: Options }) {
   // a contract that is not JSON throws here and guard() shows it; the server checks the keys
   const mappingOf = (v: Record<string, string>, c?: Concept) => {
     if (kindOf(v.kind) !== 'metric') return {}
-    // the list allows several ticks: the one that is not the current source is the new choice
-    const picked = csv(v.source ?? sourceOf(c))
-    const source = picked.find((s) => s !== sourceOf(c)) ?? picked[0] ?? sourceOf(c)
+    const source = v.source || sourceOf(c) // nothing ticked = keep the current one
     return { ...(v.contract?.trim() ? JSON.parse(v.contract) : {}), sql: v.sql, ...(source === 'default' ? {} : { source }) }
   }
   const create = (parent?: Concept) =>
@@ -2540,6 +2541,7 @@ function Quality({ guard, opts }: { guard: Guard; opts: Options }) {
             name: 'kind',
             label: '類型',
             defaultValue: 'answer',
+            single: true,
             options: [
               { value: 'answer', label: '回答品質', hint: 'LLM 評審打分，花額度' },
               { value: 'retrieval', label: '檢索召回', hint: '只看標註文件排第幾，結果固定' },
