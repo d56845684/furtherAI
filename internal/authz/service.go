@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -90,6 +91,7 @@ type Service struct {
 	// gateway's role. authz only plans SQL there when a metric is certified: the
 	// plan is the check (P20) and names the tables it reads (P64).
 	Sources *sources.Manager
+	health  sync.Map // tenant → metricHealth: the last metric health check (P68/P69)
 	// EvalBudgetUSD caps a tenant's recorded evaluation cost per calendar month; 0 = no cap.
 	EvalBudgetUSD float64
 	// Tools is the tool catalog (tools.yaml), used to check the tools a skill declares (P51);

@@ -137,7 +137,7 @@ export type ToolResult = {
 }
 // P63/P64: a configured data source and which of its tables feed which metrics
 export type SourceMetric = { id: string; label: string; status: string }
-export type SourceCheck = { checked: number; skipped: number; broken: { id: string; label: string; source: string; error: string }[] }
+export type SourceCheck = { checked_at?: string; checked: number; skipped: number; broken: { id: string; label: string; source: string; error: string }[] }
 export type SourceKind = { id: string; label: string; example: string }
 export type DataSource = {
   id: string
@@ -188,6 +188,7 @@ export const api = {
   tools: () => call<{ tools: ToolDef[] }>('GET', '/v1/tools'),
   sources: () => call<{ sources: DataSource[]; kinds: SourceKind[]; editable: boolean }>('GET', '/v1/admin/sources'),
   checkSources: () => call<SourceCheck>('GET', '/v1/admin/sources/check'),
+  sourcesHealth: () => call<SourceCheck>('GET', '/v1/admin/sources/health'), // the last check, scheduled or manual; runs nothing
   chats: async () => ({ chats: await every<ChatSummary>('/v1/chats', 'chats') }),
   createChat: (agent_id: string) =>
     call<{ chat_id: string; agent_id: string }>('POST', '/v1/chats', {

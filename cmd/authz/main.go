@@ -101,6 +101,14 @@ func main() {
 		(&authz.SCIM{Svc: svc, Token: tok, Tenant: envOr("SCIM_TENANT", "t1"), Base: envOr("SCIM_BASE_URL", "http://localhost:20082/scim/v2")}).Routes(mux)
 	}
 
+	every, err := time.ParseDuration(envOr("METRIC_CHECK_EVERY", "24h")) // "0" turns the scheduled check off
+	if err != nil {
+		fatal(log, "METRIC_CHECK_EVERY", err)
+	}
+	if every > 0 {
+		go svc.RunMetricChecks(ctx, every)
+	}
+
 	srv := &http.Server{Addr: envOr("ADDR", ":8080"), Handler: httpx.RequestID(otelx.Middleware("authz", mux)), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Info("listening", "service", "authz", "addr", srv.Addr, "version", version())

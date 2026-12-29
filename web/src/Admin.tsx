@@ -134,6 +134,15 @@ export default function Admin() {
   }
   const refreshOptions = () => guard(async () => setOpts(await loadOptions()))
   useEffect(() => void refreshOptions(), [])
+  const [health, setHealth] = useState<SourceCheck | null>(null) // P69: the last metric health check; a count on the tab when something is broken
+  useEffect(
+    () =>
+      void api
+        .sourcesHealth()
+        .then(setHealth)
+        .catch(() => {}),
+    [],
+  )
   const ctx = { guard, opts, refreshOptions }
   return (
     <Stack className="page" p="lg" gap="md">
@@ -142,7 +151,18 @@ export default function Admin() {
         <Tabs value={tab} onChange={(v) => setTab(v as Tab)} variant="pills" radius="xl">
           <Tabs.List>
             {tabs.map(([t, label, Icon]) => (
-              <Tabs.Tab key={t} value={t} leftSection={<Icon size={15} />}>
+              <Tabs.Tab
+                key={t}
+                value={t}
+                leftSection={<Icon size={15} />}
+                rightSection={
+                  t === 'sources' && health?.broken.length ? (
+                    <MBadge color="red" size="sm" circle title="已認證指標現在跑不起來">
+                      {health.broken.length}
+                    </MBadge>
+                  ) : undefined
+                }
+              >
                 {label}
               </Tabs.Tab>
             ))}
@@ -162,7 +182,7 @@ export default function Admin() {
       {tab === 'subjects' && <Subjects {...ctx} />}
       {tab === 'documents' && <Documents {...ctx} />}
       {tab === 'concepts' && <Concepts guard={guard} opts={opts} />}
-      {tab === 'sources' && <Sources guard={guard} />}
+      {tab === 'sources' && <Sources guard={guard} health={health} setHealth={setHealth} />}
       {tab === 'quality' && <Quality guard={guard} opts={opts} />}
       {tab === 'keys' && <APIKeys guard={guard} />}
       {tab === 'audit' && <Audit guard={guard} subjects={opts.subjects} />}
@@ -180,16 +200,18 @@ const pinned = (t: AgentTool) => t.tool + (t.version ? '@' + t.version : '')
 // Data sources (P63/P65) and lineage (P64). The built-in default comes from deployment
 // configuration; the others are added here. A connection string is write-only: it is
 // checked, sealed and stored, and no screen or API shows it again.
-function Sources({ guard }: { guard: Guard }) {
+function Sources({ guard, health, setHealth }: { guard: Guard; health: SourceCheck | null; setHealth: (h: SourceCheck) => void }) {
   const [data, setData] = useState<{ sources: DataSource[]; kinds: SourceKind[]; editable: boolean } | null>(null)
   const load = () => guard(async () => setData(await api.sources()))
-  const [check, setCheck] = useState<SourceCheck | null>(null) // P68: certified metrics re-planned against the sources as they are now
   const [checking, setChecking] = useState(false)
+  const [hidden, setHidden] = useState(false)
+  const check = hidden || !health?.checked_at ? null : health
   const runCheck = () =>
     guard(async () => {
       setChecking(true)
       try {
-        setCheck(await api.checkSources())
+        setHealth(await api.checkSources())
+        setHidden(false)
       } finally {
         setChecking(false)
       }
@@ -326,10 +348,14 @@ function Sources({ guard }: { guard: Guard }) {
         </Group>
       </Group>
       {check && (
-        <Alert color={check.broken.length ? 'red' : 'teal'} withCloseButton onClose={() => setCheck(null)}>
+        <Alert color={check.broken.length ? 'red' : 'teal'} withCloseButton onClose={() => setHidden(true)}>
           <Text size="sm" fw={500}>
             {check.broken.length ? `${check.broken.length} 個已認證指標現在跑不起來` : `${check.checked} 個已認證指標都能正常解析`}
             {check.skipped > 0 && `（另有 ${check.skipped} 個沒檢查：這個服務連不到它的資料來源）`}
+            <Text span c="dimmed" fw={400}>
+              {' '}
+              · 檢查於 {when(check.checked_at!)}，每天自動檢查一次
+            </Text>
           </Text>
           {check.broken.map((b) => (
             <Text key={b.id} size="sm" mt={4}>

@@ -3,6 +3,7 @@ package authz
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -299,24 +300,31 @@ type brokenMetric struct {
 	Error  string `json:"error"`
 }
 
-// checkSources re-plans every certified metric against its source as it is now
+// metricHealth is the last health check of one tenant's certified metrics.
+type metricHealth struct {
+	CheckedAt time.Time      `json:"checked_at"`
+	Checked   int            `json:"checked"`
+	Skipped   int            `json:"skipped"` // the source is not connected from this service
+	Broken    []brokenMetric `json:"broken"`
+}
+
+// checkMetrics re-plans every certified metric against its source as it is now
 // (P68): a column renamed or a table dropped after certification shows up here,
 // not the first time a user asks. Same dry plan as certification — nothing is
-// executed, no row is read, nothing is written.
-// ponytail: on demand and one metric after another; a scheduled run with an
-// alert when the list is not empty is the upgrade.
-func (s *Service) checkSources(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
-	items, err := s.concepts(r.Context(), tx, sub.TenantID, true)
+// executed, no row is read, nothing is written. The result is kept for
+// /v1/admin/sources/health.
+func (s *Service) checkMetrics(ctx context.Context, tx pgx.Tx, tenant string) (metricHealth, error) {
+	h := metricHealth{Broken: []brokenMetric{}}
+	items, err := s.concepts(ctx, tx, tenant, true)
 	if err != nil {
-		return err
+		return h, err
 	}
-	checked, skipped, broken := 0, 0, []brokenMetric{}
 	for _, c := range items {
 		if c.Kind != "metric" {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		_, ok, err := s.metricTables(ctx, sub.TenantID, c)
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, ok, err := s.metricTables(cctx, tenant, c)
 		cancel()
 		switch {
 		case err != nil:
@@ -329,14 +337,67 @@ func (s *Service) checkSources(w http.ResponseWriter, r *http.Request, sub Subje
 			if src == "" {
 				src = sources.Default
 			}
-			broken = append(broken, brokenMetric{sourceMetric{ID: c.ID, Label: c.Label, Status: c.Status}, src, msg})
-			checked++
+			h.Broken = append(h.Broken, brokenMetric{sourceMetric{ID: c.ID, Label: c.Label, Status: c.Status}, src, msg})
+			h.Checked++
 		case ok:
-			checked++
+			h.Checked++
 		default:
-			skipped++ // the default source is not connected from this service
+			h.Skipped++
 		}
 	}
-	httpx.WriteJSON(w, 200, map[string]any{"checked": checked, "skipped": skipped, "broken": broken})
+	h.CheckedAt = time.Now().UTC()
+	s.health.Store(tenant, h)
+	return h, nil
+}
+
+func (s *Service) checkSources(w http.ResponseWriter, r *http.Request, sub Subject, tx pgx.Tx) error {
+	h, err := s.checkMetrics(r.Context(), tx, sub.TenantID)
+	if err != nil {
+		return err
+	}
+	httpx.WriteJSON(w, 200, h)
 	return nil
+}
+
+// sourcesHealth returns the last check without running one; checked_at is
+// absent until the first run.
+func (s *Service) sourcesHealth(w http.ResponseWriter, _ *http.Request, sub Subject, _ pgx.Tx) error {
+	if h, ok := s.health.Load(sub.TenantID); ok {
+		httpx.WriteJSON(w, 200, h)
+		return nil
+	}
+	httpx.WriteJSON(w, 200, map[string]any{"checked": 0, "skipped": 0, "broken": []brokenMetric{}})
+	return nil
+}
+
+// RunMetricChecks checks every tenant's certified metrics now and then once
+// per interval, until ctx ends (P69). A broken metric is one WARN line per run
+// — the hook for log-based alerting — and a badge in the admin console.
+// ponytail: results live in this process's memory, so each authz replica runs
+// its own check and a restart re-checks; a table plus a notification channel
+// (mail, chat) when the set of broken metrics changes is the upgrade.
+func (s *Service) RunMetricChecks(ctx context.Context, every time.Duration) {
+	for {
+		rows, _ := s.DB.Query(ctx, `SELECT DISTINCT tenant_id FROM kb.concepts WHERE kind = 'metric' AND status = 'certified'`)
+		tenants, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			slog.ErrorContext(ctx, "metric check: list tenants", "err", err)
+		}
+		for _, t := range tenants {
+			var h metricHealth
+			err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) (err error) { h, err = s.checkMetrics(ctx, tx, t); return })
+			if err != nil {
+				slog.ErrorContext(ctx, "metric check", "tenant", t, "err", err)
+				continue
+			}
+			for _, b := range h.Broken {
+				slog.WarnContext(ctx, "certified metric is broken", "tenant", t, "metric", b.ID, "source", b.Source, "error", b.Error)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(every):
+		}
+	}
 }

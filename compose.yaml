@@ -117,6 +117,7 @@ services:
       LANGFUSE_PUBLIC_URL: http://localhost:${PORT_LANGFUSE:-20300}          # "open in Langfuse" links
       EVAL_MONTHLY_BUDGET_USD: ${EVAL_MONTHLY_BUDGET_USD:-}   # P22: cap on recorded evaluation cost per month; empty = no cap
       METRIC_CHECK_DATABASE_URL: postgres://agent_gateway:${APP_DB_PASSWORD:-dev}@postgres:5432/postgres   # P20/P64: the default source's URL for authz — plans metric SQL on certify (check + lineage); unset = skip
+      METRIC_CHECK_EVERY: ${METRIC_CHECK_EVERY:-24h}   # P69: how often authz re-checks certified metrics against their sources; 0 = off
       SCIM_TOKEN: ${SCIM_TOKEN:-local-scim-token}      # IdP provisioning bearer (/scim/v2); empty disables SCIM
       SCIM_TENANT: t1
       SCIM_BASE_URL: http://localhost:${PORT_AUTHZ:-20082}/scim/v2
